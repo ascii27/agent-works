@@ -1,0 +1,1072 @@
+import { randomUUID, createHash } from "node:crypto";
+import { mkdirSync, writeFileSync, createWriteStream, readFileSync, existsSync, accessSync, constants as fsc } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { HARNESS_HOME, projectFor, type HarnessConfig, type ProjectConfig } from "./config.ts";
+import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts";
+import type { LinearApi, LinearIssue } from "./linear.ts";
+import type { Tmux } from "./tmux.ts";
+import { git as realGit } from "./git.ts";
+import { gh as realGh } from "./gh.ts";
+import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
+import { KeyedMutex } from "./mutex.ts";
+
+const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
+
+export interface Deps {
+  linear: LinearApi;
+  tmux: Tmux;
+  git?: typeof realGit;
+  gh?: typeof realGh;
+  /** Runs a shell command, streaming output to logFile. Resolves with exit code. */
+  shell?: (cmd: string, cwd: string, logFile: string, env: Record<string, string>) => Promise<number>;
+  home?: string;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface CmdResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface Snapshot {
+  tickets: (Ticket & { pendingNudges: number; deployable: boolean; holdsDeploy: boolean; deployQueuePos: number | null; deployUrl: string | null })[];
+  leases: { repo: string; holder: string | null }[];
+  nextPollAt: number;
+  lastPollError: string | null;
+  codingCount: number;
+  maxConcurrentAgents: number;
+  events: { ticket: string | null; kind: string; detail: string; at: number }[];
+}
+
+export const AGENT_STOPPED_ALERT = "Agent stopped — waiting for you";
+export const SESSION_DOWN_ALERT = "Claude session is not running (r to restart)";
+
+export interface AskQuestion {
+  question: string;
+  header?: string;
+  multiSelect?: boolean;
+  options: { label: string; description?: string }[];
+}
+/** A prompt Claude is blocked on in the pane, captured from PermissionRequest / PreToolUse hooks. */
+export type Ask =
+  | { kind: "question"; questions: AskQuestion[]; at: number }
+  | { kind: "permission"; tool: string; input: Record<string, unknown>; at: number };
+
+export function parseAsk(t: Pick<Ticket, "ask">): Ask | null {
+  if (!t.ask) return null;
+  try {
+    return JSON.parse(t.ask) as Ask;
+  } catch {
+    return null;
+  }
+}
+
+/** Options of a permission dialog as shown in the pane ("1. Yes", "2. Yes, and always allow …", "3. No"). */
+export function permissionOptions(screen: string): { n: number; label: string }[] {
+  const lines = screen.split("\n");
+  let start = -1;
+  lines.forEach((l, i) => {
+    if (/Do you want to/i.test(l)) start = i;
+  });
+  if (start < 0) return [];
+  const out: { n: number; label: string }[] = [];
+  for (const l of lines.slice(start + 1)) {
+    const m = l.match(/^\s*(?:[❯>]\s*)?(\d)\.\s+(.*)$/);
+    if (m) out.push({ n: Number(m[1]), label: m[2].trim() });
+    else if (out.length && /^\s{4,}\S/.test(l) && !/Esc to/i.test(l)) out[out.length - 1].label += " " + l.trim();
+    else if (out.length && /Esc to|^\s*$/.test(l)) break;
+  }
+  return out;
+}
+
+/** tmux key names the web terminal may send (besides literal text). */
+export const ALLOWED_KEYS = new Set([
+  "Enter", "Escape", "Tab", "BTab", "BSpace", "DC", "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown", "Space",
+  "C-c", "C-d", "C-l", "C-u", "C-r", "C-o", "C-t", "C-a", "C-e", "C-k", "C-w", "M-Enter", "S-Tab",
+]);
+export const TRUST_PROMPT_ALERT = "Claude is asking whether to trust the worktree folder — jump in (enter) and accept";
+
+/** Blocking prompts Claude can show before any hook fires. */
+const BLOCKING_PROMPTS: [RegExp, string][] = [[/trust this folder/i, TRUST_PROMPT_ALERT]];
+
+function defaultShell(cmd: string, cwd: string, logFile: string, env: Record<string, string>): Promise<number> {
+  mkdirSync(dirname(logFile), { recursive: true });
+  const out = createWriteStream(logFile, { flags: "a" });
+  out.write(`$ ${cmd}\n# cwd: ${cwd}\n# ${new Date().toISOString()}\n`);
+  return new Promise((resolve) => {
+    const child = spawn("/bin/bash", ["-lc", cmd], { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.pipe(out, { end: false });
+    child.stderr.pipe(out, { end: false });
+    const timer = setTimeout(() => child.kill("SIGTERM"), 30 * 60_000);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      out.end(`\n# exit ${code}\n`);
+      resolve(code ?? 1);
+    });
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      out.end(`\n# spawn error ${e}\n`);
+      resolve(127);
+    });
+  });
+}
+
+function tail(file: string, lines = 40): string {
+  try {
+    return readFileSync(file, "utf8").split("\n").slice(-lines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+/** Repo-owned deploy hook: an executable at <repo>/.harness/deploy */
+export const DEPLOY_SCRIPT = join(".harness", "deploy");
+
+export function hasDeployScript(dir: string): boolean {
+  const f = join(dir, DEPLOY_SCRIPT);
+  if (!existsSync(f)) return false;
+  try {
+    accessSync(f, fsc.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The last http(s) URL a deploy script printed is where the user verifies. */
+export function lastUrl(text: string): string | null {
+  const m = text.match(/https?:\/\/[^\s'"<>)]+/g);
+  return m ? m[m.length - 1] : null;
+}
+
+const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+
+export class Harness {
+  readonly linear: LinearApi;
+  readonly tmux: Tmux;
+  readonly git: typeof realGit;
+  readonly gh: typeof realGh;
+  readonly shell: NonNullable<Deps["shell"]>;
+  readonly home: string;
+  readonly sleep: (ms: number) => Promise<void>;
+  private locks = new KeyedMutex();
+  nextPollAt = 0;
+  lastPollError: string | null = null;
+
+  constructor(
+    public cfg: HarnessConfig,
+    public store: Store,
+    deps: Deps,
+  ) {
+    this.linear = deps.linear;
+    this.tmux = deps.tmux;
+    this.git = deps.git ?? realGit;
+    this.gh = deps.gh ?? realGh;
+    this.shell = deps.shell ?? defaultShell;
+    this.home = deps.home ?? HARNESS_HOME;
+    this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  }
+
+  // ------------------------------------------------------------------ helpers
+
+  project(t: Ticket): ProjectConfig {
+    const p = projectFor(this.cfg, t.project);
+    if (!p) throw new Error(`ticket ${t.identifier}: project "${t.project}" is no longer in the config`);
+    return p;
+  }
+
+  private ticket(id: string): Ticket {
+    const t = this.store.getTicket(id);
+    if (!t) throw new Error(`unknown ticket ${id}`);
+    return t;
+  }
+
+  private set(id: string, patch: Partial<Ticket>): Ticket {
+    const before = this.store.getTicket(id);
+    const t = this.store.updateTicket(id, patch);
+    if (patch.state && before?.state !== patch.state) this.store.log(id, "state", `${before?.state} → ${patch.state}`);
+    return t;
+  }
+
+  sessionDir(id: string) {
+    return join(this.home, "sessions", id);
+  }
+
+  logFile(id: string, kind: string) {
+    return join(this.home, "logs", id, `${kind}-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+  }
+
+  private async linearSafe(what: string, id: string, fn: () => Promise<void>) {
+    try {
+      await fn();
+    } catch (e) {
+      this.store.log(id, "linear-error", `${what}: ${(e as Error).message}`);
+    }
+  }
+
+  nudge(id: string, text: string) {
+    this.store.addNudge(id, `[harness] ${text}`);
+    this.store.log(id, "nudge-queued", text.split("\n")[0]);
+  }
+
+  siblings(t: Ticket): SiblingInfo[] {
+    return this.store
+      .activeTickets()
+      .filter((s) => s.repo === t.repo && s.identifier !== t.identifier)
+      .map((s) => ({ identifier: s.identifier, title: s.title, state: s.state, branch: s.branch, touched: JSON.parse(s.touched) }));
+  }
+
+  /** The agent's tmux pane id, or null if it has none / it's gone. */
+  private async pane(t: Ticket): Promise<string | null> {
+    if (!t.pane_id) return null;
+    return (await this.tmux.paneStatus(t.pane_id)) === "missing" ? null : t.pane_id;
+  }
+
+  private async killAgentPane(t: Ticket) {
+    if (t.pane_id) await this.tmux.killPane(t.pane_id);
+  }
+
+  /** Agent panes that currently exist, for grid/ungrid. */
+  private async livePanes(): Promise<{ pane: string; name: string }[]> {
+    const out: { pane: string; name: string }[] = [];
+    for (const t of this.store.activeTickets()) {
+      const p = await this.pane(t);
+      if (p) out.push({ pane: p, name: t.identifier });
+    }
+    return out;
+  }
+
+  async grid(): Promise<CmdResult> {
+    const panes = await this.livePanes();
+    if (!panes.length) return { ok: false, message: "No agent sessions to tile." };
+    await this.tmux.grid(this.cfg.tmuxSession, panes);
+    return { ok: true, message: `Tiled ${panes.length} agent(s) into the "agents" window.` };
+  }
+
+  async ungrid(): Promise<CmdResult> {
+    await this.tmux.ungrid(this.cfg.tmuxSession, await this.livePanes());
+    return { ok: true, message: "Agents are back in their own windows." };
+  }
+
+  // ------------------------------------------------------------------ polling
+
+  async pollOnce(): Promise<void> {
+    this.nextPollAt = Date.now() + this.cfg.pollIntervalSec * 1000;
+    try {
+      await this.watchTracked();
+      for (const project of this.cfg.projects) {
+        const issues = await this.linear.listIssuesInState(project.linearProject, this.cfg.linearStates.todo);
+        for (const issue of issues) {
+          const existing = this.store.getTicket(issue.identifier);
+          if (existing && !["abandoned", "done"].includes(existing.state)) continue;
+          if (existing) {
+            // Moved back to Todo after being abandoned/finished: start fresh.
+            this.store.db.prepare("DELETE FROM tickets WHERE identifier = ?").run(issue.identifier);
+          }
+          if (!this.hasCapacity()) return;
+          await this.startTicket(issue, project);
+        }
+      }
+      this.lastPollError = null;
+    } catch (e) {
+      this.lastPollError = (e as Error).message;
+      this.store.log(null, "poll-error", this.lastPollError);
+    }
+  }
+
+  hasCapacity(): boolean {
+    const active = this.store.activeTickets();
+    const coding = active.filter((t) => CODING_STATES.includes(t.state)).length;
+    const live = active.filter((t) => !["failed"].includes(t.state)).length;
+    return coding < this.cfg.maxConcurrentAgents && live < this.cfg.maxLiveSessions;
+  }
+
+  /** Re-read tracked tickets: react to cancellation / external Done / description edits. */
+  private async watchTracked() {
+    for (const t of this.store.activeTickets()) {
+      if (["failed", "paused", "merging"].includes(t.state)) continue;
+      let issue: LinearIssue;
+      try {
+        issue = await this.linear.getIssue(t.linear_id);
+      } catch {
+        continue;
+      }
+      if (issue.stateType === "canceled") {
+        this.set(t.identifier, { state: "paused", alert: "Ticket was canceled in Linear (x abandon / r resume)" });
+        this.nudge(t.identifier, "This ticket was canceled in Linear. Stop working on it and wait for the user.");
+      } else if (issue.stateType === "completed" && t.state !== "merge_queued") {
+        this.set(t.identifier, { state: "paused", alert: "Ticket was marked Done in Linear outside the harness" });
+      } else {
+        const h = hash(issue.title + "\n" + issue.description);
+        if (t.desc_hash && h !== t.desc_hash) {
+          this.nudge(t.identifier, `The ticket was updated in Linear. New title: ${issue.title}\n\nNew description:\n${issue.description}`);
+        }
+        if (h !== t.desc_hash) this.set(t.identifier, { desc_hash: h, title: issue.title });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ start / restart
+
+  async startTicket(issue: LinearIssue, project: ProjectConfig): Promise<Ticket> {
+    const id = issue.identifier;
+    const worktree = join(this.cfg.worktreeRoot, basename(project.repo), id);
+    const t = this.store.insertTicket({
+      identifier: id,
+      linear_id: issue.id,
+      team_id: issue.teamId,
+      project: project.linearProject,
+      repo: project.repo,
+      title: issue.title,
+      url: issue.url,
+      branch: issue.branchName || `harness/${id.toLowerCase()}`,
+      worktree,
+      state: "starting",
+      alert: null,
+      busy: 1,
+      ready: 0,
+      session_id: randomUUID(),
+      pr_number: null,
+      pr_url: null,
+      last_deployed_sha: null,
+      deploy_url: null,
+      pane_id: null,
+      transcript_path: null,
+      ask: null,
+      last_pushed_sha: null,
+      touched: "[]",
+      desc_hash: hash(issue.title + "\n" + issue.description),
+      note: "starting session",
+      queued_at: null,
+      last_stop_at: null,
+    });
+    this.store.log(id, "pickup", issue.title);
+    try {
+      // Node reports a missing cwd as "spawn git ENOENT", which looks like git isn't installed.
+      if (!existsSync(join(project.repo, ".git"))) {
+        throw new Error(`${project.repo} is not a git repo (check repo for "${project.linearProject}" in config.yaml, then restart the harness)`);
+      }
+      await this.git.fetch(project.repo);
+      mkdirSync(dirname(worktree), { recursive: true });
+      await this.git.addWorktree(project.repo, worktree, t.branch, project.baseBranch);
+      const comments = await this.linear.comments(issue.id).catch(() => []);
+      this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy: hasDeployScript(worktree) }));
+      await this.launchWindow(t, false);
+      this.set(id, { state: "working", note: null });
+      await this.linearSafe("set In Progress", id, () => this.linear.setState(issue.id, issue.teamId, "inProgress"));
+      await this.linearSafe("comment", id, () =>
+        this.linear.comment(issue.id, `🤖 Picked up by local-harness. Working on branch \`${t.branch}\`.`),
+      );
+    } catch (e) {
+      this.set(id, { state: "failed", busy: 0, alert: `Start failed: ${(e as Error).message}` });
+    }
+    return this.ticket(id);
+  }
+
+  /** Claude Code hook settings for a session. Rewritten on every launch so resumed sessions get new hooks too. */
+  private writeHookSettings(t: Ticket) {
+    const dir = this.sessionDir(t.identifier);
+    mkdirSync(dir, { recursive: true });
+    const hook = (event: string) => ({
+      type: "command",
+      command: `HARNESS_TICKET=${t.identifier} HARNESS_PORT=${this.cfg.port} ${JSON.stringify(process.execPath)} ${JSON.stringify(join(BIN_DIR, "harness-hook.mjs"))} ${event}`,
+      timeout: 10,
+    });
+    const all = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PermissionRequest"];
+    const hooks: Record<string, unknown[]> = Object.fromEntries(all.map((ev) => [ev, [{ matcher: "", hooks: [hook(ev)] }]]));
+    // Questions also show up here, even in modes that skip the permission dialog.
+    hooks.PreToolUse = [{ matcher: "AskUserQuestion", hooks: [hook("PreToolUse")] }];
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ hooks }, null, 2));
+  }
+
+  private writeSessionFiles(t: Ticket, brief: string) {
+    const dir = this.sessionDir(t.identifier);
+    this.writeHookSettings(t);
+    writeFileSync(join(dir, "brief.md"), brief);
+    writeFileSync(join(dir, "kickoff.txt"), kickoffPrompt(t.identifier));
+    const common = [
+      `--settings ${JSON.stringify(join(dir, "settings.json"))}`,
+      `--permission-mode ${this.cfg.claude.permissionMode}`,
+      ...this.cfg.claude.extraArgs,
+    ].join(" ");
+    writeFileSync(
+      join(dir, "launch.sh"),
+      `#!/bin/bash
+# Generated by local-harness for ${t.identifier}
+cd ${JSON.stringify(t.worktree)} || exit 1
+DIR=${JSON.stringify(dir)}
+if [ "$1" = "resume" ]; then
+  exec claude --resume ${t.session_id} ${common}
+fi
+exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
+  --append-system-prompt "$(cat "$DIR/brief.md")" "$(cat "$DIR/kickoff.txt")"
+`,
+      { mode: 0o755 },
+    );
+  }
+
+  private async launchWindow(t: Ticket, resume: boolean) {
+    await this.killAgentPane(t);
+    if (resume) this.writeHookSettings(t);
+    const script = join(this.sessionDir(t.identifier), "launch.sh");
+    const pane = await this.tmux.newAgentPane({
+      session: this.cfg.tmuxSession,
+      name: t.identifier,
+      cwd: t.worktree,
+      command: `${JSON.stringify(script)}${resume ? " resume" : ""}`,
+      env: {
+        HARNESS_TICKET: t.identifier,
+        HARNESS_PORT: String(this.cfg.port),
+        PATH: `${BIN_DIR}:${process.env.PATH ?? ""}`,
+      },
+    });
+    this.store.updateTicket(t.identifier, { pane_id: pane });
+  }
+
+  async restart(id: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    if (t.state === "failed") {
+      // Clean up the partial start; next poll picks it up again from Todo.
+      await this.git.removeWorktree(t.repo, t.worktree, t.branch).catch(() => {});
+      await this.killAgentPane(t);
+      this.store.db.prepare("DELETE FROM tickets WHERE identifier = ?").run(id);
+      this.store.log(id, "retry", "will be picked up again on next poll if still in Todo");
+      return { ok: true, message: `${id} reset; it will be picked up again if it is still in Todo.` };
+    }
+    await this.launchWindow(t, true);
+    const state: TicketState = t.state === "paused" ? (t.ready ? "verifying" : "working") : t.state;
+    this.set(id, { alert: null, busy: 0, state });
+    return { ok: true, message: `Resumed claude session for ${id}.` };
+  }
+
+  // ------------------------------------------------------------------ hooks
+
+  async onHook(id: string, event: string, payload: any): Promise<void> {
+    const t = this.store.getTicket(id);
+    if (!t) return;
+    if (payload?.transcript_path && payload.transcript_path !== t.transcript_path) {
+      this.store.updateTicket(id, { transcript_path: payload.transcript_path });
+    }
+    switch (event) {
+      case "PreToolUse":
+      case "PermissionRequest": {
+        const tool: string | undefined = payload?.tool_name;
+        const input = payload?.tool_input ?? {};
+        let ask: Ask | null = null;
+        let alert = "";
+        if (tool === "AskUserQuestion" && Array.isArray(input.questions)) {
+          ask = { kind: "question", questions: input.questions, at: Date.now() };
+          alert = "Has a question";
+        } else if (event === "PermissionRequest" && tool) {
+          ask = { kind: "permission", tool, input, at: Date.now() };
+          alert = `Needs permission to use ${tool}`;
+        }
+        if (ask) this.set(id, { ask: JSON.stringify(ask), alert, busy: 1 });
+        break;
+      }
+        this.store.log(id, "session-start", payload?.source ?? "");
+        break;
+      case "UserPromptSubmit":
+        this.set(id, { busy: 1, alert: null, ask: null });
+        break;
+      case "PostToolUse":
+        if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
+        break;
+      case "Notification": {
+        const msg: string = payload?.message ?? "Claude needs your attention";
+        if (t.ask) break; // already captured in detail by PermissionRequest
+        const isPermission = /permission/i.test(msg);
+        // After the agent is done coding, idle reminders are noise; only permission prompts are alerts.
+        if (t.state === "working" || t.state === "starting" || isPermission) this.set(id, { alert: msg });
+        break;
+      }
+      case "Stop":
+        await this.onStop(id);
+        break;
+    }
+  }
+
+  private async onStop(id: string) {
+    let t = this.set(id, { busy: 0, last_stop_at: Date.now(), ask: null });
+    if (t.state === "starting") t = this.set(id, { state: "working" });
+    await this.refreshTouched(t).catch(() => {});
+    t = this.ticket(id);
+
+    if (t.state === "working" && !t.alert) {
+      this.set(id, { alert: AGENT_STOPPED_ALERT });
+    } else if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
+      await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
+    }
+    await this.deliverNudges(id);
+    void this.processMergeQueue(t.repo);
+  }
+
+  /** After the agent responded to feedback: push new commits and redeploy if it holds the repo's deploy slot. */
+  private async syncAfterFeedback(id: string) {
+    const t = this.ticket(id);
+    const head = await this.git.head(t.worktree);
+    if (head === t.last_pushed_sha) return;
+    await this.git.pushBranch(t.worktree, t.branch);
+    this.set(id, { last_pushed_sha: head, note: "updated after feedback" });
+    if (this.store.leaseHolder(t.repo) === id && head !== t.last_deployed_sha) {
+      void this.deployTicket(id);
+    }
+  }
+
+  private async refreshTouched(t: Ticket) {
+    const project = this.project(t);
+    const files = await this.git.touchedFiles(t.worktree, project.baseBranch);
+    this.store.updateTicket(t.identifier, { touched: JSON.stringify(files) });
+    for (const s of this.store.activeTickets()) {
+      if (s.repo !== t.repo || s.identifier === t.identifier) continue;
+      const theirs = new Set<string>(JSON.parse(s.touched));
+      const overlap = files.filter((f) => theirs.has(f));
+      const known = new Set(this.store.getOverlap(t.identifier, s.identifier));
+      const fresh = overlap.filter((f) => !known.has(f));
+      if (fresh.length) {
+        const list = fresh.map((f) => `- ${f}`).join("\n");
+        this.nudge(t.identifier, `Heads up: ${s.identifier} ("${s.title}") is also changing:\n${list}\nKeep edits there minimal and mention the overlap to the user.`);
+        this.nudge(s.identifier, `Heads up: ${t.identifier} ("${t.title}") is also changing:\n${list}\nKeep edits there minimal and mention the overlap to the user.`);
+      }
+      if (overlap.length !== known.size || fresh.length) this.store.setOverlap(t.identifier, s.identifier, overlap);
+    }
+  }
+
+  // ------------------------------------------------------------------ nudges
+
+  async deliverNudges(id: string, force = false): Promise<boolean> {
+    const t = this.store.getTicket(id);
+    if (!t) return false;
+    const pending = this.store.pendingNudges(id);
+    if (!pending.length) return false;
+    if (!force) {
+      if (t.busy || t.alert || t.state === "merging") return false;
+    }
+    const pane = await this.pane(t);
+    if (!pane) return false;
+    if (!force && Date.now() / 1000 - (await this.tmux.activity(pane)) < this.cfg.nudgeQuietSec) return false;
+    await this.tmux.paste(pane, pending.map((n) => n.text).join("\n\n"));
+    this.store.markNudgesDelivered(pending.map((n) => n.id));
+    this.set(id, { busy: 1, alert: null });
+    this.store.log(id, "nudge-delivered", `${pending.length} message(s)`);
+    return true;
+  }
+
+  // ------------------------------------------------------------------ ready / publish
+
+  async ready(id: string): Promise<CmdResult> {
+    return this.locks.run(`ticket:${id}`, async () => {
+      const t = this.ticket(id);
+      const project = this.project(t);
+      if (["merge_queued", "merging", "done", "abandoned"].includes(t.state)) {
+        return { ok: false, message: `${id} is ${t.state}; nothing to do.` };
+      }
+      if (!(await this.git.isClean(t.worktree))) {
+        return { ok: false, message: "You have uncommitted changes. Commit them, then run `harness ready` again." };
+      }
+      await this.git.fetch(project.repo).catch(() => {});
+      if ((await this.git.commitsAhead(t.worktree, project.baseBranch)) === 0) {
+        return { ok: false, message: `No commits ahead of origin/${project.baseBranch}. Commit your work first.` };
+      }
+      const prevState = t.state;
+      this.set(id, { state: "publishing", alert: null, note: "pushing + draft PR" });
+      try {
+        await this.git.pushBranch(t.worktree, t.branch);
+        const head = await this.git.head(t.worktree);
+        const pr = await this.gh.ensureDraftPr(
+          t.worktree,
+          t.branch,
+          project.baseBranch,
+          `[${id}] ${t.title}`,
+          `Linear: ${t.url}\n\nOpened by local-harness. Will be squash-merged after the user verifies and CI passes.`,
+        );
+        const firstTime = !t.pr_number;
+        this.set(id, { pr_number: pr.number, pr_url: pr.url, last_pushed_sha: head, ready: 1, note: null });
+        const deployable = await this.needsDeploy(this.ticket(id));
+        if (firstTime) {
+          await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Draft PR opened: ${pr.url}`));
+          // With a deploy hook, the ticket moves to In Review once the branch is actually deployed.
+          if (!deployable) await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
+        }
+        await this.refreshTouched(this.ticket(id)).catch(() => {});
+        if (deployable) {
+          const msg = this.requestDeploy(id);
+          return {
+            ok: true,
+            message: `Pushed. Draft PR: ${pr.url}\n${msg}\nStop now. Do not ask the user to review yet: the harness will message you with the deployed URL, and then you tell the user where to verify.`,
+          };
+        }
+        this.set(id, { state: "verifying" });
+        return { ok: true, message: `Pushed. Draft PR: ${pr.url}\nThe user will now verify. Stop and wait for feedback.` };
+      } catch (e) {
+        this.set(id, { state: prevState === "publishing" ? "working" : prevState, note: `publish failed` });
+        return { ok: false, message: `Publish failed: ${(e as Error).message}` };
+      }
+    });
+  }
+
+  private async needsDeploy(t: Ticket): Promise<boolean> {
+    return hasDeployScript(t.worktree);
+  }
+
+  // ------------------------------------------------------------------ deploy slot (one deployed branch per repo) + deploy
+
+  /** Take the repo's deploy slot if free (and deploy), else queue. Returns a human message. */
+  requestDeploy(id: string): string {
+    const t = this.ticket(id);
+    const holder = this.store.leaseHolder(t.repo);
+    if (!holder || holder === id) {
+      this.store.setLease(t.repo, id);
+      void this.deployTicket(id);
+      return `Deploying via ${DEPLOY_SCRIPT} (the harness will report the URL back).`;
+    }
+    this.set(id, { state: "waiting_deploy", queued_at: Date.now(), note: `waiting to deploy (${holder} is deployed)` });
+    return `${holder} is currently deployed for verification; queued. This branch deploys when that frees up or the user takes the slot.`;
+  }
+
+  async takeDeploy(id: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    if (!hasDeployScript(t.worktree)) return { ok: false, message: `${id}'s branch has no executable ${DEPLOY_SCRIPT}.` };
+    if (!t.ready) return { ok: false, message: `${id} hasn't been published yet (agent must run harness ready).` };
+    const holder = this.store.leaseHolder(t.repo);
+    if (holder && holder !== id) {
+      const h = this.store.getTicket(holder);
+      if (h && ["verifying", "deploying"].includes(h.state)) {
+        this.set(holder, { state: "waiting_deploy", queued_at: 0, note: `deploy slot taken by ${id}` });
+      }
+    }
+    this.store.setLease(t.repo, id);
+    void this.deployTicket(id);
+    return { ok: true, message: `${id} now holds the deploy slot; deploying.` };
+  }
+
+  async deployTicket(id: string): Promise<CmdResult> {
+    const t0 = this.ticket(id);
+    return this.locks.run(`deploy:${t0.repo}`, async () => {
+      const t = this.ticket(id);
+      if (!hasDeployScript(t.worktree)) return { ok: false, message: `No executable ${DEPLOY_SCRIPT} on this branch.` };
+      if (this.store.leaseHolder(t.repo) !== id) return { ok: false, message: `${id} does not hold the deploy slot.` };
+      const project = this.project(t);
+      const prev = t.state;
+      this.set(id, { state: "deploying", note: "deploying" });
+      const head = await this.git.head(t.worktree);
+      const log = this.logFile(id, "deploy");
+      const code = await this.shell(`./${DEPLOY_SCRIPT} ${JSON.stringify(t.branch)}`, t.worktree, log, {
+        HARNESS_BRANCH: t.branch,
+        HARNESS_BASE_BRANCH: project.baseBranch,
+        HARNESS_TICKET: id,
+        HARNESS_WORKTREE: t.worktree,
+        HARNESS_MODE: "branch",
+      });
+      const after = this.ticket(id);
+      const nextState: TicketState = after.state === "deploying" ? "verifying" : after.state;
+      const url = lastUrl(tail(log, 200)) ?? t.deploy_url;
+      if (code === 0) {
+        this.set(id, { state: nextState, last_deployed_sha: head, deploy_url: url, note: `deployed ${head.slice(0, 7)}${url ? " → " + url : ""}` });
+        await this.linearSafe("comment", id, () =>
+          this.linear.comment(t.linear_id, `🤖 Deployed \`${head.slice(0, 7)}\` for verification${url ? `: ${url}` : "."}`),
+        );
+        if (!t.last_deployed_sha) {
+          await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
+        }
+        this.nudge(
+          id,
+          `Deployed ${head.slice(0, 7)}${url ? ` to ${url}` : ""}. Tell the user in one or two lines that it's ready to verify${
+            url ? ` at ${url}` : ""
+          } and what to check. Don't start other work.`,
+        );
+        this.store.log(id, "deployed", url ?? "");
+        return { ok: true, message: `Deployed${url ? ` to ${url}` : ""}.` };
+      }
+      this.set(id, { state: nextState, note: `deploy failed (exit ${code})` });
+      this.nudge(id, `Deploy (${DEPLOY_SCRIPT}) failed with exit ${code}. Log: ${log}\nLast lines:\n${tail(log)}\nInvestigate; if it's a code problem fix and commit (the harness redeploys when you stop).`);
+      return { ok: false, message: `Deploy failed (exit ${code}); see ${log}` };
+    });
+  }
+
+  /** Free the repo's deploy slot: deploy the next queued ticket, else redeploy the base branch. */
+  async releaseDeploy(repo: string): Promise<void> {
+    this.store.setLease(repo, null);
+    const next = this.store
+      .activeTickets()
+      .filter((t) => t.state === "waiting_deploy" && t.repo === repo)
+      .sort((a, b) => (a.queued_at ?? 0) - (b.queued_at ?? 0))[0];
+    if (next) {
+      this.store.setLease(repo, next.identifier);
+      void this.deployTicket(next.identifier);
+      return;
+    }
+    const project = this.cfg.projects.find((p) => p.repo === repo);
+    if (!project) return;
+    await this.locks.run(`deploy:${repo}`, async () => {
+      // Run the base branch's own deploy script from a scratch worktree so the user's main checkout is untouched.
+      await this.git.fetch(repo).catch(() => {});
+      const dir = join(this.home, "deploy-main", basename(repo));
+      await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
+      const add = await this.git.exec(repo, "worktree", "add", "--detach", dir, `origin/${project.baseBranch}`);
+      if (add.code !== 0) return;
+      try {
+        if (!hasDeployScript(dir)) return;
+        const log = this.logFile("_main", basename(repo));
+        const code = await this.shell(`./${DEPLOY_SCRIPT} ${JSON.stringify(project.baseBranch)}`, dir, log, {
+          HARNESS_BRANCH: project.baseBranch,
+          HARNESS_BASE_BRANCH: project.baseBranch,
+          HARNESS_MODE: "main",
+        });
+        this.store.log(null, code === 0 ? "deploy-main" : "deploy-main-failed", `${basename(repo)} exit ${code}`);
+      } finally {
+        await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ ship / merge queue
+
+  async ship(id: string): Promise<CmdResult> {
+    let t = this.ticket(id);
+    if (["merge_queued", "merging"].includes(t.state)) return { ok: true, message: `${id} is already ${t.state}.` };
+    if (["done", "abandoned", "failed", "paused"].includes(t.state)) return { ok: false, message: `${id} is ${t.state}; cannot ship.` };
+    if (!t.pr_number) {
+      const r = await this.ready(id);
+      if (!r.ok) return r;
+      t = this.ticket(id);
+    }
+    this.set(id, { state: "merge_queued", queued_at: Date.now(), alert: null, note: "queued for merge" });
+    await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, "🤖 Verified by the user; shipping (rebase → CI → squash-merge)."));
+    void this.processMergeQueue(t.repo);
+    return {
+      ok: true,
+      message: `Queued ${id} for merge. Stop now and do not modify the worktree — the harness will rebase, wait for CI, and merge. It will message you here if anything fails.`,
+    };
+  }
+
+  private mergeRuns = new Map<string, { promise: Promise<void>; again: boolean }>();
+
+  /** Process the repo's merge queue. Concurrent calls coalesce: one runner per repo, re-run once if poked meanwhile. */
+  processMergeQueue(repo: string): Promise<void> {
+    const existing = this.mergeRuns.get(repo);
+    if (existing) {
+      existing.again = true;
+      return existing.promise;
+    }
+    const entry = { promise: Promise.resolve(), again: false };
+    entry.promise = (async () => {
+      try {
+        do {
+          entry.again = false;
+          await this.drainMergeQueue(repo);
+        } while (entry.again);
+      } finally {
+        this.mergeRuns.delete(repo);
+      }
+    })();
+    this.mergeRuns.set(repo, entry);
+    return entry.promise;
+  }
+
+  private drainMergeQueue(repo: string): Promise<void> {
+    return this.locks.run(`merge:${repo}`, async () => {
+      for (;;) {
+        const head = this.store
+          .activeTickets()
+          .filter((t) => t.repo === repo && (t.state === "merge_queued" || t.state === "merging"))
+          .sort((a, b) => (a.queued_at ?? 0) - (b.queued_at ?? 0))[0];
+        if (!head) return;
+        if (head.busy) return; // wait for the agent's Stop
+        if (!(await this.git.isClean(head.worktree))) {
+          if (head.note !== "waiting for clean tree") {
+            this.set(head.identifier, { note: "waiting for clean tree" });
+            this.nudge(head.identifier, "You have uncommitted changes and the user asked to ship. Commit them (or discard if they're junk), then stop.");
+            await this.deliverNudges(head.identifier);
+          }
+          return;
+        }
+        await this.mergeOne(head.identifier);
+      }
+    });
+  }
+
+  private async mergeOne(id: string) {
+    const t = this.ticket(id);
+    const project = this.project(t);
+    const base = project.baseBranch;
+    const fail = async (note: string, nudge: string, back: TicketState) => {
+      this.set(id, { state: back, note, queued_at: null });
+      this.nudge(id, nudge);
+      await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Ship halted: ${note}`));
+    };
+    try {
+      this.set(id, { state: "merging", note: "rebasing" });
+      await this.git.fetch(project.repo);
+      const rb = await this.git.rebase(t.worktree, base);
+      if (!rb.ok) {
+        await fail(
+          "rebase conflict",
+          `Shipping stopped: rebasing onto origin/${base} conflicts.\n${rb.output.slice(-1500)}\nRun \`git fetch && git rebase origin/${base}\`, resolve the conflicts, run the tests, and tell the user. They will ask you to ship again.`,
+          "verifying",
+        );
+        return;
+      }
+      await this.git.pushBranch(t.worktree, t.branch);
+      const head = await this.git.head(t.worktree);
+      this.set(id, { last_pushed_sha: head, note: "waiting for CI" });
+      await this.gh.markReady(t.worktree, t.pr_number!);
+
+      const deadline = Date.now() + this.cfg.ciTimeoutMin * 60_000;
+      const graceUntil = Date.now() + 60_000; // checks can take a moment to register
+      await this.sleep(10_000);
+      for (;;) {
+        const c = await this.gh.checks(t.worktree, t.pr_number!);
+        if (c.status === "pass" || (c.status === "none" && Date.now() > graceUntil)) break;
+        if (c.status === "fail") {
+          const logTail = await this.gh.failedLogTail(t.worktree, t.branch).catch(() => "");
+          await fail(
+            "CI failed",
+            `CI failed on PR ${t.pr_url}:\n${c.summary}\n${logTail ? "Failed log tail:\n" + logTail : ""}\nFix it, commit, and tell the user. They will ask you to ship again.`,
+            "verifying",
+          );
+          return;
+        }
+        if (Date.now() > deadline) {
+          await fail("CI timed out", `CI did not finish within ${this.cfg.ciTimeoutMin} minutes on ${t.pr_url}. Tell the user.`, "verifying");
+          return;
+        }
+        await this.sleep(20_000);
+      }
+
+      this.set(id, { note: "merging" });
+      const sha = await this.gh.squashMerge(project.repo, t.pr_number!);
+      this.store.log(id, "merged", sha);
+      await this.linearSafe("comment", id, () =>
+        this.linear.comment(t.linear_id, `🤖 Merged ${t.pr_url}${sha ? ` as \`${sha.slice(0, 7)}\`` : ""}.`),
+      );
+      await this.linearSafe("set Done", id, () => this.linear.setState(t.linear_id, t.team_id, "done"));
+      await this.finish(id, "done");
+      for (const s of this.siblings(t)) {
+        this.nudge(
+          s.identifier,
+          `${id} ("${t.title}") was just merged into ${base}. Please rebase: \`git fetch && git rebase origin/${base}\`, resolve any conflicts, re-run the relevant tests, and commit.`,
+        );
+        void this.deliverNudges(s.identifier);
+      }
+    } catch (e) {
+      await fail(`ship error: ${(e as Error).message}`, `Shipping hit an error: ${(e as Error).message}. Tell the user.`, "verifying");
+    }
+  }
+
+  /** Close out a ticket: release the deploy slot, kill window, remove worktree. */
+  private async finish(id: string, state: "done" | "abandoned") {
+    const t = this.ticket(id);
+    this.set(id, { state, alert: null, busy: 0, note: null, queued_at: null });
+    await this.killAgentPane(t);
+    if (state === "done") {
+      await this.git.removeWorktree(t.repo, t.worktree, t.branch).catch(() => {});
+      await this.gh.deleteRemoteBranch(t.repo, t.branch).catch(() => {});
+    } else {
+      // Keep the branch so abandoned work is recoverable.
+      await this.git.exec(t.repo, "worktree", "remove", "--force", t.worktree).catch(() => {});
+    }
+    if (this.store.leaseHolder(t.repo) === id) await this.releaseDeploy(t.repo);
+  }
+
+  async abandon(id: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    await this.finish(id, "abandoned");
+    await this.linearSafe("comment", id, () =>
+      this.linear.comment(t.linear_id, `🤖 Abandoned by the user in local-harness. Branch \`${t.branch}\` kept locally.`),
+    );
+    return { ok: true, message: `${id} abandoned (branch ${t.branch} kept).` };
+  }
+
+  // ------------------------------------------------------------------ misc commands
+
+  async note(id: string, text: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    await this.linear.comment(t.linear_id, `🤖 ${text}`);
+    return { ok: true, message: "Posted to Linear." };
+  }
+
+  status(id: string): CmdResult {
+    const t = this.ticket(id);
+    const holder = this.store.leaseHolder(t.repo);
+    return {
+      ok: true,
+      message: [
+        `${id}: ${t.state}${t.note ? ` (${t.note})` : ""}`,
+        t.pr_url ? `PR: ${t.pr_url}` : "PR: none yet",
+        hasDeployScript(t.worktree)
+          ? `Deploy: ${holder === id ? `this branch is deployed${t.deploy_url ? " at " + t.deploy_url : ""}` : `slot held by ${holder ?? "nobody"}`}`
+          : `Deploy: none (no ${DEPLOY_SCRIPT} in this repo)`,
+      ].join("\n"),
+    };
+  }
+
+  siblingsText(id: string): CmdResult {
+    return { ok: true, message: formatSiblings(this.siblings(this.ticket(id))) };
+  }
+
+  // ------------------------------------------------------------------ periodic + recovery
+
+  /** Called on daemon start: make in-flight work re-entrant. */
+  async recover(): Promise<void> {
+    for (const t of this.store.activeTickets()) {
+      if (t.state === "merging") this.set(t.identifier, { state: "merge_queued", busy: 0 });
+      if (t.state === "publishing") this.set(t.identifier, { state: "working", alert: "Publish was interrupted; ask the agent to run `harness ready` again" });
+      if (t.state === "deploying") {
+        this.set(t.identifier, { state: "verifying" });
+        void this.deployTicket(t.identifier);
+      }
+    }
+  }
+
+  async tick(): Promise<void> {
+    const repos = new Set<string>();
+    for (const t of this.store.activeTickets()) {
+      if (t.state === "failed") continue;
+      const pane = t.pane_id;
+      if (!pane || (await this.tmux.paneStatus(pane)) !== "alive") {
+        const msg = SESSION_DOWN_ALERT;
+        if (t.alert !== msg && t.state !== "merging") this.set(t.identifier, { alert: msg, busy: 0 });
+        continue;
+      }
+      if (!t.alert && t.busy) {
+        // Some prompts (e.g. folder trust) block before any hook fires; spot them on screen.
+        const screen = await this.tmux.capture(pane).catch(() => "");
+        const hit = BLOCKING_PROMPTS.find(([re]) => re.test(screen));
+        if (hit) {
+          this.set(t.identifier, { alert: hit[1] });
+          continue;
+        }
+      }
+      await this.deliverNudges(t.identifier).catch(() => {});
+      if (t.state === "merge_queued") repos.add(t.repo);
+    }
+    for (const r of repos) void this.processMergeQueue(r);
+  }
+
+  // ------------------------------------------------------------------ talking to the pane (web UI)
+
+  private async livePane(id: string): Promise<string> {
+    const t = this.ticket(id);
+    const pane = await this.pane(t);
+    if (!pane || (await this.tmux.paneStatus(pane)) !== "alive") throw new Error(`${id} has no running Claude session. Restart it first.`);
+    return pane;
+  }
+
+  /** Answer a pending AskUserQuestion by picking options (1-based) or typing text, one answer per question. */
+  async answerQuestion(id: string, answers: { option?: number; text?: string }[]): Promise<CmdResult> {
+    const ask = parseAsk(this.ticket(id));
+    if (!ask || ask.kind !== "question") return { ok: false, message: "That question has already been answered." };
+    if (ask.questions.some((q) => q.multiSelect)) return { ok: false, message: "Multi-select questions need the terminal tab." };
+    const pane = await this.livePane(id);
+    for (const [i, q] of ask.questions.entries()) {
+      const a = answers[i];
+      if (a?.text?.trim()) {
+        await this.tmux.sendKeys(pane, [String(q.options.length + 1)]); // "Type something."
+        await this.sleep(250);
+        await this.tmux.sendText(pane, a.text.trim());
+        await this.sleep(100);
+        await this.tmux.sendKeys(pane, ["Enter"]);
+      } else if (a?.option && a.option >= 1 && a.option <= q.options.length) {
+        await this.tmux.sendKeys(pane, [String(a.option)]);
+      } else {
+        return { ok: false, message: `No answer given for "${q.question}".` };
+      }
+      await this.sleep(400);
+    }
+    if (ask.questions.length > 1) {
+      // Multi-question forms end on a review step.
+      if (/submit/i.test(await this.tmux.capture(pane))) await this.tmux.sendKeys(pane, ["Enter"]);
+    }
+    this.set(id, { ask: null, alert: null, busy: 1 });
+    this.store.log(id, "answered", ask.questions.map((q) => q.header ?? q.question).join(", "));
+    return { ok: true, message: "Answered." };
+  }
+
+  /** Current options of the permission dialog on screen. */
+  async permissionChoices(id: string): Promise<{ n: number; label: string }[]> {
+    const t = this.ticket(id);
+    if (!t.pane_id) return [];
+    return permissionOptions(await this.tmux.capture(t.pane_id).catch(() => ""));
+  }
+
+  /** Pick a permission dialog option; for a "No", an optional message tells Claude what to do instead. */
+  async answerPermission(id: string, option: number, message?: string): Promise<CmdResult> {
+    const ask = parseAsk(this.ticket(id));
+    if (!ask || ask.kind !== "permission") return { ok: false, message: "That request has already been answered." };
+    const pane = await this.livePane(id);
+    const choices = permissionOptions(await this.tmux.capture(pane));
+    const choice = choices.find((c) => c.n === option);
+    if (!choice) return { ok: false, message: "The permission prompt is no longer on screen. Check the terminal tab." };
+    await this.tmux.sendKeys(pane, [String(option)]);
+    if (message?.trim()) {
+      await this.sleep(600);
+      await this.tmux.paste(pane, message.trim());
+    }
+    this.set(id, { ask: null, alert: null, busy: 1 });
+    this.store.log(id, "permission", `${ask.tool}: ${choice.label}`);
+    return { ok: true, message: choice.label };
+  }
+
+  /** Type a message into the agent's pane now (the user is talking, so no idle/quiet checks). */
+  async sendMessage(id: string, text: string): Promise<CmdResult> {
+    if (!text.trim()) return { ok: false, message: "Nothing to send." };
+    const pane = await this.livePane(id);
+    await this.tmux.paste(pane, text.trim());
+    this.set(id, { alert: null, busy: 1 });
+    this.store.log(id, "message", text.trim().slice(0, 120));
+    return { ok: true, message: "Sent." };
+  }
+
+  /** Raw keystrokes from the web terminal: literal text or allow-listed tmux key names. */
+  async sendKeys(id: string, keys: { text?: string; key?: string }[]): Promise<CmdResult> {
+    const pane = await this.livePane(id);
+    for (const k of keys.slice(0, 200)) {
+      if (typeof k.text === "string" && k.text) await this.tmux.sendText(pane, k.text);
+      else if (k.key && ALLOWED_KEYS.has(k.key)) await this.tmux.sendKeys(pane, [k.key]);
+    }
+    return { ok: true, message: "" };
+  }
+
+  async screen(id: string) {
+    const t = this.ticket(id);
+    if (!t.pane_id) return null;
+    const status = await this.tmux.paneStatus(t.pane_id);
+    if (status === "missing") return null;
+    return { ...(await this.tmux.screen(t.pane_id)), alive: status === "alive" };
+  }
+
+  snapshot(): Snapshot {
+    const active = this.store.activeTickets();
+    const recentDone = this.store
+      .allTickets()
+      .filter((t) => t.state === "done" || t.state === "abandoned")
+      .sort((a, b) => b.updated_at - a.updated_at)
+      .slice(0, 3);
+    const leases = this.store.allLeases();
+    return {
+      tickets: [...active, ...recentDone].map((t) => {
+        const queue = active
+          .filter((x) => x.state === "waiting_deploy" && x.repo === t.repo)
+          .sort((a, b) => (a.queued_at ?? 0) - (b.queued_at ?? 0));
+        const pos = queue.findIndex((x) => x.identifier === t.identifier);
+        return {
+          ...t,
+          pendingNudges: this.store.pendingNudges(t.identifier).length,
+          deployable: t.state !== "done" && t.state !== "abandoned" && hasDeployScript(t.worktree),
+          holdsDeploy: this.store.leaseHolder(t.repo) === t.identifier,
+          deployQueuePos: pos >= 0 ? pos + 1 : null,
+          deployUrl: t.deploy_url,
+        };
+      }),
+      leases,
+      nextPollAt: this.nextPollAt,
+      lastPollError: this.lastPollError,
+      codingCount: active.filter((t) => CODING_STATES.includes(t.state)).length,
+      maxConcurrentAgents: this.cfg.maxConcurrentAgents,
+      events: this.store.recentEvents(8).map(({ ticket, kind, detail, at }) => ({ ticket, kind, detail, at })),
+    };
+  }
+}

@@ -1,0 +1,31 @@
+# local-harness config — copy to ~/.local-harness/config.yaml
+# LINEAR_API_KEY goes in your environment or ~/.local-harness/.env
+
+# Linear project name → local repo. Tickets moved to Todo in these projects get picked up.
+projects:
+  Tenant Fit:
+    repo: ~/dev/tenant-fit
+  Cherry Chores:
+    repo: ~/dev/cherry-chores
+    baseBranch: main          # optional, default: main
+
+# Everything below is optional (defaults shown).
+# pollIntervalSec: 30
+# maxConcurrentAgents: 3      # agents actively coding
+# maxLiveSessions: 8          # all open claude windows, incl. ones waiting on you
+# nudgeQuietSec: 15           # pane must be quiet this long before the harness types into it
+# port: 7878
+# tmuxSession: harness
+# worktreeRoot: ~/.local-harness/worktrees
+# ciTimeoutMin: 60
+# claude:
+#   permissionMode: auto        # auto | acceptEdits | manual | bypassPermissions | dontAsk | plan
+#   extraArgs: []
+# linearStates:               # must match your team's workflow state names
+#   todo: Todo
+#   inProgress: In Progress
+#   inReview: In Review
+#   done: Done
+
+# Deploys are NOT configured here. A repo opts in by committing an executable
+# `.harness/deploy` script — see README.

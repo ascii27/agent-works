@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Works</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Big+Shoulders:wght@600;800&family=Big+Shoulders+Stencil:wght@800&family=Space+Grotesk:wght@700&display=swap">
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/web/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='8' width='26' height='20' rx='7' fill='%238a949e'/%3E%3Crect x='6' y='11' width='20' height='14' rx='4' fill='%230b0e12'/%3E%3Crect x='10' y='15' width='3' height='5' fill='%237cf2c4'/%3E%3Crect x='19' y='15' width='3' height='5' fill='%237cf2c4'/%3E%3Cpath d='M5 9Q5 2 16 2Q27 2 27 9Z' fill='%23ffc21a'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="top">
+  <h1>Agent <span>Works</span></h1>
+  <span class="sum" id="sum"></span>
+  <span class="spacer"></span>
+  <nav class="chips" id="chips" aria-label="Filter by project"></nav>
+</header>
+<div class="banner" id="banner" hidden></div>
+<main class="work">
+  <section class="floor" aria-label="Agents by stage">
+    <div class="lanes" id="lanes"></div>
+    <div class="shelf" id="shelf" hidden></div>
+  </section>
+  <section class="tray" aria-labelledby="tray-h">
+    <h2 id="tray-h">Waiting on you <span class="count" id="count">0</span></h2>
+    <div class="asks" id="asks"></div>
+  </section>
+</main>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-label="Agent detail" aria-hidden="true">
+  <div class="d-head" id="d-head"></div>
+  <div class="d-actions" id="d-actions"></div>
+  <div class="pipeline" id="pipeline"></div>
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" data-tab="timeline" aria-selected="true">Timeline</button>
+    <button class="tab" role="tab" data-tab="terminal" aria-selected="false">Terminal</button>
+    <button class="tab" role="tab" data-tab="files" aria-selected="false">Files changed</button>
+  </div>
+  <div class="pane" id="p-timeline"></div>
+  <div class="pane" id="p-terminal" hidden>
+    <div class="term-wrap">
+      <div class="term-bar"><span class="live" id="term-live">● live</span><span>The real Claude session. Click inside and type exactly as you would in tmux.</span></div>
+      <div class="term-host" id="term-host"></div>
+    </div>
+  </div>
+  <div class="pane" id="p-files" hidden></div>
+  <form class="composer" id="composer">
+    <textarea id="composer-text" rows="1" placeholder="Message the agent…" aria-label="Message the agent"></textarea>
+    <button class="btn go" type="submit">Send</button>
+  </form>
+</aside>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script src="/vendor/xterm.js"></script>
+<script type="module" src="/web/app.js"></script>
+</body>
+</html>

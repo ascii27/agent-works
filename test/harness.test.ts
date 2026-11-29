@@ -1,0 +1,530 @@
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { normalizeConfig, type HarnessConfig } from "../src/config.ts";
+import { Store } from "../src/store.ts";
+import { Harness, AGENT_STOPPED_ALERT } from "../src/harness.ts";
+import { viewTicket } from "../src/view.ts";
+import { parseTranscript, lastAssistantText, type TimelineEvent } from "../src/transcript.ts";
+import { webState, sameOrigin } from "../src/web.ts";
+import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
+import type { Tmux } from "../src/tmux.ts";
+import { gh as realGh, type ChecksResult } from "../src/gh.ts";
+
+const sh = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+class FakeLinear implements LinearApi {
+  issues: LinearIssue[] = [];
+  comments_: { id: string; body: string }[] = [];
+  states: { id: string; key: StateKey }[] = [];
+  async listIssuesInState(project: string) {
+    return this.issues.filter((i) => i.stateName === "Todo" && (i as any).project === project);
+  }
+  async getIssue(id: string) {
+    return this.issues.find((i) => i.id === id)!;
+  }
+  async comments() {
+    return [];
+  }
+  async comment(id: string, body: string) {
+    this.comments_.push({ id, body });
+  }
+  async setState(issueId: string, _team: string, key: StateKey) {
+    this.states.push({ id: issueId, key });
+    const i = this.issues.find((x) => x.id === issueId)!;
+    i.stateName = { todo: "Todo", inProgress: "In Progress", inReview: "In Review", done: "Done" }[key];
+    i.stateType = key === "done" ? "completed" : "started";
+  }
+}
+
+class FakeTmux implements Tmux {
+  panes = new Map<string, { name: string; cwd: string; command: string }>();
+  pasted: { name: string; text: string }[] = [];
+  screenText = "";
+  keys: { name: string; keys: string[] }[] = [];
+  typed: { name: string; text: string }[] = [];
+  gridded: string[] = [];
+  private next = 1;
+  get windows() {
+    return new Map([...this.panes.values()].map((p) => [p.name, p]));
+  }
+  async hasSession() {
+    return true;
+  }
+  async windowExists() {
+    return false;
+  }
+  async killWindow() {}
+  async newAgentPane(o: { name: string; cwd: string; command: string }) {
+    const id = `%${this.next++}`;
+    this.panes.set(id, o);
+    return id;
+  }
+  async paneStatus(pane: string) {
+    return this.panes.has(pane) ? ("alive" as const) : ("missing" as const);
+  }
+  async activity() {
+    return 0;
+  }
+  async paste(pane: string, text: string) {
+    this.pasted.push({ name: this.panes.get(pane)!.name, text });
+  }
+  async capture() {
+    return this.screenText;
+  }
+  async sendKeys(pane: string, keys: string[]) {
+    this.keys.push({ name: this.panes.get(pane)!.name, keys });
+  }
+  async sendText(pane: string, text: string) {
+    this.typed.push({ name: this.panes.get(pane)!.name, text });
+  }
+  async screen() {
+    return { text: this.screenText, cursorX: 0, cursorY: 0, width: 80, height: 24 };
+  }
+  async killPane(pane: string) {
+    this.panes.delete(pane);
+  }
+  async focus() {}
+  async grid(_s: string, panes: { pane: string; name: string }[]) {
+    this.gridded = panes.map((p) => p.name);
+  }
+  async ungrid() {
+    this.gridded = [];
+  }
+}
+
+let root: string;
+let remote: string;
+let repo: string;
+let cfg: HarnessConfig;
+let linear: FakeLinear;
+let tmuxF: FakeTmux;
+let h: Harness;
+let checks: ChecksResult;
+let merged: number[];
+let deploys: { cmd: string; cwd: string }[];
+
+function issue(n: number, title: string): LinearIssue {
+  return {
+    id: `uuid-${n}`,
+    identifier: `TF-${n}`,
+    title,
+    description: `do ${title}`,
+    url: `https://linear.app/x/TF-${n}`,
+    branchName: `tf-${n}-branch`,
+    priority: 0,
+    createdAt: new Date(2026, 0, n),
+    teamId: "team",
+    stateName: "Todo",
+    stateType: "unstarted",
+    project: "Tenant Fit",
+  } as LinearIssue;
+}
+
+/** Simulate the agent committing a file in its worktree. */
+function agentCommit(id: string, file: string, content: string) {
+  const wt = h.store.getTicket(id)!.worktree;
+  writeFileSync(join(wt, file), content);
+  sh(wt, "add", ".");
+  sh(wt, "commit", "-qm", `${id}: ${file}`);
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "harness-test-"));
+  remote = join(root, "remote.git");
+  repo = join(root, "repo");
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
+  execFileSync("git", ["clone", "-q", remote, repo]);
+  sh(repo, "config", "user.email", "t@t");
+  sh(repo, "config", "user.name", "t");
+  writeFileSync(join(repo, "README.md"), "hi\n");
+  execFileSync("mkdir", ["-p", join(repo, ".harness")]);
+  writeFileSync(join(repo, ".harness/deploy"), "#!/bin/bash\necho deployed $1 to https://tf-vm.exe.xyz/\n", { mode: 0o755 });
+  sh(repo, "add", ".");
+  sh(repo, "commit", "-qm", "init");
+  sh(repo, "push", "-q", "origin", "HEAD:main");
+
+  cfg = normalizeConfig({
+    worktreeRoot: join(root, "wt"),
+    maxConcurrentAgents: 2,
+    projects: { "Tenant Fit": { repo } },
+  });
+  linear = new FakeLinear();
+  tmuxF = new FakeTmux();
+  checks = { status: "pass" };
+  merged = [];
+  deploys = [];
+  const fakeGh: typeof realGh = {
+    ...realGh,
+    async ensureDraftPr(_cwd, branch) {
+      return { number: 100 + Number(branch.match(/\d+/)![0]), url: `https://github.com/x/y/pull/${branch}` };
+    },
+    async markReady() {},
+    async checks() {
+      return checks;
+    },
+    async failedLogTail() {
+      return "boom";
+    },
+    async squashMerge(repoDir, pr) {
+      // Emulate GitHub squash-merging the branch into main on the remote.
+      const id = `TF-${pr - 100}`;
+      const t = h.store.getTicket(id)!;
+      sh(repoDir, "fetch", "-q", "origin");
+      const tmp = join(root, `merge-${pr}`);
+      execFileSync("git", ["clone", "-q", remote, tmp]);
+      sh(tmp, "config", "user.email", "t@t");
+      sh(tmp, "config", "user.name", "t");
+      sh(tmp, "merge", "--squash", `origin/${t.branch}`);
+      sh(tmp, "commit", "-qm", `squash ${id}`);
+      sh(tmp, "push", "-q", "origin", "HEAD:main");
+      merged.push(pr);
+      return sh(tmp, "rev-parse", "HEAD");
+    },
+    async deleteRemoteBranch() {},
+  };
+  const store = new Store(":memory:");
+  h = new Harness(cfg, store, {
+    linear,
+    tmux: tmuxF,
+    gh: fakeGh,
+    home: join(root, "home"),
+    sleep: async () => {},
+    shell: async (cmd, cwd, logFile, env) => {
+      deploys.push({ cmd: `deploy ${env.HARNESS_BRANCH} (${env.HARNESS_MODE})`, cwd });
+      execFileSync("mkdir", ["-p", join(logFile, "..")]);
+      writeFileSync(logFile, `ok\nhttps://tf-vm.exe.xyz/\n`);
+      return 0;
+    },
+  });
+});
+
+const settle = () => new Promise((r) => setTimeout(r, 50));
+
+test("picks up Todo tickets, creates worktree + session, respects concurrency", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"), issue(3, "three"));
+  await h.pollOnce();
+  const active = h.store.activeTickets();
+  assert.deepEqual(active.map((t) => t.identifier), ["TF-1", "TF-2"]);
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "working");
+  assert.ok(existsSync(join(t.worktree, "README.md")));
+  assert.equal(sh(t.worktree, "rev-parse", "--abbrev-ref", "HEAD"), "tf-1-branch");
+  assert.ok(tmuxF.windows.has("TF-1"));
+  const dir = h.sessionDir("TF-1");
+  const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+  assert.ok(settings.hooks.Stop[0].hooks[0].command.includes("HARNESS_TICKET=TF-1"));
+  assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /You are running inside local-harness/);
+  assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /TF-1 — one/);
+  assert.match(readFileSync(join(dir, "launch.sh"), "utf8"), /--session-id/);
+  assert.ok(linear.states.some((s) => s.id === "uuid-1" && s.key === "inProgress"));
+});
+
+test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → ship → merge flow", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await h.onHook("TF-1", "Stop", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+
+  const wt = h.store.getTicket("TF-1")!.worktree;
+  execFileSync("mkdir", ["-p", join(wt, "web")]);
+  writeFileSync(join(wt, "web/app.ts"), "x");
+  let r = await h.ready("TF-1");
+  assert.equal(r.ok, false);
+  assert.match(r.message, /uncommitted/);
+
+  sh(wt, "add", ".");
+  sh(wt, "commit", "-qm", "work");
+  r = await h.ready("TF-1");
+  assert.equal(r.ok, true, r.message);
+  await settle();
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "verifying");
+  assert.equal(t.pr_number, 101);
+  assert.deepEqual(deploys.map((d) => d.cmd), ["deploy tf-1-branch (branch)"]);
+  assert.equal(h.store.leaseHolder(repo), "TF-1");
+  assert.equal(t.deploy_url, "https://tf-vm.exe.xyz/");
+  assert.ok(linear.states.some((s) => s.key === "inReview"));
+  const told = [...h.store.pendingNudges("TF-1").map((n) => n.text), ...tmuxF.pasted.map((p) => p.text)].join("\n");
+  assert.match(told, /Deployed .* to https:\/\/tf-vm\.exe\.xyz\/.*ready to verify/s);
+  assert.match(readFileSync(join(h.home, "sessions/TF-1/launch.sh"), "utf8"), /--permission-mode auto/);
+  assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
+
+  // Feedback round: agent commits again, Stop → auto push + redeploy, no alert.
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+  writeFileSync(join(wt, "web/app.ts"), "y");
+  sh(wt, "commit", "-qam", "feedback");
+  await h.onHook("TF-1", "Stop", {});
+  await settle();
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null);
+  assert.equal(deploys.length, 2);
+  assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
+
+  // Ship (agent busy during the call, then Stop triggers merge).
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+  r = await h.ship("TF-1");
+  assert.equal(r.ok, true);
+  assert.equal(h.store.getTicket("TF-1")!.state, "merge_queued");
+  await h.onHook("TF-1", "Stop", {});
+  await settle();
+  await h.processMergeQueue(repo);
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "done", t.note ?? "");
+  assert.deepEqual(merged, [101]);
+  assert.ok(!tmuxF.windows.has("TF-1"));
+  assert.ok(!existsSync(t.worktree));
+  assert.equal(h.store.leaseHolder(repo), null);
+  assert.equal(deploys.at(-1)!.cmd, "deploy main (main)");
+  assert.ok(linear.states.some((s) => s.key === "done"));
+});
+
+test("deploy slot queues second ticket and hands over after merge; siblings get rebase nudge", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  for (const id of ["TF-1", "TF-2"]) {
+    execFileSync("mkdir", ["-p", join(h.store.getTicket(id)!.worktree, "web")]);
+    agentCommit(id, `web/${id}.ts`, id);
+  }
+  await h.ready("TF-1");
+  await settle();
+  await h.ready("TF-2");
+  await settle();
+  assert.equal(h.store.getTicket("TF-2")!.state, "waiting_deploy");
+  assert.equal(h.store.leaseHolder(repo), "TF-1");
+
+  await h.ship("TF-1");
+  await h.onHook("TF-1", "Stop", {});
+  await h.processMergeQueue(repo);
+  await settle();
+  assert.equal(h.store.getTicket("TF-1")!.state, "done");
+  assert.equal(h.store.leaseHolder(repo), "TF-2");
+  assert.equal(h.store.getTicket("TF-2")!.state, "verifying");
+  assert.equal(deploys.at(-1)!.cmd, "deploy tf-2-branch (branch)");
+  const all = [...tmuxF.pasted.filter((p) => p.name === "TF-2").map((p) => p.text), ...h.store.pendingNudges("TF-2").map((n) => n.text)];
+  assert.ok(all.some((t) => /TF-1 .*merged/.test(t)), JSON.stringify(all));
+});
+
+test("overlapping files nudge both agents once", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  agentCommit("TF-1", "shared.ts", "a");
+  await h.onHook("TF-1", "Stop", {});
+  agentCommit("TF-2", "shared.ts", "b");
+  await h.onHook("TF-2", "Stop", {});
+  // Agents are alerted (stopped while working), so nudges stay queued.
+  assert.equal(h.store.pendingNudges("TF-1").length, 1);
+  assert.equal(h.store.pendingNudges("TF-2").length, 1);
+  assert.match(h.store.pendingNudges("TF-2")[0].text, /shared\.ts/);
+  await h.onHook("TF-2", "Stop", {});
+  assert.equal(h.store.pendingNudges("TF-2").length, 1, "not re-nudged for the same overlap");
+  assert.equal(await h.deliverNudges("TF-2", true), true);
+  assert.equal(h.store.pendingNudges("TF-2").length, 0);
+});
+
+test("CI failure returns ticket to verifying and nudges the agent", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  agentCommit("TF-1", "a.ts", "a");
+  await h.ready("TF-1");
+  await settle();
+  assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
+  checks = { status: "fail", summary: "- test: link" };
+  await h.ship("TF-1");
+  await h.onHook("TF-1", "Stop", {});
+  await h.processMergeQueue(repo);
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "verifying");
+  assert.equal(t.note, "CI failed");
+  assert.ok(tmuxF.pasted.some((p) => /CI failed/.test(p.text)) || h.store.pendingNudges("TF-1").some((n) => /CI failed/.test(n.text)));
+  assert.deepEqual(merged, []);
+});
+
+test("canceled in Linear pauses the ticket", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  linear.issues[0].stateType = "canceled";
+  linear.issues[0].stateName = "Canceled";
+  await h.pollOnce();
+  assert.equal(h.store.getTicket("TF-1")!.state, "paused");
+});
+
+test("tick flags a folder-trust prompt that blocks before hooks fire", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  tmuxF.screenText = "Quick safety check: Is this a project you created or one you trust?\n Yes, I trust this folder";
+  await h.tick();
+  assert.match(h.store.getTicket("TF-1")!.alert ?? "", /trust the worktree folder/);
+  await h.onHook("TF-1", "SessionStart", {});
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+});
+
+test("repo without .harness/deploy skips deploy; YAML config parses", async () => {
+  const { parse } = await import("yaml");
+  const c = normalizeConfig(parse("projects:\n  Tenant Fit:\n    repo: ~/dev/tf\nmaxConcurrentAgents: 5\n"));
+  assert.equal(c.projects[0].linearProject, "Tenant Fit");
+  assert.equal(c.projects[0].baseBranch, "main");
+  assert.equal(c.maxConcurrentAgents, 5);
+  assert.ok(!c.projects[0].repo.startsWith("~"));
+
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const wt = h.store.getTicket("TF-1")!.worktree;
+  sh(wt, "rm", "-q", ".harness/deploy");
+  sh(wt, "commit", "-qm", "no deploy");
+  await h.ready("TF-1");
+  await settle();
+  assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
+  assert.equal(deploys.length, 0);
+  assert.equal(h.store.leaseHolder(repo), null);
+});
+
+test("grid tiles live agent panes; panes are tracked by id", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  assert.match(h.store.getTicket("TF-1")!.pane_id ?? "", /^%\d+$/);
+  const r = await h.grid();
+  assert.equal(r.ok, true);
+  assert.deepEqual(tmuxF.gridded, ["TF-1", "TF-2"]);
+  await h.restart("TF-1"); // relaunch gets a fresh pane, old one killed
+  assert.equal(tmuxF.panes.size, 2);
+  await h.ungrid();
+  assert.deepEqual(tmuxF.gridded, []);
+});
+
+test("questions from Claude become cards and are answered by keystroke", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const questions = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red" }, { label: "Blue (Recommended)" }] }];
+  await h.onHook("TF-1", "PermissionRequest", { tool_name: "AskUserQuestion", tool_input: { questions }, transcript_path: "/tmp/x.jsonl" });
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.transcript_path, "/tmp/x.jsonl");
+  assert.equal(t.alert, "Has a question");
+  const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  assert.equal(v.face, "alert");
+  assert.equal(v.card?.kind, "question");
+  // A later Notification must not overwrite the detailed ask.
+  await h.onHook("TF-1", "Notification", { message: "Claude needs your permission" });
+  assert.equal(h.store.getTicket("TF-1")!.alert, "Has a question");
+
+  const r = await h.answerQuestion("TF-1", [{ option: 2 }]);
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual(tmuxF.keys.at(-1), { name: "TF-1", keys: ["2"] });
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+  assert.equal(t.alert, null);
+
+  // Free text picks "Type something." (options + 1), types, then Enter.
+  await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions } });
+  await h.answerQuestion("TF-1", [{ text: "green" }]);
+  assert.deepEqual(tmuxF.keys.slice(-2).map((k) => k.keys), [["3"], ["Enter"]]);
+  assert.deepEqual(tmuxF.typed.at(-1), { name: "TF-1", text: "green" });
+  // Answering again is refused rather than typing into whatever is on screen now.
+  assert.equal((await h.answerQuestion("TF-1", [{ option: 1 }])).ok, false);
+});
+
+test("permission prompts show the command and the on-screen options", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await h.onHook("TF-1", "PermissionRequest", { tool_name: "Bash", tool_input: { command: "npm install x", description: "Install x" } });
+  tmuxF.screenText = [
+    " Bash command",
+    "   npm install x",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. Yes, and always allow access to /very/long/path",
+    "      from this project",
+    "   3. No",
+    " Esc to cancel · Tab to amend",
+  ].join("\n");
+  const opts = await h.permissionChoices("TF-1");
+  assert.deepEqual(opts, [
+    { n: 1, label: "Yes" },
+    { n: 2, label: "Yes, and always allow access to /very/long/path from this project" },
+    { n: 3, label: "No" },
+  ]);
+  const v = viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: opts, deployHolder: null });
+  assert.equal(v.status, "Wants to run a command");
+  assert.equal(v.card?.kind, "permission");
+
+  const r = await h.answerPermission("TF-1", 3, "use pnpm instead");
+  assert.equal(r.ok, true);
+  assert.deepEqual(tmuxF.keys.at(-1)!.keys, ["3"]);
+  assert.equal(tmuxF.pasted.at(-1)!.text, "use pnpm instead");
+  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+
+  // PostToolUse clears a pending ask (e.g. answered in tmux directly).
+  await h.onHook("TF-1", "PermissionRequest", { tool_name: "Bash", tool_input: { command: "ls" } });
+  await h.onHook("TF-1", "PostToolUse", {});
+  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+  // Web terminal keys are allow-listed.
+  await h.sendKeys("TF-1", [{ text: "hi" }, { key: "Enter" }, { key: "kill-server" }]);
+  assert.deepEqual(tmuxF.keys.at(-1)!.keys, ["Enter"]);
+  assert.equal(tmuxF.typed.at(-1)!.text, "hi");
+});
+
+test("resumed sessions get the new hook settings, including PermissionRequest", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const file = join(h.sessionDir("TF-1"), "settings.json");
+  writeFileSync(file, JSON.stringify({ hooks: {} }));
+  await h.restart("TF-1");
+  const s = JSON.parse(readFileSync(file, "utf8"));
+  assert.ok(s.hooks.PermissionRequest);
+  assert.equal(s.hooks.PreToolUse[0].matcher, "AskUserQuestion");
+});
+
+test("transcript parses into a readable timeline", () => {
+  const cwd = "/wt/TF-1";
+  const lines = [
+    { type: "user", timestamp: "t1", cwd, message: { content: "Work on TF-1" } },
+    { type: "assistant", timestamp: "t2", cwd, message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text: "Plan: do it." }] } },
+    { type: "assistant", timestamp: "t3", cwd, message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: `cd ${cwd} && npm test`, description: "Run tests" } }] } },
+    { type: "assistant", timestamp: "t3", cwd, message: { content: [{ type: "tool_use", id: "b", name: "Edit", input: { file_path: `${cwd}/src/a.ts` } }] } },
+    { type: "user", timestamp: "t4", cwd, message: { content: [{ type: "tool_result", tool_use_id: "a", is_error: false }, { type: "tool_result", tool_use_id: "b", is_error: true }] } },
+    { type: "user", timestamp: "t5", cwd, message: { content: "<system-reminder>noise</system-reminder>" } },
+    { type: "user", timestamp: "t6", cwd, message: { content: "[harness] Deployed abc to https://x/" } },
+    { type: "assistant", timestamp: "t7", cwd, isSidechain: true, message: { content: [{ type: "text", text: "subagent chatter" }] } },
+    { type: "assistant", timestamp: "t8", cwd, message: { content: [{ type: "text", text: "It's live at https://x/." }] } },
+  ];
+  const ev = parseTranscript(lines.map((l) => JSON.stringify(l)).join("\n") + "\nnot json\n");
+  assert.deepEqual(
+    ev.map((e) => e.kind),
+    ["user", "assistant", "tools", "harness", "assistant"],
+  );
+  const tools = ev[2] as Extract<TimelineEvent, { kind: "tools" }>;
+  assert.deepEqual(
+    tools.tools.map((t) => [t.summary, t.code, t.ok]),
+    [
+      ["Run tests", "npm test", true],
+      ["Edited", "src/a.ts", false],
+    ],
+  );
+  assert.equal(lastAssistantText(ev), "It's live at https://x/.");
+});
+
+test("web: verifying tickets get a review card; requests must come from our own origin", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.updateTicket("TF-1", { state: "verifying", busy: 0, deploy_url: "https://tf-vm.exe.xyz/" });
+  const state = await webState(h);
+  const v = state.tickets[0];
+  assert.equal(v.stage, "review");
+  assert.equal(v.face, "happy");
+  assert.equal(v.card?.kind, "review");
+  assert.equal(state.projects[0].name, "Tenant Fit");
+
+  const req = (host: string, origin?: string) => ({ headers: { host, ...(origin ? { origin } : {}) } }) as any;
+  assert.equal(sameOrigin(req("127.0.0.1:7878"), 7878), true);
+  assert.equal(sameOrigin(req("localhost:7878", "http://localhost:7878"), 7878), true);
+  assert.equal(sameOrigin(req("evil.example:7878"), 7878), false); // DNS rebinding
+  assert.equal(sameOrigin(req("127.0.0.1:7878", "https://evil.example"), 7878), false); // cross-site POST
+});

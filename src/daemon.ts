@@ -1,0 +1,153 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { HARNESS_HOME, loadConfig } from "./config.ts";
+import { Store } from "./store.ts";
+import { Linear } from "./linear.ts";
+import { tmux } from "./tmux.ts";
+import { Harness, type CmdResult, type Deps } from "./harness.ts";
+import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
+
+export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
+export const PID_FILE = join(HARNESS_HOME, "daemon.pid");
+
+function readBody(req: IncomingMessage): Promise<any> {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (c) => (data += c));
+    req.on("end", () => {
+      try {
+        resolve(data ? JSON.parse(data) : {});
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function send(res: ServerResponse, code: number, body: unknown) {
+  res.writeHead(code, { "content-type": typeof body === "string" ? "text/plain" : "application/json" });
+  res.end(typeof body === "string" ? body : JSON.stringify(body));
+}
+
+export async function runCommand(h: Harness, cmd: string, ticket: string | undefined, args: string[]): Promise<CmdResult> {
+  const need = () => {
+    if (!ticket) throw new Error("no ticket given (pass one, or run inside an agent pane where HARNESS_TICKET is set)");
+    return ticket;
+  };
+  switch (cmd) {
+    case "ready":
+      return h.ready(need());
+    case "ship":
+      return h.ship(need());
+    case "deploy": {
+      const t = h.store.getTicket(need());
+      if (t && h.store.leaseHolder(t.repo) !== t.identifier) return { ok: true, message: h.requestDeploy(t.identifier) };
+      return h.deployTicket(need());
+    }
+    case "take-deploy":
+      return h.takeDeploy(need());
+    case "note":
+      return h.note(need(), args.join(" "));
+    case "status":
+      return h.status(need());
+    case "siblings":
+      return h.siblingsText(need());
+    case "abandon":
+      return h.abandon(need());
+    case "restart":
+      return h.restart(need());
+    case "nudge": {
+      const sent = await h.deliverNudges(need(), true);
+      return { ok: true, message: sent ? "Delivered pending messages." : "Nothing delivered." };
+    }
+    case "grid":
+      return h.grid();
+    case "ungrid":
+      return h.ungrid();
+    case "poll":
+      await h.pollOnce();
+      return { ok: true, message: "Polled Linear." };
+    default:
+      return { ok: false, message: `unknown command ${cmd}` };
+  }
+}
+
+async function replaySpool(h: Harness) {
+  if (!existsSync(SPOOL_FILE)) return;
+  const tmp = SPOOL_FILE + ".replaying";
+  renameSync(SPOOL_FILE, tmp);
+  const lines = readFileSync(tmp, "utf8").split("\n").filter(Boolean);
+  for (const line of lines) {
+    try {
+      const ev = JSON.parse(line);
+      await h.onHook(ev.ticket, ev.event, ev.payload);
+    } catch {
+      /* ignore malformed */
+    }
+  }
+  unlinkSync(tmp);
+  h.store.log(null, "spool-replayed", `${lines.length} event(s)`);
+}
+
+export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harness> {
+  const cfg = await loadConfig();
+  const apiKey = process.env.LINEAR_API_KEY;
+  if (!apiKey && !overrides.linear) throw new Error("LINEAR_API_KEY is not set (create a personal API key in Linear → Settings → API)");
+  const store = new Store(join(HARNESS_HOME, "state.db"));
+  const h = new Harness(cfg, store, { linear: overrides.linear ?? new Linear(apiKey!, cfg.linearStates), tmux, ...overrides });
+
+  await h.recover();
+  await replaySpool(h);
+  const key = webKey(HARNESS_HOME);
+
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      // Only this machine's own tools and our own web page may talk to the daemon.
+      if (!sameOrigin(req, cfg.port)) return send(res, 403, { ok: false, message: "forbidden" });
+      if (await handleWeb(h, key, req, res)) return;
+      if (req.method === "GET" && url.pathname === "/state") return send(res, 200, h.snapshot());
+      if (req.method === "GET" && url.pathname === "/alerts") {
+        const n = store.activeTickets().filter((t) => t.alert).length;
+        return send(res, 200, n ? `⚠ ${n} need you` : "");
+      }
+      if (req.method === "POST" && url.pathname === "/hook") {
+        const body = await readBody(req);
+        send(res, 200, { ok: true }); // never block Claude on harness work
+        await h.onHook(body.ticket, body.event, body.payload).catch((e) => store.log(body.ticket, "hook-error", String(e)));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/cmd") {
+        const body = await readBody(req);
+        const r = await runCommand(h, body.cmd, body.ticket, body.args ?? []);
+        return send(res, 200, r);
+      }
+      if (req.method === "POST" && url.pathname === "/shutdown") {
+        send(res, 200, { ok: true });
+        setTimeout(() => process.exit(0), 100);
+        return;
+      }
+      send(res, 404, { ok: false, message: "not found" });
+    } catch (e) {
+      if (!res.headersSent) send(res, 500, { ok: false, message: (e as Error).message });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(cfg.port, "127.0.0.1", () => resolve());
+  });
+  writeFileSync(PID_FILE, String(process.pid));
+  console.log(`local-harness daemon listening on 127.0.0.1:${cfg.port}; polling every ${cfg.pollIntervalSec}s`);
+  console.log(`Agent Works: ${webUrl(cfg.port, key)}`);
+
+  const loop = async () => {
+    await h.pollOnce();
+    setTimeout(loop, cfg.pollIntervalSec * 1000);
+  };
+  void loop();
+  setInterval(() => void h.tick().catch((e) => store.log(null, "tick-error", String(e))), 5000);
+  return h;
+}
