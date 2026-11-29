@@ -9,7 +9,8 @@ import { Store } from "../src/store.ts";
 import { Harness, AGENT_STOPPED_ALERT } from "../src/harness.ts";
 import { viewTicket } from "../src/view.ts";
 import { parseTranscript, lastAssistantText, type TimelineEvent } from "../src/transcript.ts";
-import { webState, sameOrigin } from "../src/web.ts";
+import { webState, sameOrigin, readSettings, saveSettings } from "../src/web.ts";
+import { readForm } from "../src/settings.ts";
 import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
 import type { Tmux } from "../src/tmux.ts";
 import { gh as realGh, type ChecksResult } from "../src/gh.ts";
@@ -527,4 +528,51 @@ test("web: verifying tickets get a review card; requests must come from our own 
   assert.equal(sameOrigin(req("localhost:7878", "http://localhost:7878"), 7878), true);
   assert.equal(sameOrigin(req("evil.example:7878"), 7878), false); // DNS rebinding
   assert.equal(sameOrigin(req("127.0.0.1:7878", "https://evil.example"), 7878), false); // cross-site POST
+});
+
+test("settings: saving edits config.yaml in place, keeps comments, and applies live", async () => {
+  const file = join(root, "config.yaml");
+  writeFileSync(
+    file,
+    `# my harness\nprojects:\n  Tenant Fit:\n    repo: ${repo}\nmaxConcurrentAgents: 2   # coding at once\nworktreeRoot: ${join(root, "wt")}\n`,
+  );
+  const s = await readSettings(h, file);
+  assert.deepEqual(s.checks[0], { exists: true, git: true, branch: true, deploy: true });
+  const form = structuredClone(s.form);
+  form.maxConcurrentAgents = 5;
+  form.pollIntervalSec = 60;
+  form.port = 9999;
+  form.linearStates.inReview = "Ready for QA";
+  form.projects.push({ name: "Eva", repo: "~/dev/eva", baseBranch: "develop" });
+  const r = await saveSettings(h, { settings: form }, file);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.restart, ["port"]);
+
+  const text = readFileSync(file, "utf8");
+  assert.match(text, /^# my harness/);
+  assert.match(text, /maxConcurrentAgents: 5 # coding at once/);
+  assert.match(text, /Eva:\n    repo: ~\/dev\/eva\n    baseBranch: develop/);
+  assert.equal(readForm(file).linearStates.inReview, "Ready for QA");
+
+  // Live: limits, states and projects change now; the port waits for a restart.
+  assert.equal(h.cfg.maxConcurrentAgents, 5);
+  assert.equal(h.cfg.pollIntervalSec, 60);
+  assert.equal(h.cfg.linearStates.inReview, "Ready for QA");
+  assert.equal(h.cfg.projects.length, 2);
+  assert.equal(h.cfg.port, 7878);
+});
+
+test("settings: bad values and removing a project with work in progress are refused", async () => {
+  const file = join(root, "config.yaml");
+  writeFileSync(file, `projects:\n  Tenant Fit:\n    repo: ${repo}\n`);
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const form = (await readSettings(h, file)).form;
+  await assert.rejects(saveSettings(h, { settings: { ...form, maxConcurrentAgents: 0 } }, file), /whole number from 1/);
+  await assert.rejects(
+    saveSettings(h, { settings: { ...form, projects: [{ name: "Other", repo, baseBranch: "main" }] } }, file),
+    /TF-1 is still in progress in Tenant Fit/,
+  );
+  await assert.rejects(saveSettings(h, { settings: form, linearKey: "not-a-key" }, file), /Linear personal API key/);
+  assert.equal(readFileSync(file, "utf8"), `projects:\n  Tenant Fit:\n    repo: ${repo}\n`); // untouched
 });

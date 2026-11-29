@@ -1,5 +1,6 @@
 // Agent Works web board. Vanilla ES module, no build step.
 import { bot } from "/web/bot.js";
+import { initSettings, openSettings } from "/web/settings.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -761,9 +762,7 @@ function render() {
   const waiting = tickets.filter((t) => t.card).length;
   $("#sum").innerHTML = `<b>${tickets.length}</b> ${tickets.length === 1 ? "bot" : "bots"} on the line, <b>${waiting}</b> waiting on you`;
   document.title = waiting ? `(${waiting}) Agent Works` : "Agent Works";
-  const banner = $("#banner");
-  banner.hidden = !S.data.lastPollError;
-  if (S.data.lastPollError) banner.textContent = `Couldn't check Linear for new tickets: ${S.data.lastPollError}`;
+  renderBanner();
   renderChips();
   renderLanes();
   renderCards();
@@ -776,6 +775,19 @@ function render() {
   }
 }
 
+function renderBanner() {
+  const banner = $("#banner");
+  const msg = S.data.configError
+    ? `config.yaml has a problem, so the harness is still using the last good settings: ${S.data.configError}`
+    : S.data.lastPollError
+      ? `Couldn't check Linear for new tickets: ${S.data.lastPollError}`
+      : "";
+  banner.hidden = !msg;
+  if (!msg) return;
+  banner.innerHTML = `${esc(msg)} <button type="button" class="linkish" data-open-settings>Open settings</button>`;
+  $("[data-open-settings]", banner).onclick = openSettings;
+}
+
 async function refresh() {
   try {
     const res = await fetch("/api/state");
@@ -785,7 +797,6 @@ async function refresh() {
     }
     S.data = await res.json();
     render();
-    $("#banner").hidden = !S.data.lastPollError;
   } catch {
     const banner = $("#banner");
     banner.hidden = false;
@@ -794,6 +805,7 @@ async function refresh() {
   return true;
 }
 
+initSettings({ toast });
 document.querySelectorAll(".tab").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
 $("#scrim").onclick = closeDrawer;
 addEventListener("keydown", (e) => {

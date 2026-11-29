@@ -80,6 +80,8 @@ echo "https://tenant-fit.exe.xyz/"
 
 Cards answer prompts by pressing the matching keys in the agent's tmux pane, so answering in tmux instead works too. Multi-select questions need the terminal tab.
 
+**Settings.** The Settings button (top right) edits `~/.agent-works/config.yaml`: projects, how many agents run at once, permission mode, Linear key and state names, timing. Saving keeps the file's comments, and most changes apply immediately. Port, tmux session name and worktree folder apply at the next `harness start`. Hand edits to the file are picked up too. If one breaks the file, the board says so and the harness keeps running on the last good settings. Each project shows whether its repo has the base branch and an executable `.harness/deploy` on it.
+
 **Access.** The board can type into your Claude sessions, so it's locked to this machine and to a random key in `~/.agent-works/web-key`. `harness web` (and `harness start`) print the URL that includes the key. Opening that URL once signs the browser in.
 
 ## Day to day

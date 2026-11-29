@@ -29,6 +29,10 @@ export interface LinearApi {
   comments(id: string): Promise<LinearComment[]>;
   comment(id: string, body: string): Promise<void>;
   setState(issueId: string, teamId: string, key: StateKey): Promise<void>;
+  /** For the settings form's pickers. Optional so test fakes can skip them. */
+  projectNames?(): Promise<string[]>;
+  stateNames?(): Promise<string[]>;
+  setApiKey?(apiKey: string): void;
 }
 
 export class Linear implements LinearApi {
@@ -37,6 +41,21 @@ export class Linear implements LinearApi {
 
   constructor(apiKey: string, private names: LinearStateNames) {
     this.client = new LinearClient({ apiKey });
+  }
+
+  setApiKey(apiKey: string) {
+    this.client = new LinearClient({ apiKey });
+    this.stateCache.clear();
+  }
+
+  async projectNames() {
+    const res = await this.client.projects({ first: 250 });
+    return [...new Set(res.nodes.map((p) => p.name))].sort((a, b) => a.localeCompare(b));
+  }
+
+  async stateNames() {
+    const res = await this.client.workflowStates({ first: 250 });
+    return [...new Set(res.nodes.map((s) => s.name))].sort((a, b) => a.localeCompare(b));
   }
 
   private async toIssue(i: any): Promise<LinearIssue> {

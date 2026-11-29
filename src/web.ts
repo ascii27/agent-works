@@ -7,6 +7,18 @@ import type { Harness } from "./harness.ts";
 import { readTimeline, lastAssistantText } from "./transcript.ts";
 import { PROJECT_COLORS, viewTicket } from "./view.ts";
 import { runCommand } from "./daemon.ts";
+import { configPath, HARNESS_HOME, loadConfig } from "./config.ts";
+import {
+  checkRepo,
+  maskKey,
+  PERMISSION_MODES,
+  readForm,
+  RESTART_FIELDS,
+  tildify,
+  validateForm,
+  writeForm,
+  writeLinearKey,
+} from "./settings.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB_DIR = join(ROOT, "web");
@@ -124,6 +136,7 @@ export async function webState(h: Harness) {
     tickets,
     shippedToday,
     lastPollError: h.lastPollError,
+    configError: h.configError,
     nextPollAt: h.nextPollAt,
     events: h.store.recentEvents(12).map(({ ticket, kind, detail, at }) => ({ ticket, kind, detail, at })),
   };
@@ -154,6 +167,55 @@ async function act(h: Harness, body: any) {
       return { ok: false, message: `unknown action ${body.action}` };
   }
 }
+
+/** The settings form's data: the config file's values, plus what the form needs to explain them. */
+export async function readSettings(h: Harness, file = configPath()) {
+  const form = readForm(file);
+  const onFile = await loadConfig().catch(() => null);
+  const active = h.store.activeTickets();
+  return {
+    form,
+    file: tildify(file),
+    permissionModes: PERMISSION_MODES,
+    linearKey: maskKey(process.env.LINEAR_API_KEY),
+    // Saved, but the running daemon still uses the old value until it restarts.
+    restartNeeded: onFile ? RESTART_FIELDS.filter((k) => onFile[k] !== h.cfg[k]) : [],
+    running: Object.fromEntries(RESTART_FIELDS.map((k) => [k, k === "worktreeRoot" ? tildify(h.cfg[k]) : h.cfg[k]])),
+    checks: form.projects.map((p) => checkRepo(p.repo, p.baseBranch)),
+    busyProjects: [...new Set(active.map((t) => t.project))],
+  };
+}
+
+/** Saves the settings form to config.yaml (and the Linear key to .env), then applies it to the running harness. */
+export async function saveSettings(h: Harness, body: any, file = configPath()) {
+  const { form, config } = validateForm(body?.settings);
+  const names = new Set(config.projects.map((p) => p.linearProject));
+  const stranded = h.store.activeTickets().filter((t) => !names.has(t.project));
+  if (stranded.length) {
+    const ids = stranded.map((t) => t.identifier).join(", ");
+    const projects = [...new Set(stranded.map((t) => t.project))].join(", ");
+    throw new Error(`${ids} ${stranded.length === 1 ? "is" : "are"} still in progress in ${projects}. Ship or abandon ${stranded.length === 1 ? "it" : "them"} before removing the project.`);
+  }
+  const apiKey = typeof body?.linearKey === "string" ? body.linearKey.trim() : "";
+  if (apiKey) {
+    writeLinearKey(HARNESS_HOME, apiKey);
+    process.env.LINEAR_API_KEY = apiKey;
+    h.linear.setApiKey?.(apiKey);
+  }
+  const before = new Set(h.cfg.projects.map((p) => p.linearProject));
+  writeForm(file, form);
+  const restart = h.applyConfig(config);
+  h.configError = null;
+  h.store.log(null, "settings-saved", restart.length ? `restart needed for ${restart.join(", ")}` : "applied");
+  // A new project or key: look for its tickets now instead of at the next poll.
+  if (apiKey || config.projects.some((p) => !before.has(p.linearProject))) void h.pollOnce().catch(() => {});
+  const message = restart.length
+    ? `Saved. ${restart.map((k) => FIELD_NAMES[k]).join(" and ")} ${restart.length === 1 ? "changes" : "change"} the next time you run harness start.`
+    : "Saved. The harness is using the new settings.";
+  return { ok: true, message, restart };
+}
+
+const FIELD_NAMES: Record<string, string> = { port: "The port", tmuxSession: "The tmux session name", worktreeRoot: "The worktree folder" };
 
 /**
  * Handles "/", static assets and /api/*. Returns false for paths it doesn't own.
@@ -210,6 +272,20 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     if (req.method === "GET" && m) {
       if (!h.store.getTicket(m[1])) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
       return json(res, 200, { screen: await h.screen(m[1]) }), true;
+    }
+    if (req.method === "GET" && path === "/api/settings") return json(res, 200, await readSettings(h)), true;
+    if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;
+    if (req.method === "POST" && path === "/api/settings/check") {
+      const b = await readJson(req);
+      return json(res, 200, checkRepo(String(b?.repo ?? ""), String(b?.baseBranch ?? "main"))), true;
+    }
+    if (req.method === "GET" && path === "/api/settings/linear") {
+      try {
+        const [projects, states] = await Promise.all([h.linear.projectNames?.() ?? [], h.linear.stateNames?.() ?? []]);
+        return json(res, 200, { ok: true, projects, states }), true;
+      } catch (e) {
+        return json(res, 200, { ok: false, message: (e as Error).message, projects: [], states: [] }), true;
+      }
     }
     if (req.method === "POST" && path === "/api/act") {
       const r = await act(h, await readJson(req));

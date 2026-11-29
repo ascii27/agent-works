@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, unlinkSync, watchFile, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { HARNESS_HOME, loadConfig } from "./config.ts";
+import { configPath, HARNESS_HOME, loadConfig } from "./config.ts";
 import { Store } from "./store.ts";
 import { Linear } from "./linear.ts";
 import { tmux } from "./tmux.ts";
@@ -148,6 +148,20 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
     setTimeout(loop, cfg.pollIntervalSec * 1000);
   };
   void loop();
+  // config.yaml is the source of truth: pick up edits made by hand or by the web board's settings.
+  watchFile(configPath(), { interval: 1500 }, async (cur, prev) => {
+    if (cur.mtimeMs === prev.mtimeMs) return;
+    try {
+      const before = JSON.stringify(h.cfg);
+      const restart = h.applyConfig(await loadConfig());
+      h.configError = null;
+      if (JSON.stringify(h.cfg) !== before) store.log(null, "config-reloaded", restart.length ? `restart needed for ${restart.join(", ")}` : "applied");
+    } catch (e) {
+      // loadConfig prefixes the path and the YAML parser appends an excerpt; keep the readable first line.
+      h.configError = (e as Error).message.replace(/^[^\n]*?config\.ya?ml: /, "").split("\n")[0].replace(/:$/, "");
+      store.log(null, "config-error", h.configError);
+    }
+  });
   setInterval(() => void h.tick().catch((e) => store.log(null, "tick-error", String(e))), 5000);
   return h;
 }

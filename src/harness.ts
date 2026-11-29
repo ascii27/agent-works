@@ -171,6 +171,24 @@ export class Harness {
 
   // ------------------------------------------------------------------ helpers
 
+  /** Set when a hand edit left config.yaml unreadable; the harness keeps running on the last good config. */
+  configError: string | null = null;
+
+  /**
+   * Applies a new config to the running harness. Everything takes effect now except the settings in
+   * RESTART_FIELDS, which keep their running values; those names are returned. The config objects are
+   * updated in place because the poll loop and the Linear client hold references to them.
+   */
+  applyConfig(next: HarnessConfig): string[] {
+    const restart = (["port", "tmuxSession", "worktreeRoot"] as const).filter((k) => next[k] !== this.cfg[k]);
+    const { port, tmuxSession, worktreeRoot } = this.cfg;
+    Object.assign(this.cfg.claude, next.claude);
+    Object.assign(this.cfg.linearStates, next.linearStates);
+    const { claude: _c, linearStates: _l, ...rest } = next;
+    Object.assign(this.cfg, rest, { port, tmuxSession, worktreeRoot });
+    return restart;
+  }
+
   project(t: Ticket): ProjectConfig {
     const p = projectFor(this.cfg, t.project);
     if (!p) throw new Error(`ticket ${t.identifier}: project "${t.project}" is no longer in the config`);
