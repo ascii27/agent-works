@@ -3,7 +3,12 @@ import { parse as parseYaml } from "yaml";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-export const HARNESS_HOME = process.env.HARNESS_HOME ?? join(homedir(), ".local-harness");
+/** Data folder. ~/.agent-works, or the pre-rename ~/.local-harness if that's the only one that exists. */
+export const HARNESS_HOME =
+  process.env.HARNESS_HOME ??
+  (!existsSync(join(homedir(), ".agent-works")) && existsSync(join(homedir(), ".local-harness"))
+    ? join(homedir(), ".local-harness")
+    : join(homedir(), ".agent-works"));
 
 export interface ProjectConfig {
   /** Linear project name (the key under `projects:` in config.yaml). */

@@ -217,7 +217,7 @@ test("picks up Todo tickets, creates worktree + session, respects concurrency", 
   const dir = h.sessionDir("TF-1");
   const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
   assert.ok(settings.hooks.Stop[0].hooks[0].command.includes("HARNESS_TICKET=TF-1"));
-  assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /You are running inside local-harness/);
+  assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /You are running inside Agent Works/);
   assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /TF-1 — one/);
   assert.match(readFileSync(join(dir, "launch.sh"), "utf8"), /--session-id/);
   assert.ok(linear.states.some((s) => s.id === "uuid-1" && s.key === "inProgress"));

@@ -1,4 +1,4 @@
-# local-harness
+# Agent Works
 
 Linear tickets → isolated git worktrees → interactive Claude Code sessions in tmux → draft PR → deploy to exe.dev → you verify → CI → squash-merge.
 
@@ -10,17 +10,17 @@ Design: [`docs/superpowers/specs/2026-11-25-local-harness-design.md`](docs/super
 
 ```bash
 npm install
-npm link                                   # puts `harness` on your PATH
-mkdir -p ~/.local-harness
-cp config.example.yaml ~/.local-harness/config.yaml   # map Linear projects → repos
-echo 'LINEAR_API_KEY=lin_api_...' > ~/.local-harness/.env         # Linear → Settings → Security & access → API
+npm link                                   # puts `harness` (and `agent-works`) on your PATH
+mkdir -p ~/.agent-works
+cp config.example.yaml ~/.agent-works/config.yaml   # map Linear projects → repos
+echo 'LINEAR_API_KEY=lin_api_...' > ~/.agent-works/.env         # Linear → Settings → Security & access → API
 harness start                              # creates tmux session "harness" and attaches
 harness web                                # opens Agent Works, the web board, in your browser
 ```
 
 Requirements: Node ≥ 24, tmux ≥ 3.2, `gh` (authenticated), and `claude` on PATH.
 
-`~/.local-harness/config.yaml`:
+`~/.agent-works/config.yaml`:
 
 ```yaml
 projects:
@@ -63,7 +63,7 @@ set -euo pipefail
 echo "https://tenant-fit.exe.xyz/"
 ```
 
-**Folder trust.** Claude Code asks you to trust each new folder. Every ticket gets a new worktree under `~/.local-harness/worktrees`, so each new session may stop on that prompt. The dashboard flags these sessions as **⚠ NEEDS YOU**. Press enter on the row, then accept the prompt.
+**Folder trust.** Claude Code asks you to trust each new folder. Every ticket gets a new worktree under `~/.agent-works/worktrees`, so each new session may stop on that prompt. The dashboard flags these sessions as **⚠ NEEDS YOU**. Press enter on the row, then accept the prompt.
 
 ## Agent Works (web board)
 
@@ -80,13 +80,13 @@ echo "https://tenant-fit.exe.xyz/"
 
 Cards answer prompts by pressing the matching keys in the agent's tmux pane, so answering in tmux instead works too. Multi-select questions need the terminal tab.
 
-**Access.** The board can type into your Claude sessions, so it's locked to this machine and to a random key in `~/.local-harness/web-key`. `harness web` (and `harness start`) print the URL that includes the key. Opening that URL once signs the browser in.
+**Access.** The board can type into your Claude sessions, so it's locked to this machine and to a random key in `~/.agent-works/web-key`. `harness web` (and `harness start`) print the URL that includes the key. Opening that URL once signs the browser in.
 
 ## Day to day
 
 1. Create a Linear ticket in a configured project and move it to **Todo**.
 2. Within `pollIntervalSec`, the harness:
-   - creates `~/.local-harness/worktrees/<repo>/<TICKET>` on Linear's branch name
+   - creates `~/.agent-works/worktrees/<repo>/<TICKET>` on Linear's branch name
    - opens a tmux window named after the ticket that runs `claude`, briefed on the harness, the ticket, and sibling work
    - moves the ticket to **In Progress**
 3. The dashboard (window 0) shows every ticket. **⚠ NEEDS YOU** means a permission prompt, a question, or a stopped agent. Press **enter** to jump to that agent's window and `prefix + 0` to come back. The tmux status bar shows the count from any window.
@@ -156,7 +156,7 @@ src/brief.ts             system-prompt brief that makes Claude harness-aware
 src/{linear,gh,git,tmux,store,config}.ts
 ```
 
-State is kept in `~/.local-harness/`:
+State is kept in `~/.agent-works/`:
 
 | path | contents |
 |---|---|

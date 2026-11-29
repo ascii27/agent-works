@@ -1,11 +1,12 @@
 {
-  "name": "local-harness",
+  "name": "agent-works",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Local harness: Linear tickets -> worktrees -> interactive Claude sessions in tmux -> PR -> verify -> merge -> deploy",
+  "description": "Agent Works: Linear tickets -> worktrees -> interactive Claude sessions in tmux -> PR -> deploy -> verify -> merge",
   "bin": {
-    "harness": "bin/harness.mjs"
+    "harness": "bin/harness.mjs",
+    "agent-works": "bin/harness.mjs"
   },
   "scripts": {
     "test": "node --import tsx --test test/*.test.ts",

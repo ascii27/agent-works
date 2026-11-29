@@ -1,4 +1,4 @@
-// Agent Works: the web board for local-harness. Vanilla ES module, no build step.
+// Agent Works web board. Vanilla ES module, no build step.
 import { bot } from "/web/bot.js";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -683,7 +683,7 @@ function toKeys(data) {
 
 function startTerminal() {
   if (!window.Terminal) {
-    $("#term-host").textContent = "The terminal library didn't load. Run npm install in local-harness.";
+    $("#term-host").textContent = "The terminal library didn't load. Run npm install in agent-works.";
     return;
   }
   if (!term.xterm) {

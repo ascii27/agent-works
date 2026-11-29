@@ -127,7 +127,7 @@ function Dashboard({ port, session }: { port: number; session: string }) {
   return (
     <Box flexDirection="column">
       <Text>
-        <Text bold color="cyan">local-harness</Text>
+        <Text bold color="cyan">Agent Works</Text>
         <Text>{snap ? `  ${snap.codingCount}/${snap.maxConcurrentAgents} coding · next poll ${nextPoll}s` : ""}</Text>
         {alerts > 0 ? <Text bold color="yellow">{`  ⚠ ${alerts} need you`}</Text> : null}
         {err ? <Text color="red">{`  ${err}`}</Text> : null}

@@ -1,15 +1,17 @@
 #!/usr/bin/env node
-// Claude Code hook → local-harness daemon. Plain JS (no tsx) so it starts fast.
+// Claude Code hook → Agent Works daemon. Plain JS (no tsx) so it starts fast.
 // Usage (set in the generated session settings): HARNESS_TICKET=.. HARNESS_PORT=.. node harness-hook.mjs <Event>
 // Never fails the hook: if the daemon is down, the event is spooled to disk and replayed on daemon start.
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const event = process.argv[2];
 const ticket = process.env.HARNESS_TICKET;
 const port = process.env.HARNESS_PORT || "7878";
-const home = process.env.HARNESS_HOME || join(homedir(), ".local-harness");
+const legacy = join(homedir(), ".local-harness");
+const home =
+  process.env.HARNESS_HOME || (!existsSync(join(homedir(), ".agent-works")) && existsSync(legacy) ? legacy : join(homedir(), ".agent-works"));
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;

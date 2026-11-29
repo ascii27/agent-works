@@ -10,7 +10,7 @@ import { webKey, webUrl } from "./web.ts";
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
 const HARNESS_BIN = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(BIN_DIR, "harness.mjs"))}`;
 
-/** Load ~/.local-harness/.env (KEY=VALUE lines) without overriding the real environment. */
+/** Load <data folder>/.env (KEY=VALUE lines) without overriding the real environment. */
 function loadEnvFile() {
   const f = join(HARNESS_HOME, ".env");
   if (!existsSync(f)) return;
@@ -88,7 +88,7 @@ async function stop() {
   console.log("Stopped daemon and dashboard. Agent windows were left running; `harness start` picks them back up.");
 }
 
-const USAGE = `local-harness
+const USAGE = `Agent Works (run as "harness" or "agent-works")
 
 Operator commands:
   harness start                 start daemon + dashboard in tmux and attach
@@ -168,7 +168,7 @@ async function main() {
       try {
         r = await api("/cmd", { cmd, ticket, args });
       } catch {
-        console.error("local-harness daemon is not running (start it with `harness start`).");
+        console.error("The Agent Works daemon is not running (start it with `harness start`).");
         process.exit(2);
       }
       (r.ok ? console.log : console.error)(r.message);

@@ -34,9 +34,9 @@ export function buildBrief(args: {
     ? comments.map((c) => `**${c.author}** (${c.createdAt.toISOString().slice(0, 10)}):\n${c.body}`).join("\n\n")
     : "(none)";
 
-  return `# You are running inside local-harness
+  return `# You are running inside Agent Works
 
-local-harness is the user's personal automation that turns Linear tickets into shipped changes. It picked up a
+Agent Works is the user's personal automation that turns Linear tickets into shipped changes. It picked up a
 Linear ticket that was in Todo, created an isolated git worktree and branch for it, and started this Claude Code
 session in a tmux window. The user watches every agent from a tmux dashboard and can type into this pane at any
 time. Messages that start with \`[harness]\` were typed by the harness, not the user. Other agents may be working on

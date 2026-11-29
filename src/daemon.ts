@@ -140,7 +140,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
     server.listen(cfg.port, "127.0.0.1", () => resolve());
   });
   writeFileSync(PID_FILE, String(process.pid));
-  console.log(`local-harness daemon listening on 127.0.0.1:${cfg.port}; polling every ${cfg.pollIntervalSec}s`);
+  console.log(`Agent Works daemon listening on 127.0.0.1:${cfg.port}; polling every ${cfg.pollIntervalSec}s`);
   console.log(`Agent Works: ${webUrl(cfg.port, key)}`);
 
   const loop = async () => {
