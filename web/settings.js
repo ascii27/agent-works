@@ -18,7 +18,7 @@ const STATES = [
 
 // Same order as PROJECT_COLORS in src/view.ts, so a project keeps its hard-hat colour here.
 const COLORS = ["#4fb3ff", "#c78bff", "#ffc21a", "#5fe0c0", "#ff8fa3", "#b6e35a", "#ff9f5a", "#9fb4ff"];
-const S = { data: null, form: null, saved: "", linear: null, keyOpen: false, saving: false, toast: () => {} };
+const S = { data: null, form: null, saved: "", linear: null, keyOpen: false, saving: false, toast: () => {}, onOpen: () => {} };
 
 const dirty = () => S.form && (JSON.stringify(S.form) !== S.saved || ($("#set-key")?.value ?? "").trim() !== "");
 
@@ -27,8 +27,9 @@ async function api(path, body) {
   return res.json();
 }
 
-export function initSettings({ toast }) {
+export function initSettings({ toast, onOpen }) {
   S.toast = toast;
+  S.onOpen = onOpen ?? (() => {});
   $("#open-settings").addEventListener("click", openSettings);
   $("#scrim").addEventListener("click", closeSettings);
   addEventListener("keydown", (e) => {
@@ -37,6 +38,7 @@ export function initSettings({ toast }) {
 }
 
 export async function openSettings() {
+  S.onOpen(); // closes a robot's detail panel, so only one panel is open
   document.body.classList.add("settings-open");
   $("#settings").setAttribute("aria-hidden", "false");
   // Keep unsaved edits if the panel is reopened.

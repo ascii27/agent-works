@@ -149,7 +149,7 @@ code { font: .9em var(--mono); color: var(--safety); }
   display: flex; flex-direction: column;
 }
 .open .scrim { opacity: 1; pointer-events: auto; }
-.open .drawer { transform: none; }
+.open #drawer { transform: none; }
 .drawer.wide { width: min(1500px, 100%); }
 .d-head { display: flex; gap: 16px; align-items: center; padding: 16px 20px 12px; border-bottom: 1px solid var(--edge); background: var(--plate); }
 .d-head .robot { width: 64px; height: auto; flex: none; overflow: visible; }

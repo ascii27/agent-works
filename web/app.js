@@ -1,6 +1,6 @@
 // Agent Works web board. Vanilla ES module, no build step.
 import { bot } from "/web/bot.js";
-import { initSettings, openSettings } from "/web/settings.js";
+import { initSettings, openSettings, closeSettings } from "/web/settings.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -561,6 +561,7 @@ function renderDrawerHead() {
 }
 
 function openDrawer(id, tab) {
+  closeSettings(); // one panel at a time
   S.openId = id;
   S.timelineTotal = -1;
   $("#d-head").dataset.sig = "";
@@ -805,7 +806,7 @@ async function refresh() {
   return true;
 }
 
-initSettings({ toast });
+initSettings({ toast, onOpen: () => S.openId && closeDrawer() });
 document.querySelectorAll(".tab").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
 $("#scrim").onclick = closeDrawer;
 addEventListener("keydown", (e) => {
