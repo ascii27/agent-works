@@ -109,8 +109,9 @@ reach you, at the desk or over Slack.
   restart the daemon. `harness daemon` prints whether Eva is on.
 - **Eva's side.** The `eva-agent-works` hermes skill lives in the eva repo
   (`hermes/skills/eva-agent-works/`, ASC-93). It tells Eva what each event means
-  and when it's worth interrupting you. Install it with that repo's
-  `hermes/install.py`, not by hand.
+  and when it's worth interrupting you. The eva repo is Eva's skill marketplace
+  (ASC-94): new Eva skills go there, and hermes pulls them through its own skill
+  install path. Don't copy skills to the host by hand.
 
 ## Day to day
 
