@@ -106,9 +106,11 @@ reach you, at the desk or over Slack.
     url: https://orbit-python.exe.xyz/v1   # hermes' API server, ending in /v1
   ```
   Put `HERMES_API_KEY=…` (hermes' `API_SERVER_KEY`) in `~/.agent-works/.env`, then
-  restart the daemon. `harness daemon` prints whether Eva is on. On the hermes
-  host, copy `eva/skills/agent-works/` to `~/.hermes/skills/agent-works/`. That
-  skill tells Eva what each event means and when it's worth interrupting you.
+  restart the daemon. `harness daemon` prints whether Eva is on.
+- **Eva's side.** The `eva-agent-works` hermes skill lives in the eva repo
+  (`hermes/skills/eva-agent-works/`, ASC-93). It tells Eva what each event means
+  and when it's worth interrupting you. Install it with that repo's
+  `hermes/install.py`, not by hand.
 
 ## Day to day
 
@@ -181,7 +183,6 @@ src/view.ts              ticket → station, robot face, status, card
 src/transcript.ts        Claude transcript (JSONL) → timeline
 web/                     Agent Works front end (vanilla JS, xterm.js from node_modules)
 src/eva.ts               tells Eva (hermes) what needs you: event policy, digest, send
-eva/skills/agent-works/  the hermes skill that tells Eva what to do with those reports
 src/brief.ts             system-prompt brief that makes Claude harness-aware
 src/{linear,gh,git,tmux,store,config}.ts
 ```

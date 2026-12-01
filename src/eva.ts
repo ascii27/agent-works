@@ -1,8 +1,8 @@
 // Eva as the manager of the workers (ASC-92). When something happens that Michael would want to
 // know about (an agent asks a question, needs a permission, stops and waits, has work ready to
 // review, merged, or broke), Agent Works tells Eva's back half — hermes — and hermes decides
-// whether to reach Michael, at the desk or over Slack, using its agent-works skill
-// (eva/skills/agent-works/SKILL.md).
+// whether to reach Michael, at the desk or over Slack, using its eva-agent-works skill
+// (in the eva repo: hermes/skills/eva-agent-works/).
 //
 // The policy is pure and tested; the timers and the HTTP live in `EvaNotifier` with everything
 // injected, like the wallboard's chore reactor.
@@ -158,7 +158,7 @@ export function digestMessage({ events, tickets, lastWords, boardUrl, at }: Dige
   lines.push(
     "",
     `Michael answers agents at his desk: in the agent's tmux pane, or on the Agent Works board${boardUrl ? ` (${boardUrl}, only reachable from his Mac)` : ""}. You cannot answer for him.`,
-    'Handle this with the agent-works skill. Reply in one line with what you did, e.g. "pinged Michael on Slack about ASC-92" or "nothing, FYI only".',
+    'Handle this with the eva-agent-works skill. Reply in one line with what you did, e.g. "pinged Michael on Slack about ASC-92" or "nothing, FYI only".',
   );
   return lines.join("\n");
 }

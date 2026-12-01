@@ -104,7 +104,7 @@ test("digest: groups what's blocked, ready and FYI, and lists every agent", () =
   assert.match(msg, /Agent's last message: "Deployed; check the settings page\."/);
   assert.match(msg, /All agents right now:\n- ASC-1 "Do the thing" \(Agent Works\): working — needs Michael: Has a question\n- ASC-2 "Other" \(Agent Works\): verifying/);
   assert.match(msg, /http:\/\/127\.0\.0\.1:7878\//);
-  assert.match(msg, /agent-works skill/);
+  assert.match(msg, /eva-agent-works skill/);
   assert.doesNotMatch(msg, /FYI:/);
 });
 
