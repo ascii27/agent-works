@@ -84,6 +84,35 @@ Cards answer prompts by pressing the matching keys in the agent's tmux pane, so 
 
 **Access.** The board can type into your Claude sessions, so it's locked to this machine and to a random key in `~/.agent-works/web-key`. `harness web` (and `harness start`) print the URL that includes the key. Opening that URL once signs the browser in.
 
+## Eva, the manager of the workers
+
+Agent Works can report to Eva (hermes, in the `eva` repo) whenever something
+happens that you'd want to know about. That covers an agent asking a question,
+waiting on a permission, stopping to wait for you, having work ready to review,
+shipping stopping on CI or a conflict, and a merge. Eva then decides whether to
+reach you, at the desk or over Slack.
+
+- **What hermes is told.** Events wait `eva.settleSec` (60s), then go out as one
+  digest to hermes' OpenAI-compatible API (`POST {eva.url}/chat/completions`,
+  `X-Hermes-Session-Key: agent-works`, one session id per day). Anything no longer
+  true by then is dropped, such as a question you already answered at the desk.
+  It's fire-and-forget: a failed send is logged (`eva-error`) and not retried.
+  Eva's one-line reply is logged as `eva-reply`.
+- **Notify only.** Eva can't answer the agents. You still answer in the pane or
+  on the board. The board URL is sent to her without its key.
+- **Setup.** Add the following to `config.yaml`:
+  ```yaml
+  eva:
+    url: https://orbit-python.exe.xyz/v1   # hermes' API server, ending in /v1
+  ```
+  Put `HERMES_API_KEY=…` (hermes' `API_SERVER_KEY`) in `~/.agent-works/.env`, then
+  restart the daemon. `harness daemon` prints whether Eva is on.
+- **Eva's side.** The `eva-agent-works` hermes skill lives in the eva repo
+  (`hermes/skills/eva-agent-works/`, ASC-93). It tells Eva what each event means
+  and when it's worth interrupting you. The eva repo is Eva's skill marketplace
+  (ASC-94): new Eva skills go there, and hermes pulls them through its own skill
+  install path. Don't copy skills to the host by hand.
+
 ## Day to day
 
 1. Create a Linear ticket in a configured project and move it to **Todo**.
@@ -154,6 +183,7 @@ src/web.ts               web board server: auth, /api/* routes
 src/view.ts              ticket → station, robot face, status, card
 src/transcript.ts        Claude transcript (JSONL) → timeline
 web/                     Agent Works front end (vanilla JS, xterm.js from node_modules)
+src/eva.ts               tells Eva (hermes) what needs you: event policy, digest, send
 src/brief.ts             system-prompt brief that makes Claude harness-aware
 src/{linear,gh,git,tmux,store,config}.ts
 ```

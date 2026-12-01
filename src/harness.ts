@@ -11,6 +11,8 @@ import { git as realGit } from "./git.ts";
 import { gh as realGh } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
 import { KeyedMutex } from "./mutex.ts";
+import { AGENT_STOPPED_ALERT, EvaNotifier } from "./eva.ts";
+import { lastAssistantText, readTimeline } from "./transcript.ts";
 
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
 
@@ -23,6 +25,10 @@ export interface Deps {
   shell?: (cmd: string, cwd: string, logFile: string, env: Record<string, string>) => Promise<number>;
   home?: string;
   sleep?: (ms: number) => Promise<void>;
+  /** For telling Eva (hermes); defaults to global fetch. */
+  fetch?: typeof fetch;
+  /** The board's URL, mentioned to Eva so she can point Michael at it. */
+  boardUrl?: () => string | null;
 }
 
 export interface CmdResult {
@@ -40,7 +46,7 @@ export interface Snapshot {
   events: { ticket: string | null; kind: string; detail: string; at: number }[];
 }
 
-export const AGENT_STOPPED_ALERT = "Agent stopped — waiting for you";
+export { AGENT_STOPPED_ALERT };
 export const SESSION_DOWN_ALERT = "Claude session is not running (r to restart)";
 
 export interface AskQuestion {
@@ -154,6 +160,7 @@ export class Harness {
   private locks = new KeyedMutex();
   nextPollAt = 0;
   lastPollError: string | null = null;
+  readonly eva: EvaNotifier;
 
   constructor(
     public cfg: HarnessConfig,
@@ -167,6 +174,19 @@ export class Harness {
     this.shell = deps.shell ?? defaultShell;
     this.home = deps.home ?? HARNESS_HOME;
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.eva = new EvaNotifier({
+      cfg: () => this.cfg.eva,
+      apiKey: () => process.env.HERMES_API_KEY,
+      now: Date.now,
+      setTimer: (fn, ms) => setTimeout(fn, ms).unref(),
+      clearTimer: (t) => clearTimeout(t as NodeJS.Timeout),
+      ticket: (id) => this.store.getTicket(id),
+      tickets: () => this.store.activeTickets(),
+      lastWords: (t) => lastAssistantText(readTimeline(t.transcript_path)),
+      boardUrl: deps.boardUrl ?? (() => null),
+      log: (ticket, kind, detail) => this.store.log(ticket, kind, detail),
+      fetch: deps.fetch,
+    });
   }
 
   // ------------------------------------------------------------------ helpers
@@ -184,7 +204,8 @@ export class Harness {
     const { port, tmuxSession, worktreeRoot } = this.cfg;
     Object.assign(this.cfg.claude, next.claude);
     Object.assign(this.cfg.linearStates, next.linearStates);
-    const { claude: _c, linearStates: _l, ...rest } = next;
+    Object.assign(this.cfg.eva, next.eva);
+    const { claude: _c, linearStates: _l, eva: _e, ...rest } = next;
     Object.assign(this.cfg, rest, { port, tmuxSession, worktreeRoot });
     return restart;
   }
@@ -205,6 +226,7 @@ export class Harness {
     const before = this.store.getTicket(id);
     const t = this.store.updateTicket(id, patch);
     if (patch.state && before?.state !== patch.state) this.store.log(id, "state", `${before?.state} → ${patch.state}`);
+    this.eva.onChange(before, t);
     return t;
   }
 

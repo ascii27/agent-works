@@ -189,6 +189,7 @@ export async function readSettings(h: Harness, file = configPath()) {
 /** Saves the settings form to config.yaml (and the Linear key to .env), then applies it to the running harness. */
 export async function saveSettings(h: Harness, body: any, file = configPath()) {
   const { form, config } = validateForm(body?.settings);
+  config.eva = { ...h.cfg.eva }; // the form doesn't edit Eva's settings, and writeForm leaves them in the file
   const names = new Set(config.projects.map((p) => p.linearProject));
   const stranded = h.store.activeTickets().filter((t) => !names.has(t.project));
   if (stranded.length) {

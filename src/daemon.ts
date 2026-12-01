@@ -6,6 +6,7 @@ import { Store } from "./store.ts";
 import { Linear } from "./linear.ts";
 import { tmux } from "./tmux.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
+import { evaEnabled } from "./eva.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
 
 export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
@@ -96,7 +97,13 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   const apiKey = process.env.LINEAR_API_KEY;
   if (!apiKey && !overrides.linear) throw new Error("LINEAR_API_KEY is not set (create a personal API key in Linear → Settings → API)");
   const store = new Store(join(HARNESS_HOME, "state.db"));
-  const h = new Harness(cfg, store, { linear: overrides.linear ?? new Linear(apiKey!, cfg.linearStates), tmux, ...overrides });
+  // The board URL without its key: Eva may mention it, but the key never leaves this machine.
+  const h = new Harness(cfg, store, {
+    linear: overrides.linear ?? new Linear(apiKey!, cfg.linearStates),
+    tmux,
+    boardUrl: () => `http://127.0.0.1:${cfg.port}/`,
+    ...overrides,
+  });
 
   await h.recover();
   await replaySpool(h);
@@ -142,6 +149,11 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   writeFileSync(PID_FILE, String(process.pid));
   console.log(`Agent Works daemon listening on 127.0.0.1:${cfg.port}; polling every ${cfg.pollIntervalSec}s`);
   console.log(`Agent Works: ${webUrl(cfg.port, key)}`);
+  console.log(
+    evaEnabled(cfg.eva, process.env.HERMES_API_KEY)
+      ? `Telling Eva at ${cfg.eva.url} (digest every ${cfg.eva.settleSec}s)`
+      : `Eva is off (${!cfg.eva.url ? "set eva.url in config.yaml" : !process.env.HERMES_API_KEY ? "set HERMES_API_KEY in .env" : "eva.enabled is false"})`,
+  );
 
   const loop = async () => {
     await h.pollOnce();
