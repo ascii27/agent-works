@@ -107,6 +107,7 @@ let h: Harness;
 let checks: ChecksResult;
 let merged: number[];
 let deploys: { cmd: string; cwd: string }[];
+let hermes: { headers: Record<string, string>; content: string }[];
 
 function issue(n: number, title: string): LinearIssue {
   return {
@@ -158,6 +159,7 @@ beforeEach(() => {
   checks = { status: "pass" };
   merged = [];
   deploys = [];
+  hermes = [];
   const fakeGh: typeof realGh = {
     ...realGh,
     async ensureDraftPr(_cwd, branch) {
@@ -194,6 +196,11 @@ beforeEach(() => {
     gh: fakeGh,
     home: join(root, "home"),
     sleep: async () => {},
+    fetch: (async (_url: string, init: RequestInit) => {
+      hermes.push({ headers: init.headers as Record<string, string>, content: JSON.parse(String(init.body)).messages[0].content });
+      return new Response(JSON.stringify({ choices: [{ message: { content: "pinged Michael on Slack" } }] }));
+    }) as unknown as typeof fetch,
+    boardUrl: () => "http://127.0.0.1:7878/",
     shell: async (cmd, cwd, logFile, env) => {
       deploys.push({ cmd: `deploy ${env.HARNESS_BRANCH} (${env.HARNESS_MODE})`, cwd });
       execFileSync("mkdir", ["-p", join(logFile, "..")]);
@@ -575,4 +582,42 @@ test("settings: bad values and removing a project with work in progress are refu
   );
   await assert.rejects(saveSettings(h, { settings: form, linearKey: "not-a-key" }, file), /Linear personal API key/);
   assert.equal(readFileSync(file, "utf8"), `projects:\n  Tenant Fit:\n    repo: ${repo}\n`); // untouched
+});
+
+test("eva: a question, a stop and a review reach hermes as digests; nothing is sent while she's off", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] } });
+  await h.eva.flush();
+  assert.equal(hermes.length, 0, "off by default");
+
+  cfg.eva.url = "https://hermes.example/v1";
+  process.env.HERMES_API_KEY = "test-key";
+  try {
+    await h.onHook("TF-1", "UserPromptSubmit", {});
+    await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] } });
+    await h.eva.flush();
+    assert.equal(hermes.length, 1);
+    assert.equal(hermes[0].headers["X-Hermes-Session-Key"], "agent-works");
+    assert.match(hermes[0].content, /TF-1 "one" \(Tenant Fit\) has a question/);
+    assert.match(hermes[0].content, /Q: Which colour\?\n\s+1\. Red\n\s+2\. Blue/);
+    assert.match(hermes[0].content, /http:\/\/127\.0\.0\.1:7878\//);
+    assert.ok(h.store.recentEvents(50).some((e) => e.kind === "eva-reply" && /pinged Michael on Slack/.test(e.detail)));
+
+    // A question answered before the digest goes out is never told.
+    await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Again?", options: [{ label: "Yes" }] }] } });
+    await h.onHook("TF-1", "PostToolUse", {});
+    await h.eva.flush();
+    assert.equal(hermes.length, 1);
+
+    // Ready → deploy → verifying is a review event, with the deploy URL.
+    agentCommit("TF-1", "a.txt", "a");
+    assert.equal((await h.ready("TF-1")).ok, true);
+    await settle();
+    await h.eva.flush();
+    assert.equal(hermes.length, 2);
+    assert.match(hermes[1].content, /Ready for Michael to review:\n- TF-1 "one" \(Tenant Fit\) ready for Michael to verify — deployed at https:\/\/tf-vm\.exe\.xyz\//);
+  } finally {
+    delete process.env.HERMES_API_KEY;
+  }
 });

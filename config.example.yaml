@@ -26,6 +26,12 @@ projects:
 #   inProgress: In Progress
 #   inReview: In Review
 #   done: Done
+# eva:                        # report to Eva (hermes) when agents need you; see README
+#   url: https://hermes.example/v1   # hermes' API server; off when unset. Key: HERMES_API_KEY in .env
+#   settleSec: 60             # events are batched this long into one digest
+#   model: hermes-agent
+#   sessionKey: agent-works
+#   enabled: true
 
 # Deploys are NOT configured here. A repo opts in by committing an executable
 # `.harness/deploy` script — see README.

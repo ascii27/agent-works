@@ -11,3 +11,4 @@ A TypeScript daemon (Node ≥24, run via tsx, no build step) that turns Linear T
 - Settings (`src/settings.ts`, `web/settings.js`) edit config.yaml in place with the `yaml` Document API so comments survive; the daemon watches the file and applies changes via `Harness.applyConfig`, which mutates `cfg` in place (the poll loop and Linear client hold references). Port, tmux session and worktree root only change on restart.
 - Cards answer Claude prompts by sending keystrokes to the tmux pane (digits pick options). This was verified against Claude Code 2.1.332; recheck it if Claude's prompt UI changes.
 - Run `npm test` and `npm run typecheck` before committing.
+- Eva reporting (`src/eva.ts`) hangs off `Harness.set()`: every ticket change is classified there, so new alerts or states that should reach Eva need a rule in `classify()`. It is notify-only, and the web key must never be sent to hermes. The hermes side is `eva/skills/agent-works/SKILL.md`.

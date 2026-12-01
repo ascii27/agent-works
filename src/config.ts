@@ -24,6 +24,18 @@ export interface LinearStateNames {
   done: string;
 }
 
+/** Telling Eva (hermes) what the agents are up to. The API key is HERMES_API_KEY in the environment or .env. */
+export interface EvaConfig {
+  enabled: boolean;
+  /** hermes' OpenAI-compatible base URL, ending in /v1. Null = off. */
+  url: string | null;
+  model: string;
+  /** Events wait this long and go out as one digest. */
+  settleSec: number;
+  /** X-Hermes-Session-Key: hermes' memory scope for Agent Works' reports. */
+  sessionKey: string;
+}
+
 export interface HarnessConfig {
   port: number;
   pollIntervalSec: number;
@@ -36,6 +48,7 @@ export interface HarnessConfig {
   claude: { permissionMode: string; extraArgs: string[] };
   linearStates: LinearStateNames;
   ciTimeoutMin: number;
+  eva: EvaConfig;
   projects: ProjectConfig[];
 }
 
@@ -74,6 +87,13 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
       done: user.linearStates?.done ?? "Done",
     },
     ciTimeoutMin: user.ciTimeoutMin ?? 60,
+    eva: {
+      enabled: user.eva?.enabled ?? true,
+      url: user.eva?.url?.trim() || null,
+      model: user.eva?.model ?? "hermes-agent",
+      settleSec: user.eva?.settleSec ?? 60,
+      sessionKey: user.eva?.sessionKey ?? "agent-works",
+    },
     projects: entries.map(([linearProject, p]) => ({
       linearProject,
       repo: resolve(expandHome(p.repo)),
