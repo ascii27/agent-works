@@ -146,6 +146,7 @@ function slackSection(f, d) {
         ${num2("settleSec", "Wait before posting", "seconds", "Questions you answer at the desk in this time aren't posted.", sl.settleSec)}
         ${idField("eva", "Eva's user id", "U0…", "Her profile → ⋮ → Copy member ID. She's woken by a mention, and her answers are accepted.")}
         ${idField("michael", "Your user id", "U0…", "Your profile → ⋮ → Copy member ID. Only you and Eva can answer agents.")}
+        ${num2("progressMin", "Update Eva after", "minutes", "An agent busy this long without a word gets a short status post to Eva. 0 = never.", sl.progressMin, 1440)}
       </div>
       <div class="field"><span class="lbl">Bot token</span>
         ${secret("set-bot", S.botOpen, d.slackBotToken, "replace-bot", "xoxb-…", "OAuth &amp; Permissions → Bot User OAuth Token. Used to post.")}</div>
@@ -161,10 +162,10 @@ function slackSection(f, d) {
     </section>`;
 }
 
-function num2(key, label, unit, help, value) {
+function num2(key, label, unit, help, value, max = 3600) {
   return `<label class="field">
     <span class="lbl">${label}</span>
-    <span class="num"><input type="number" inputmode="numeric" min="0" max="3600" data-sl="${key}" value="${esc(value)}"><span class="unit">${unit}</span></span>
+    <span class="num"><input type="number" inputmode="numeric" min="0" max="${max}" data-sl="${key}" value="${esc(value)}"><span class="unit">${unit}</span></span>
     <span class="help">${help}</span>
   </label>`;
 }

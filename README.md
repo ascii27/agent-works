@@ -102,6 +102,7 @@ Agent Works types it into the agent's pane and confirms in the thread.
   | `[[allow #p1a2b3]]` | approves the permission prompt **this once** |
   | `[[deny #p1a2b3: use pnpm]]` | refuses it, optionally saying what to do instead |
   | `[[tell: the CI failure is flaky, re-run it]]` | types a message into the agent's pane |
+  | `[[status]]` | replies with where the ticket is, and asks a busy agent for an update |
 
   Anything else in the thread is conversation and is ignored.
 - **Only you decide.** Directives are accepted only from your Slack user
@@ -129,6 +130,16 @@ Agent Works types it into the agent's pane and confirms in the thread.
   gateway must answer mentions from the Agent Works bot. The eva repo is Eva's skill
   marketplace (ASC-94): new Eva skills go there, and hermes pulls them through its
   own skill install path. Don't copy skills to the host by hand.
+- **Eva keeps track (ASC-98).** Eva manages the agents, so she also hears when
+  each one starts, its milestones (`harness note`, which also comments on Linear,
+  and `harness progress`, which goes to Slack only; deploy and shipping started),
+  and a "still working" heartbeat when a busy agent has been quiet for
+  `slack.progressMin` (30) minutes. These posts end with
+  `Status only: nothing needed from Michael. Now: <phase>.` She notes them and
+  doesn't bother you. To check on an agent, she (or you) replies `[[status]]` in
+  its thread. Agent Works answers at once with what it knows. If the agent is
+  mid-work, it is also asked to post a fresh update with `harness progress`. See
+  `docs/superpowers/specs/2026-12-02-eva-status-design.md`.
 - **Retired.** The ASC-92 digest POSTed to hermes' API server is gone. `eva.url`
   and `HERMES_API_KEY` are no longer read; the daemon says so if they're still set.
 

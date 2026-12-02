@@ -23,7 +23,7 @@ export interface SettingsForm {
   tmuxSession: string;
   worktreeRoot: string;
   /** Talking with Eva in Slack. Empty strings in the form mean "not set". */
-  slack: { enabled: boolean; channel: string; eva: string; michael: string; settleSec: number };
+  slack: { enabled: boolean; channel: string; eva: string; michael: string; settleSec: number; progressMin: number };
 }
 
 /** Settings the running daemon can't change; they take effect on the next `harness start`. */
@@ -66,7 +66,7 @@ export function readForm(file: string): SettingsForm {
     port: c.port,
     tmuxSession: c.tmuxSession,
     worktreeRoot: user.worktreeRoot ?? defaultWorktreeRoot(),
-    slack: { enabled: c.slack.enabled, channel: c.slack.channel ?? "", eva: c.slack.eva ?? "", michael: c.slack.michael ?? "", settleSec: c.slack.settleSec },
+    slack: { enabled: c.slack.enabled, channel: c.slack.channel ?? "", eva: c.slack.eva ?? "", michael: c.slack.michael ?? "", settleSec: c.slack.settleSec, progressMin: c.slack.progressMin },
   };
 }
 
@@ -116,12 +116,15 @@ function validateSlack(s: any): SettingsForm["slack"] {
   };
   const settle = Number(s?.settleSec ?? 60);
   if (!Number.isInteger(settle) || settle < 0 || settle > 3600) throw new Error("The Slack delay must be a whole number from 0 to 3600 seconds.");
+  const progress = Number(s?.progressMin ?? 30);
+  if (!Number.isInteger(progress) || progress < 0 || progress > 1440) throw new Error("The update interval must be a whole number of minutes from 0 (never) to 1440.");
   return {
     enabled: s?.enabled !== false,
     channel: id(s?.channel, /^[CG][A-Z0-9]{6,}$/, "The Slack channel id starts with C (or G) followed by letters and digits, e.g. C0B7ZEBTVK6. It's at the bottom of the channel's About tab."),
     eva: id(s?.eva, /^[UW][A-Z0-9]{6,}$/, "Eva's Slack user id starts with U, e.g. U0BNNMQS9CM. Open her profile → ⋮ → Copy member ID."),
     michael: id(s?.michael, /^[UW][A-Z0-9]{6,}$/, "Your Slack user id starts with U. Open your profile → ⋮ → Copy member ID."),
     settleSec: settle,
+    progressMin: progress,
   };
 }
 
@@ -150,7 +153,7 @@ function toUserConfig(f: SettingsForm): UserConfig {
     worktreeRoot: f.worktreeRoot,
     claude: { permissionMode: f.permissionMode, extraArgs: f.extraArgs },
     linearStates: f.linearStates,
-    slack: { enabled: f.slack.enabled, channel: f.slack.channel || null, eva: f.slack.eva || null, michael: f.slack.michael || null, settleSec: f.slack.settleSec } as Partial<SlackConfig>,
+    slack: { enabled: f.slack.enabled, channel: f.slack.channel || null, eva: f.slack.eva || null, michael: f.slack.michael || null, settleSec: f.slack.settleSec, progressMin: f.slack.progressMin } as Partial<SlackConfig>,
     projects: Object.fromEntries(f.projects.map((p) => [p.name, { repo: p.repo, baseBranch: p.baseBranch }])),
   };
 }
@@ -198,6 +201,7 @@ export function writeForm(file: string, f: SettingsForm): void {
     else if (doc.hasIn(["slack", k])) doc.deleteIn(["slack", k]);
   }
   put(["slack", "settleSec"], f.slack.settleSec, defaults.slack.settleSec);
+  put(["slack", "progressMin"], f.slack.progressMin, defaults.slack.progressMin);
 
   const tmp = `${file}.tmp-${process.pid}`;
   writeFileSync(tmp, String(doc), { mode: existsSync(file) ? statSync(file).mode & 0o777 : 0o644 });

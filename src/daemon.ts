@@ -56,6 +56,8 @@ export async function runCommand(h: Harness, cmd: string, ticket: string | undef
       return h.takeDeploy(need());
     case "note":
       return h.note(need(), args.join(" "));
+    case "progress":
+      return h.progress(need(), args.join(" "));
     case "status":
       return h.status(need());
     case "siblings":

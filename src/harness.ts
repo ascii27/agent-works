@@ -197,6 +197,10 @@ export class Harness {
       answerPermission: (id, n, msg) => this.answerPermission(id, n, msg),
       permissionChoices: (id) => this.permissionChoices(id),
       sendMessage: (id, text) => this.sendMessage(id, text),
+      live: async (id) => {
+        const t = this.store.getTicket(id);
+        return !!t?.pane_id && (await this.tmux.paneStatus(t.pane_id)) === "alive";
+      },
     });
   }
 
@@ -413,6 +417,7 @@ export class Harness {
       ask: null,
       slack_ts: null,
       slack_ask_ref: null,
+      slack_posted_at: null,
       last_pushed_sha: null,
       touched: "[]",
       desc_hash: hash(issue.title + "\n" + issue.description),
@@ -987,10 +992,21 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
 
   // ------------------------------------------------------------------ misc commands
 
+  /** A milestone: a Linear comment, and a progress post to Eva in the ticket's Slack thread. */
   async note(id: string, text: string): Promise<CmdResult> {
     const t = this.ticket(id);
+    if (!text.trim()) return { ok: false, message: "Nothing to post." };
+    const slack = this.eva.progress(id, text);
     await this.linear.comment(t.linear_id, `🤖 ${text}`);
-    return { ok: true, message: "Posted to Linear." };
+    return { ok: true, message: slack ? "Posted to Linear; Eva gets it in Slack." : "Posted to Linear." };
+  }
+
+  /** A short update for Eva only (her status checks, quieter milestones): the ticket's Slack thread. */
+  progress(id: string, text: string): CmdResult {
+    this.ticket(id);
+    if (!text.trim()) return { ok: false, message: "Nothing to post." };
+    if (!this.eva.progress(id, text)) return { ok: true, message: "Slack isn't set up, so nothing was posted." };
+    return { ok: true, message: "Eva gets it in the ticket's Slack thread." };
   }
 
   status(id: string): CmdResult {
@@ -1045,6 +1061,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       await this.deliverNudges(t.identifier).catch(() => {});
       if (t.state === "merge_queued") repos.add(t.repo);
     }
+    this.eva.heartbeats();
     for (const r of repos) void this.processMergeQueue(r);
   }
 

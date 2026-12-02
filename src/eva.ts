@@ -20,10 +20,15 @@
 //   (who only relays what he confirmed), and only for the prompt that is on screen now: each prompt
 //   carries a ref, and an answer to an older one is refused. Permissions can be allowed once or
 //   denied, never "always allowed". Shipping is never accepted over Slack.
+// - **Keep Eva in the picture (ASC-98).** Eva manages the agents, so she also hears when one starts,
+//   reaches a milestone (deploy or shipping started, `harness note`/`harness progress`), or has been
+//   busy a while without a word (a heartbeat every `progressMin`). These status posts mention her
+//   but end "Status only", so she keeps track without bothering Michael. `[[status]]` in a thread
+//   gets a snapshot at once and, if the agent is mid-work, asks it for a fresh update too.
 
 import { createHash } from "node:crypto";
 import type { SlackConfig } from "./config.ts";
-import type { Ticket } from "./store.ts";
+import type { Ticket, TicketState } from "./store.ts";
 import { summarizeTool } from "./transcript.ts";
 import { decodeSlackText, escapeSlackText, type SlackMessage } from "./slack.ts";
 
@@ -38,10 +43,18 @@ export type EvaKind =
   | "review" // pushed (and deployed, if the repo deploys): Michael should verify
   | "ship_halted" // rebase conflict, CI failure or timeout while shipping
   | "merged"
-  | "failed"; // the session could not even start
+  | "failed" // the session could not even start
+  // Status only (ASC-98): Eva keeps track, Michael isn't needed.
+  | "started" // the agent's session is up and working on the ticket
+  | "deploy_started"
+  | "shipping" // queued to rebase, wait for CI and merge
+  | "progress"; // the agent's own update (`harness note`/`progress`), or a heartbeat after a quiet spell
 
 /** Kinds that only matter while the ticket's alert is still the one that raised them. */
 const NEEDS_YOU: EvaKind[] = ["question", "permission", "waiting", "attention", "failed"];
+
+/** Kinds that only keep Eva informed: nothing is needed from Michael. */
+export const STATUS_ONLY: EvaKind[] = ["started", "deploy_started", "shipping", "progress"];
 
 export interface EvaEvent {
   ticket: string;
@@ -75,6 +88,9 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
   const moved = before?.state !== after.state;
 
   if (moved && after.state === "done") return ev("merged", `merged${after.pr_url ? ` (${after.pr_url})` : ""}`);
+  if (moved && before?.state === "starting" && after.state === "working") return ev("started", `started working on "${clip(after.title, 200)}"`);
+  if (moved && after.state === "deploying") return ev("deploy_started", "deploy started");
+  if (moved && after.state === "merge_queued") return ev("shipping", "shipping started: rebase, CI, then squash-merge");
   if (moved && after.state === "verifying" && before?.state === "merging") {
     return ev("ship_halted", `shipping stopped: ${after.note ?? "unknown reason"}`);
   }
@@ -106,14 +122,92 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
 export function stillTrue(e: EvaEvent, now: Ticket | undefined): boolean {
   if (!now) return false;
   if (NEEDS_YOU.includes(e.kind)) return now.alert === e.alert;
+  // A milestone that's already behind it (deployed, merged) is covered by the newer event.
+  if (e.kind === "deploy_started") return now.state === "deploying";
+  if (e.kind === "shipping") return now.state === "merge_queued" || now.state === "merging";
   return true;
 }
 
-/** Newer events replace older ones of the same ticket and kind, and an alert replaces older alerts. */
+/**
+ * Newer events replace older ones of the same ticket and kind, and an alert replaces older alerts.
+ * Progress updates all go out (each says something different), but at most the last few.
+ */
 export function addEvent(pending: EvaEvent[], e: EvaEvent): EvaEvent[] {
+  if (e.kind === "progress") {
+    const mine = pending.filter((p) => p.ticket === e.ticket && p.kind === "progress");
+    const drop = new Set(mine.slice(0, Math.max(0, mine.length - 2)));
+    return [...pending.filter((p) => !drop.has(p)), e];
+  }
   const alertLike = NEEDS_YOU.includes(e.kind);
   return [...pending.filter((p) => p.ticket !== e.ticket || (p.kind !== e.kind && !(alertLike && NEEDS_YOU.includes(p.kind)))), e];
 }
+
+/** A progress event: the agent's own words, or Agent Works' heartbeat. */
+export function progressEvent(t: Ticket, summary: string, detail: string[], at: number): EvaEvent {
+  return { ticket: t.identifier, kind: "progress", summary, detail, alert: t.alert, at };
+}
+
+/** States in which a busy agent is doing work worth a heartbeat. */
+const HEARTBEAT_STATES: TicketState[] = ["working", "verifying", "deploying"];
+
+/**
+ * Whether Eva should get a heartbeat for this ticket now: its agent is mid-turn with nothing
+ * needing Michael, and nothing about it was posted for `everyMin` minutes.
+ */
+export function heartbeatDue(t: Ticket, now: number, everyMin: number): boolean {
+  if (everyMin <= 0 || !t.busy || t.alert || t.ask || !HEARTBEAT_STATES.includes(t.state)) return false;
+  return now - (t.slack_posted_at ?? t.created_at) >= everyMin * 60_000;
+}
+
+// ---- where an agent is, in words -------------------------------------------
+
+/**
+ * One phrase for where a ticket is. It starts with one of: started, working, waiting on Michael,
+ * needs attention, in review, shipping, shipped, stopped; the eva-agent-works skill groups on that.
+ */
+export function phase(t: Ticket): string {
+  if (t.state === "done") return "shipped";
+  if (t.state === "abandoned") return "stopped — abandoned";
+  if (t.state === "failed") return `stopped — ${t.alert ?? "failed to start"}`;
+  if (t.state === "paused") return `stopped — ${t.alert ?? "paused"}`;
+  const ask = parseAskJson(t.ask);
+  if (ask?.kind === "question") return "waiting on Michael — has a question";
+  if (ask?.kind === "permission") return `waiting on Michael — needs permission to use ${ask.tool}`;
+  if (t.alert === AGENT_STOPPED_ALERT) return "waiting on Michael — stopped and waiting";
+  if (t.alert) return `needs attention — ${t.alert}`;
+  switch (t.state) {
+    case "starting":
+      return "started — the session is starting";
+    case "working":
+      return t.busy ? "working" : "working — between turns";
+    case "publishing":
+      return "working — opening the PR";
+    case "waiting_deploy":
+      return "working — waiting for the deploy slot";
+    case "deploying":
+      return "working — deploying";
+    case "verifying":
+      return t.busy ? "in review — working on feedback" : "in review — waiting for Michael to verify";
+    case "merge_queued":
+    case "merging":
+      return "shipping";
+  }
+  return t.state;
+}
+
+/** Agent Works' answer to [[status]]: what it knows about the ticket right now. */
+export function statusSnapshot(t: Ticket, lastWords: string | null, asked: boolean): string {
+  const lines = [`${t.identifier} is ${phase(t)}${t.note ? ` (${clip(t.note, 160)})` : ""}.`];
+  const links = [t.pr_url && `PR ${t.pr_url}`, t.deploy_url && `deployed at ${t.deploy_url}`].filter(Boolean);
+  if (links.length) lines.push(links.join(" · "));
+  if (lastWords) lines.push(`Agent's latest message: "${clip(lastWords, 400)}"`);
+  if (asked) lines.push("Asked the agent for a fresh update; it will post here.");
+  return lines.join("\n");
+}
+
+/** What Eva's [[status]] types into a busy agent's pane. */
+export const STATUS_REQUEST =
+  'Status check from Eva, who keeps track of the agents: in one or two sentences, what are you doing now and what\'s next? Reply with `harness progress "…"` (not here in the pane), then carry on with your work.';
 
 
 // ---- prompts and their refs ------------------------------------------------
@@ -136,7 +230,7 @@ export function threadParent(t: Ticket): string {
 }
 
 /** Kinds Eva is woken for. A merge is FYI: it goes in the thread without a mention. */
-const WAKES_EVA: EvaKind[] = ["question", "permission", "waiting", "attention", "failed", "review", "ship_halted"];
+const WAKES_EVA: EvaKind[] = ["question", "permission", "waiting", "attention", "failed", "review", "ship_halted", ...STATUS_ONLY];
 
 export interface TicketMessageInput {
   ticket: Ticket;
@@ -152,7 +246,9 @@ export interface TicketMessageInput {
  * One Slack message for one ticket: what happened, in plain words, and the exact directive that
  * answers it. The eva-agent-works skill knows this format; change both together.
  */
-export function ticketMessage({ ticket: t, events, lastWords, eva }: TicketMessageInput): string {
+export function ticketMessage({ ticket: t, events: all, lastWords, eva }: TicketMessageInput): string {
+  // What needs Michael leads (its first line is what the skill reads); status follows.
+  const events = [...all.filter((e) => !STATUS_ONLY.includes(e.kind)), ...all.filter((e) => STATUS_ONLY.includes(e.kind))];
   const wake = eva && events.some((e) => WAKES_EVA.includes(e.kind));
   const lines: string[] = [];
   const ref = askRef(t.ask);
@@ -168,6 +264,8 @@ export function ticketMessage({ ticket: t, events, lastWords, eva }: TicketMessa
     lines.push(`To answer, reply in this thread: \`[[answer N #${ref}]]\` to pick option N, or \`[[answer #${ref}: your words]]\`. One per question, in order.`);
   } else if (kinds.has("permission") && ref?.startsWith("p")) {
     lines.push(`To answer, reply in this thread: \`[[allow #${ref}]]\` (this once only), or \`[[deny #${ref}: what to do instead]]\`.`);
+  } else if (wake && events.every((e) => STATUS_ONLY.includes(e.kind))) {
+    lines.push(`Status only: nothing needed from Michael. Now: ${phase(t)}.`);
   } else if (wake) {
     lines.push("To send the agent a message, reply in this thread: `[[tell: your words]]`. Shipping is only approved at the desk.");
   }
@@ -181,6 +279,7 @@ export type Directive =
   | { kind: "allow"; ref?: string }
   | { kind: "deny"; text?: string; ref?: string }
   | { kind: "tell"; text: string }
+  | { kind: "status" }
   | { kind: "ship" }
   | { kind: "malformed"; token: string };
 
@@ -193,10 +292,11 @@ export type Directive =
  *   [[allow #p1a2b3]]             approve the permission prompt once
  *   [[deny #p1a2b3: use pnpm]]    refuse it, optionally saying what to do instead
  *   [[tell: retry the CI fix]]    type a message into the agent's pane
+ *   [[status]]                    where is it? (Agent Works answers, and asks a busy agent too)
  */
 export function parseDirectives(text: string): Directive[] {
   const out: Directive[] = [];
-  for (const m of text.matchAll(/\[\[\s*(answer|allow|deny|tell|ship)\b([\s\S]*?)\]\]/gi)) {
+  for (const m of text.matchAll(/\[\[\s*(answer|allow|deny|tell|status|ship)\b([\s\S]*?)\]\]/gi)) {
     const kind = m[1].toLowerCase();
     const rest = m[2].trim();
     const a = rest.match(/^(\d+)?\s*(?:#([a-z0-9]+))?\s*(?::\s*([\s\S]*))?$/i);
@@ -205,6 +305,10 @@ export function parseDirectives(text: string): Directive[] {
     const words = a?.[3]?.trim() || undefined;
     const bad = () => out.push({ kind: "malformed", token: m[0] });
     if (kind === "ship") out.push({ kind: "ship" });
+    else if (kind === "status") {
+      if (rest) bad();
+      else out.push({ kind: "status" });
+    }
     else if (kind === "tell") {
       const said = rest.replace(/^:\s*/, "").trim();
       if (rest.startsWith(":") && said) out.push({ kind: "tell", text: said });
@@ -285,6 +389,32 @@ export class EvaNotifier {
     this.arm();
   }
 
+  /** An update from the agent itself (`harness note`, `harness progress`). False if Slack is off. */
+  progress(id: string, text: string): boolean {
+    const t = this.d.ticket(id);
+    if (!t || !text.trim() || !slackEnabled(this.d.cfg(), this.d.botToken())) return false;
+    this.pending = addEvent(this.pending, progressEvent(t, `progress: ${clip(text, 600)}`, [], this.d.now()));
+    this.arm();
+    return true;
+  }
+
+  /** Called every few seconds: a heartbeat for each agent that has been busy and quiet too long. */
+  heartbeats(): void {
+    const cfg = this.d.cfg();
+    if (!slackEnabled(cfg, this.d.botToken())) return;
+    const now = this.d.now();
+    for (const t of this.d.tickets()) {
+      if (!heartbeatDue(t, now, cfg.progressMin) || this.pending.some((e) => e.ticket === t.identifier)) continue;
+      const words = safe(() => this.d.lastWords(t));
+      const mins = Math.round((now - (t.slack_posted_at ?? t.created_at)) / 60_000);
+      const detail = [t.note ? `Doing: ${clip(t.note, 160)}` : "", words ? `Agent's latest message: "${clip(words, 400)}"` : ""].filter(Boolean);
+      this.pending = addEvent(this.pending, progressEvent(t, `still working (no update for ${mins} min)`, detail, now));
+      // Counts as posted now, so a slow Slack can't queue a second heartbeat.
+      this.d.save(t.identifier, { slack_posted_at: now });
+    }
+    this.arm();
+  }
+
   private arm(): void {
     if (this.timer !== null || this.inFlight || !this.pending.length) return;
     this.timer = this.d.setTimer(() => {
@@ -315,6 +445,7 @@ export class EvaNotifier {
           const thread = await threadFor(this.d, t);
           const text = ticketMessage({ ticket: t, events: mine, lastWords: safe(() => this.d.lastWords(t)), eva: this.d.cfg().eva });
           await this.d.post(text, thread);
+          this.d.save(id, { slack_posted_at: this.d.now() });
           // The prompt Michael has now been shown; a directive without a ref may only answer this one.
           if (mine.some((e) => e.kind === "question" || e.kind === "permission")) this.d.save(id, { slack_ask_ref: askRef(t.ask) });
           this.d.log(id, "eva-sent", mine.map((e) => e.kind).join(", "));
@@ -336,6 +467,8 @@ export interface AgentControls {
   answerPermission: (id: string, option: number, message?: string) => Promise<{ ok: boolean; message: string }>;
   permissionChoices: (id: string) => Promise<{ n: number; label: string }[]>;
   sendMessage: (id: string, text: string) => Promise<{ ok: boolean; message: string }>;
+  /** Whether the agent's tmux pane is alive (so a status request can reach it). */
+  live: (id: string) => Promise<boolean>;
 }
 
 /**
@@ -389,6 +522,7 @@ export class EvaInbox {
     const perms = directives.filter((x) => x.kind === "allow" || x.kind === "deny");
     for (const x of directives) {
       if (x.kind === "malformed") out.push({ ok: false, text: `Couldn't read ${x.token}. See the reply formats in the agent's message.` });
+      if (x.kind === "status") out.push(await this.status(t, who));
       if (x.kind === "ship") out.push({ ok: false, text: "Shipping isn't accepted over Slack. Michael ships at the desk: the board, `harness ship`, or telling the agent in its pane." });
     }
     if (answers.length && perms.length) {
@@ -407,6 +541,20 @@ export class EvaInbox {
       out.push({ ok: r.ok, text: r.ok ? `Sent to ${t.identifier}: "${clip(x.text, 200)}"` : r.message });
     }
     return out;
+  }
+
+  /**
+   * [[status]]: a snapshot of what Agent Works knows, at once. An agent busy with nothing open for
+   * Michael is also asked for a fresh update, which comes back as a progress post. An agent that is
+   * idle or waiting on a prompt is left alone: typing into it would start a turn or answer the prompt.
+   */
+  private async status(t: Ticket, who: string): Promise<{ ok: boolean; text: string }> {
+    let asked = false;
+    if (t.busy && !t.alert && !t.ask && HEARTBEAT_STATES.includes(t.state) && (await this.agent.live(t.identifier).catch(() => false))) {
+      const r = await this.agent.sendMessage(t.identifier, `[slack · ${who}] ${STATUS_REQUEST}`).catch(() => ({ ok: false }));
+      asked = r.ok;
+    }
+    return { ok: true, text: statusSnapshot(this.d.ticket(t.identifier) ?? t, safe(() => this.d.lastWords(t)), asked) };
   }
 
   /** Null if the ref (or, without one, the prompt last posted) matches the prompt on screen now. */

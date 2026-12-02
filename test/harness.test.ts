@@ -627,11 +627,11 @@ test("settings: Slack ids go to config.yaml, tokens to .env, and a new app token
   delete process.env.AGENT_WORKS_SLACK_APP_TOKEN;
   try {
     const s = await readSettings(h, file);
-    assert.deepEqual(s.form.slack, { enabled: true, channel: "", eva: "", michael: "", settleSec: 60 });
+    assert.deepEqual(s.form.slack, { enabled: true, channel: "", eva: "", michael: "", settleSec: 60, progressMin: 30 });
     assert.equal(s.slackBotToken, null);
     assert.deepEqual(s.slackListening, { running: false, connected: false, error: null });
     const form = structuredClone(s.form);
-    form.slack = { enabled: true, channel: "c0agentworks", eva: "U0EVA1234", michael: "U0MIKE123", settleSec: 30 };
+    form.slack = { enabled: true, channel: "c0agentworks", eva: "U0EVA1234", michael: "U0MIKE123", settleSec: 30, progressMin: 45 };
 
     // A token pasted in the wrong box is refused, and nothing is written.
     await assert.rejects(saveSettings(h, { settings: form, slackBotToken: "xapp-1-abc" }, file), /Slack bot token/);
@@ -640,8 +640,8 @@ test("settings: Slack ids go to config.yaml, tokens to .env, and a new app token
 
     const r = await saveSettings(h, { settings: form, slackBotToken: "xoxb-1-abcd", slackAppToken: "xapp-1-wxyz" }, file);
     assert.equal(r.ok, true);
-    assert.match(readFileSync(file, "utf8"), /slack:\n  channel: C0AGENTWORKS\n  eva: U0EVA1234\n  michael: U0MIKE123\n  settleSec: 30/);
-    assert.deepEqual(h.cfg.slack, { enabled: true, channel: "C0AGENTWORKS", eva: "U0EVA1234", michael: "U0MIKE123", settleSec: 30 });
+    assert.match(readFileSync(file, "utf8"), /slack:\n  channel: C0AGENTWORKS\n  eva: U0EVA1234\n  michael: U0MIKE123\n  settleSec: 30\n  progressMin: 45/);
+    assert.deepEqual(h.cfg.slack, { enabled: true, channel: "C0AGENTWORKS", eva: "U0EVA1234", michael: "U0MIKE123", settleSec: 30, progressMin: 45 });
     const env = readFileSync(join(h.home, ".env"), "utf8");
     assert.match(env, /^AGENT_WORKS_SLACK_BOT_TOKEN=xoxb-1-abcd$/m);
     assert.match(env, /^AGENT_WORKS_SLACK_APP_TOKEN=xapp-1-wxyz$/m);
@@ -737,6 +737,37 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     await h.eva.flush();
     assert.equal(slackPosts.at(-1)!.thread, thread);
     assert.match(slackPosts.at(-1)!.text, /^<@UEVA> \*TF-1\* ready for Michael to verify — deployed at https:\/\/tf-vm\.exe\.xyz\//);
+  } finally {
+    delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+  }
+});
+
+test("eva over Slack: a new ticket's start post, the agent's progress, and [[status]] (ASC-98)", async () => {
+  Object.assign(cfg.slack, { channel: "C1", eva: "UEVA", michael: "UMIKE" });
+  process.env.AGENT_WORKS_SLACK_BOT_TOKEN = "xoxb-test";
+  try {
+    linear.issues.push(issue(1, "one"));
+    await h.pollOnce();
+    await h.eva.flush();
+    assert.equal(slackPosts.length, 2, "thread parent + start post");
+    assert.equal(slackPosts[1].text, '<@UEVA> *TF-1* started working on "one"\nStatus only: nothing needed from Michael. Now: working.');
+    const thread = h.store.getTicket("TF-1")!.slack_ts!;
+    assert.equal(slackPosts[1].thread, thread);
+    assert.ok(h.store.getTicket("TF-1")!.slack_posted_at);
+
+    // `harness note` reaches Linear and Eva; `harness progress` only Eva.
+    assert.equal((await runCommand(h, "note", "TF-1", ["tests", "passing"])).ok, true);
+    assert.ok(linear.comments_.some((c) => c.body === "🤖 tests passing"));
+    assert.match((await runCommand(h, "progress", "TF-1", ["PR", "next"])).message, /Eva gets it/);
+    await h.eva.flush();
+    assert.equal(slackPosts.at(-1)!.text, "<@UEVA> *TF-1* progress: tests passing\n*TF-1* progress: PR next\nStatus only: nothing needed from Michael. Now: working.");
+    assert.equal(linear.comments_.filter((c) => /PR next/.test(c.body)).length, 0);
+
+    // Eva asks for a status: a snapshot at once, and the busy agent is asked for its own update.
+    await h.onHook("TF-1", "UserPromptSubmit", {});
+    await h.evaInbox.handle({ channel: "C1", user: "UEVA", text: "[[status]]", ts: "3000", thread_ts: thread });
+    assert.match(tmuxF.pasted.at(-1)!.text, /^\[slack · Eva\] Status check from Eva/);
+    assert.match(slackPosts.at(-1)!.text, /^✓ TF-1 is working\.\nAsked the agent for a fresh update/);
   } finally {
     delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
   }
