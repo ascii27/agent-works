@@ -24,16 +24,21 @@ export interface LinearStateNames {
   done: string;
 }
 
-/** Telling Eva (hermes) what the agents are up to. The API key is HERMES_API_KEY in the environment or .env. */
-export interface EvaConfig {
+/**
+ * Talking with Eva over Slack (ASC-95). Agent Works is its own Slack app: AGENT_WORKS_SLACK_BOT_TOKEN
+ * (xoxb-, to post) and AGENT_WORKS_SLACK_APP_TOKEN (xapp-, Socket Mode, to hear replies) live in
+ * the environment or .env.
+ */
+export interface SlackConfig {
   enabled: boolean;
-  /** hermes' OpenAI-compatible base URL, ending in /v1. Null = off. */
-  url: string | null;
-  model: string;
-  /** Events wait this long and go out as one digest. */
+  /** Channel id of #agent-works, where each ticket gets a thread. Null = off. */
+  channel: string | null;
+  /** Eva's (hermes') Slack user id: mentioned to wake her, and her directives are accepted. */
+  eva: string | null;
+  /** Michael's Slack user id: his directives are accepted. */
+  michael: string | null;
+  /** Events wait this long and go out as one message per ticket. */
   settleSec: number;
-  /** X-Hermes-Session-Key: hermes' memory scope for Agent Works' reports. */
-  sessionKey: string;
 }
 
 export interface HarnessConfig {
@@ -48,7 +53,7 @@ export interface HarnessConfig {
   claude: { permissionMode: string; extraArgs: string[] };
   linearStates: LinearStateNames;
   ciTimeoutMin: number;
-  eva: EvaConfig;
+  slack: SlackConfig;
   projects: ProjectConfig[];
 }
 
@@ -87,12 +92,12 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
       done: user.linearStates?.done ?? "Done",
     },
     ciTimeoutMin: user.ciTimeoutMin ?? 60,
-    eva: {
-      enabled: user.eva?.enabled ?? true,
-      url: user.eva?.url?.trim() || null,
-      model: user.eva?.model ?? "hermes-agent",
-      settleSec: user.eva?.settleSec ?? 60,
-      sessionKey: user.eva?.sessionKey ?? "agent-works",
+    slack: {
+      enabled: user.slack?.enabled ?? true,
+      channel: user.slack?.channel?.trim() || null,
+      eva: user.slack?.eva?.trim() || null,
+      michael: user.slack?.michael?.trim() || null,
+      settleSec: user.slack?.settleSec ?? 60,
     },
     projects: entries.map(([linearProject, p]) => ({
       linearProject,

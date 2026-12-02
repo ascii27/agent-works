@@ -18,9 +18,11 @@ const STATES = [
 
 // Same order as PROJECT_COLORS in src/view.ts, so a project keeps its hard-hat colour here.
 const COLORS = ["#4fb3ff", "#c78bff", "#ffc21a", "#5fe0c0", "#ff8fa3", "#b6e35a", "#ff9f5a", "#9fb4ff"];
-const S = { data: null, form: null, saved: "", linear: null, keyOpen: false, saving: false, toast: () => {}, onOpen: () => {} };
+const S = { data: null, form: null, saved: "", linear: null, keyOpen: false, botOpen: false, appOpen: false, slackResult: null, testing: false, saving: false, toast: () => {}, onOpen: () => {} };
 
-const dirty = () => S.form && (JSON.stringify(S.form) !== S.saved || ($("#set-key")?.value ?? "").trim() !== "");
+const SECRET_INPUTS = ["#set-key", "#set-bot", "#set-app"];
+const typed = (sel) => ($(sel)?.value ?? "").trim();
+const dirty = () => S.form && (JSON.stringify(S.form) !== S.saved || SECRET_INPUTS.some((s) => typed(s) !== ""));
 
 async function api(path, body) {
   const res = await fetch(path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {});
@@ -65,6 +67,8 @@ async function load() {
   S.form = structuredClone(S.data.form);
   S.saved = JSON.stringify(S.form);
   S.keyOpen = !S.data.linearKey;
+  S.botOpen = !S.data.slackBotToken;
+  S.appOpen = !S.data.slackAppToken;
   render();
 }
 
@@ -107,6 +111,79 @@ function checkLine(c, i) {
     );
   }
   return bits.join("");
+}
+
+function secret(id, open, masked, replaceId, placeholder, help) {
+  return open
+    ? `<input id="${id}" type="password" autocomplete="off" placeholder="${placeholder}" spellcheck="false"><span class="help">${help}</span>`
+    : `<span class="keyline"><span class="keyset">${esc(masked)}</span><button type="button" class="btn small" id="${replaceId}">Replace</button></span>`;
+}
+
+function listening(l) {
+  if (!l?.running) return `<span class="warnx">Not listening for replies (no app token saved)</span>`;
+  if (l.connected) return `<span class="ok">Listening for replies</span>`;
+  return `<span class="bad">Not connected for replies${l.error ? `: ${esc(l.error)}` : " yet"}</span>`;
+}
+
+function slackResult() {
+  const r = S.slackResult;
+  if (S.testing) return `<span class="ok">Talking to Slack…</span>`;
+  if (!r) return "";
+  if (r.error) return `<span class="bad">${esc(r.error)}</span>`;
+  return r.checks.map((c) => `<span class="${c.ok ? "ok" : "bad"}"><b>${esc(c.label)}:</b> ${esc(c.detail)}</span>`).join("");
+}
+
+function slackSection(f, d) {
+  const sl = f.slack;
+  const idField = (k, label, ph, help) =>
+    `<label class="field"><span class="lbl">${label}</span><input data-sl="${k}" value="${esc(sl[k])}" placeholder="${ph}" spellcheck="false" autocapitalize="characters"><span class="help">${help}</span></label>`;
+  return `<section class="set-sec">
+      <h3>Slack and Eva</h3>
+      <p class="intro">Agents post to Eva in a Slack channel, one thread per ticket, and you or Eva answer them there. Create the <b>Agent Works</b> Slack app from the manifest in <code>docs/superpowers/specs/2026-12-02-eva-slack-design.md</code>, then fill this in.</p>
+      <label class="tick"><input type="checkbox" data-sl="enabled" ${sl.enabled ? "checked" : ""}> Post to Eva and take answers in Slack</label>
+      <div class="grid2">
+        ${idField("channel", "Channel id", "C0…", "#agent-works → channel details → bottom of About.")}
+        ${num2("settleSec", "Wait before posting", "seconds", "Questions you answer at the desk in this time aren't posted.", sl.settleSec)}
+        ${idField("eva", "Eva's user id", "U0…", "Her profile → ⋮ → Copy member ID. She's woken by a mention, and her answers are accepted.")}
+        ${idField("michael", "Your user id", "U0…", "Your profile → ⋮ → Copy member ID. Only you and Eva can answer agents.")}
+      </div>
+      <div class="field"><span class="lbl">Bot token</span>
+        ${secret("set-bot", S.botOpen, d.slackBotToken, "replace-bot", "xoxb-…", "OAuth &amp; Permissions → Bot User OAuth Token. Used to post.")}</div>
+      <div class="field"><span class="lbl">App-level token</span>
+        ${secret("set-app", S.appOpen, d.slackAppToken, "replace-app", "xapp-…", "Basic Information → App-Level Tokens, with <code>connections:write</code>. Used to hear replies.")}</div>
+      <p class="help">Tokens are saved to <code>.env</code> next to the config.</p>
+      <div class="keyline">
+        <button type="button" class="btn small" id="slack-test" ${S.testing ? "disabled" : ""}>Test connection</button>
+        <button type="button" class="btn small" id="slack-post" ${S.testing ? "disabled" : ""}>Send a test message</button>
+      </div>
+      <div class="checks slack-checks" id="slack-result">${slackResult()}</div>
+      <div class="checks">${listening(S.slackResult?.listening ?? d.slackListening)}</div>
+    </section>`;
+}
+
+function num2(key, label, unit, help, value) {
+  return `<label class="field">
+    <span class="lbl">${label}</span>
+    <span class="num"><input type="number" inputmode="numeric" min="0" max="3600" data-sl="${key}" value="${esc(value)}"><span class="unit">${unit}</span></span>
+    <span class="help">${help}</span>
+  </label>`;
+}
+
+async function testSlack(post) {
+  S.testing = true;
+  S.slackResult = null;
+  $("#slack-result").innerHTML = slackResult();
+  const sl = S.form.slack;
+  try {
+    S.slackResult = await api("/api/settings/slack", { channel: sl.channel, eva: sl.eva, michael: sl.michael, botToken: typed("#set-bot"), appToken: typed("#set-app"), post });
+    if (!S.slackResult.checks) S.slackResult = { error: S.slackResult.message || "The test failed." };
+  } catch (e) {
+    S.slackResult = { error: `Couldn't reach the harness: ${e.message}` };
+  }
+  S.testing = false;
+  // Keep typed tokens: re-render only the result lines.
+  $("#slack-result").innerHTML = slackResult();
+  $("#slack-result").nextElementSibling.innerHTML = listening(S.slackResult.listening ?? S.data.slackListening);
 }
 
 function projectRow(p, i) {
@@ -172,6 +249,8 @@ function render() {
       </div>
     </section>
 
+    ${slackSection(f, d)}
+
     <section class="set-sec">
       <h3>Timing</h3>
       <div class="grid2">
@@ -230,6 +309,10 @@ function wire() {
       const k = el.dataset.k;
       S.form[k] = k === "extraArgs" ? el.value.split(/\s+/).filter(Boolean) : el.type === "number" ? (el.value === "" ? "" : Number(el.value)) : el.value;
     } else if (el.dataset.s) S.form.linearStates[el.dataset.s] = el.value;
+    else if (el.dataset.sl) {
+      const k = el.dataset.sl;
+      S.form.slack[k] = el.type === "checkbox" ? el.checked : el.type === "number" ? (el.value === "" ? "" : Number(el.value)) : el.value.trim();
+    }
     else if (el.dataset.p) {
       const i = Number(el.closest(".proj").dataset.i);
       S.form.projects[i][el.dataset.p] = el.value;
@@ -252,6 +335,17 @@ function wire() {
     render();
     $(`.proj[data-i="${S.form.projects.length - 1}"] input`).focus();
   };
+  $("#slack-test").onclick = () => void testSlack(false);
+  $("#slack-post").onclick = () => void testSlack(true);
+  for (const [btn, flag, input] of [["#replace-bot", "botOpen", "#set-bot"], ["#replace-app", "appOpen", "#set-app"]]) {
+    const b = $(btn);
+    if (b)
+      b.onclick = () => {
+        S[flag] = true;
+        render();
+        $(input).focus();
+      };
+  }
   const rk = $("#replace-key");
   if (rk)
     rk.onclick = () => {
@@ -267,7 +361,12 @@ async function save() {
   updateFoot();
   let r;
   try {
-    r = await api("/api/settings", { settings: S.form, linearKey: linearKey || undefined });
+    r = await api("/api/settings", {
+      settings: S.form,
+      linearKey: linearKey || undefined,
+      slackBotToken: typed("#set-bot") || undefined,
+      slackAppToken: typed("#set-app") || undefined,
+    });
   } catch (e) {
     r = { ok: false, message: `Couldn't reach the harness: ${e.message}` };
   }
@@ -279,6 +378,7 @@ async function save() {
   }
   S.toast(r.message);
   if (linearKey) S.linear = null;
+  S.slackResult = null;
   await load();
   if (!S.linear) void loadLinear();
 }

@@ -1,11 +1,11 @@
 // Settings editing for the web board. config.yaml stays the source of truth: we edit it in place
 // (keeping the user's comments) and the daemon applies what it can without a restart.
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync, accessSync, constants } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { parse as parseYaml, parseDocument, isMap } from "yaml";
-import { expandHome, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type UserConfig } from "./config.ts";
+import { expandHome, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type SlackConfig, type UserConfig } from "./config.ts";
 
 /** What the settings form edits. Paths are kept as the user wrote them (e.g. with ~). */
 export interface SettingsForm {
@@ -21,6 +21,8 @@ export interface SettingsForm {
   port: number;
   tmuxSession: string;
   worktreeRoot: string;
+  /** Talking with Eva in Slack. Empty strings in the form mean "not set". */
+  slack: { enabled: boolean; channel: string; eva: string; michael: string; settleSec: number };
 }
 
 /** Settings the running daemon can't change; they take effect on the next `harness start`. */
@@ -63,6 +65,7 @@ export function readForm(file: string): SettingsForm {
     port: c.port,
     tmuxSession: c.tmuxSession,
     worktreeRoot: user.worktreeRoot ?? defaultWorktreeRoot(),
+    slack: { enabled: c.slack.enabled, channel: c.slack.channel ?? "", eva: c.slack.eva ?? "", michael: c.slack.michael ?? "", settleSec: c.slack.settleSec },
   };
 }
 
@@ -88,6 +91,7 @@ export function validateForm(f: any): { form: SettingsForm; config: HarnessConfi
     if (!v) throw new Error(`Fill in the Linear state name for "${LABELS[k]}".`);
     form.linearStates[k] = v;
   }
+  form.slack = validateSlack(f.slack);
   if (!Array.isArray(f.projects) || !f.projects.length) throw new Error("Add at least one project.");
   const seen = new Set<string>();
   form.projects = f.projects.map((p: any) => {
@@ -101,6 +105,23 @@ export function validateForm(f: any): { form: SettingsForm; config: HarnessConfi
     return { name, repo, baseBranch };
   });
   return { form, config: normalizeConfig(toUserConfig(form)) };
+}
+
+function validateSlack(s: any): SettingsForm["slack"] {
+  const id = (v: unknown, re: RegExp, what: string) => {
+    const x = String(v ?? "").trim().toUpperCase();
+    if (x && !re.test(x)) throw new Error(what);
+    return x;
+  };
+  const settle = Number(s?.settleSec ?? 60);
+  if (!Number.isInteger(settle) || settle < 0 || settle > 3600) throw new Error("The Slack delay must be a whole number from 0 to 3600 seconds.");
+  return {
+    enabled: s?.enabled !== false,
+    channel: id(s?.channel, /^[CG][A-Z0-9]{6,}$/, "The Slack channel id starts with C (or G) followed by letters and digits, e.g. C0B7ZEBTVK6. It's at the bottom of the channel's About tab."),
+    eva: id(s?.eva, /^[UW][A-Z0-9]{6,}$/, "Eva's Slack user id starts with U, e.g. U0BNNMQS9CM. Open her profile → ⋮ → Copy member ID."),
+    michael: id(s?.michael, /^[UW][A-Z0-9]{6,}$/, "Your Slack user id starts with U. Open your profile → ⋮ → Copy member ID."),
+    settleSec: settle,
+  };
 }
 
 const LABELS: Record<string, string> = {
@@ -128,6 +149,7 @@ function toUserConfig(f: SettingsForm): UserConfig {
     worktreeRoot: f.worktreeRoot,
     claude: { permissionMode: f.permissionMode, extraArgs: f.extraArgs },
     linearStates: f.linearStates,
+    slack: { enabled: f.slack.enabled, channel: f.slack.channel || null, eva: f.slack.eva || null, michael: f.slack.michael || null, settleSec: f.slack.settleSec } as Partial<SlackConfig>,
     projects: Object.fromEntries(f.projects.map((p) => [p.name, { repo: p.repo, baseBranch: p.baseBranch }])),
   };
 }
@@ -169,6 +191,13 @@ export function writeForm(file: string, f: SettingsForm): void {
     put(["linearStates", k], f.linearStates[k], defaults.linearStates[k]);
   }
 
+  put(["slack", "enabled"], f.slack.enabled, defaults.slack.enabled);
+  for (const k of ["channel", "eva", "michael"] as const) {
+    if (f.slack[k]) doc.setIn(["slack", k], f.slack[k]);
+    else if (doc.hasIn(["slack", k])) doc.deleteIn(["slack", k]);
+  }
+  put(["slack", "settleSec"], f.slack.settleSec, defaults.slack.settleSec);
+
   const tmp = `${file}.tmp-${process.pid}`;
   writeFileSync(tmp, String(doc), { mode: existsSync(file) ? statSync(file).mode & 0o777 : 0o644 });
   renameSync(tmp, file);
@@ -208,20 +237,35 @@ export function checkRepo(repo: string, baseBranch: string): RepoCheck {
   return { exists, git, branch: !!ref, deploy };
 }
 
-/** The Linear API key, as stored in <data folder>/.env. Replaces any existing line. */
-export function writeLinearKey(home: string, apiKey: string): void {
-  const key = apiKey.trim();
-  if (!/^lin_api_[A-Za-z0-9]+$/.test(key)) throw new Error("That doesn't look like a Linear personal API key (it starts with lin_api_).");
+/** Secrets in <data folder>/.env: what each looks like, so a paste into the wrong box is caught. */
+export const SECRETS = {
+  LINEAR_API_KEY: { re: /^lin_api_[A-Za-z0-9]+$/, prefix: "lin_api_", what: "a Linear personal API key (it starts with lin_api_)" },
+  AGENT_WORKS_SLACK_BOT_TOKEN: { re: /^xoxb-[A-Za-z0-9-]+$/, prefix: "xoxb-", what: "a Slack bot token (it starts with xoxb-)" },
+  AGENT_WORKS_SLACK_APP_TOKEN: { re: /^xapp-[A-Za-z0-9-]+$/, prefix: "xapp-", what: "a Slack app-level token (it starts with xapp-)" },
+} as const;
+export type SecretName = keyof typeof SECRETS;
+
+/** Stores one secret in <data folder>/.env, replacing any existing line for it. */
+export function writeSecret(home: string, name: SecretName, value: string): void {
+  const v = value.trim();
+  if (!SECRETS[name].re.test(v)) throw new Error(`That doesn't look like ${SECRETS[name].what}.`);
+  mkdirSync(home, { recursive: true });
   const file = join(home, ".env");
-  const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((l) => !/^\s*(export\s+)?LINEAR_API_KEY=/.test(l)) : [];
+  const line = new RegExp(`^\\s*(export\\s+)?${name}=`);
+  const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((l) => !line.test(l)) : [];
   while (lines.length && !lines.at(-1)!.trim()) lines.pop();
-  lines.push(`LINEAR_API_KEY=${key}`, "");
+  lines.push(`${name}=${v}`, "");
   const tmp = `${file}.tmp-${process.pid}`;
   writeFileSync(tmp, lines.join("\n"), { mode: 0o600 });
   renameSync(tmp, file);
 }
 
+/** The Linear API key, as stored in <data folder>/.env. Replaces any existing line. */
+export function writeLinearKey(home: string, apiKey: string): void {
+  writeSecret(home, "LINEAR_API_KEY", apiKey);
+}
+
 /** "lin_api_…abcd" so the form can show which key is set without sending it to the browser. */
-export function maskKey(key: string | undefined): string | null {
-  return key ? `lin_api_…${key.slice(-4)}` : null;
+export function maskKey(key: string | undefined, prefix = "lin_api_"): string | null {
+  return key ? `${prefix}…${key.slice(-4)}` : null;
 }

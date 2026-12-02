@@ -26,12 +26,13 @@ projects:
 #   inProgress: In Progress
 #   inReview: In Review
 #   done: Done
-# eva:                        # report to Eva (hermes) when agents need you; see README
-#   url: https://hermes.example/v1   # hermes' API server; off when unset. Key: HERMES_API_KEY in .env
-#   settleSec: 60             # events are batched this long into one digest
-#   model: hermes-agent
-#   sessionKey: agent-works
+# slack:                      # talk with Eva in Slack, both ways; see README
+#   channel: C0…              # #agent-works, one thread per ticket; off when unset
+#   eva: U0…                  # Eva's bot user: mentioned to wake her; her replies are accepted
+#   michael: U0…              # your Slack user: your replies are accepted
+#   settleSec: 60             # events wait this long and go out as one message per ticket
 #   enabled: true
+#   # Tokens go in ~/.agent-works/.env: AGENT_WORKS_SLACK_BOT_TOKEN, AGENT_WORKS_SLACK_APP_TOKEN
 
 # Deploys are NOT configured here. A repo opts in by committing an executable
 # `.harness/deploy` script — see README.

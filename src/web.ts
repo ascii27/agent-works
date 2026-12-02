@@ -7,7 +7,7 @@ import type { Harness } from "./harness.ts";
 import { readTimeline, lastAssistantText } from "./transcript.ts";
 import { PROJECT_COLORS, viewTicket } from "./view.ts";
 import { runCommand } from "./daemon.ts";
-import { configPath, HARNESS_HOME, loadConfig } from "./config.ts";
+import { configPath, loadConfig } from "./config.ts";
 import {
   checkRepo,
   maskKey,
@@ -18,7 +18,10 @@ import {
   validateForm,
   writeForm,
   writeLinearKey,
+  SECRETS,
+  writeSecret,
 } from "./settings.ts";
+import { checkSlack } from "./slack.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB_DIR = join(ROOT, "web");
@@ -178,6 +181,9 @@ export async function readSettings(h: Harness, file = configPath()) {
     file: tildify(file),
     permissionModes: PERMISSION_MODES,
     linearKey: maskKey(process.env.LINEAR_API_KEY),
+    slackBotToken: maskKey(process.env.AGENT_WORKS_SLACK_BOT_TOKEN, "xoxb-"),
+    slackAppToken: maskKey(process.env.AGENT_WORKS_SLACK_APP_TOKEN, "xapp-"),
+    slackListening: h.slackListening(),
     // Saved, but the running daemon still uses the old value until it restarts.
     restartNeeded: onFile ? RESTART_FIELDS.filter((k) => onFile[k] !== h.cfg[k]) : [],
     running: Object.fromEntries(RESTART_FIELDS.map((k) => [k, k === "worktreeRoot" ? tildify(h.cfg[k]) : h.cfg[k]])),
@@ -189,7 +195,6 @@ export async function readSettings(h: Harness, file = configPath()) {
 /** Saves the settings form to config.yaml (and the Linear key to .env), then applies it to the running harness. */
 export async function saveSettings(h: Harness, body: any, file = configPath()) {
   const { form, config } = validateForm(body?.settings);
-  config.eva = { ...h.cfg.eva }; // the form doesn't edit Eva's settings, and writeForm leaves them in the file
   const names = new Set(config.projects.map((p) => p.linearProject));
   const stranded = h.store.activeTickets().filter((t) => !names.has(t.project));
   if (stranded.length) {
@@ -197,9 +202,25 @@ export async function saveSettings(h: Harness, body: any, file = configPath()) {
     const projects = [...new Set(stranded.map((t) => t.project))].join(", ");
     throw new Error(`${ids} ${stranded.length === 1 ? "is" : "are"} still in progress in ${projects}. Ship or abandon ${stranded.length === 1 ? "it" : "them"} before removing the project.`);
   }
-  const apiKey = typeof body?.linearKey === "string" ? body.linearKey.trim() : "";
+  const typed = (k: string) => (typeof body?.[k] === "string" ? body[k].trim() : "");
+  const apiKey = typed("linearKey");
+  const botToken = typed("slackBotToken");
+  const appToken = typed("slackAppToken");
+  // Check every secret before writing any, so a bad paste leaves nothing half-saved.
+  for (const [name, v] of [["LINEAR_API_KEY", apiKey], ["AGENT_WORKS_SLACK_BOT_TOKEN", botToken], ["AGENT_WORKS_SLACK_APP_TOKEN", appToken]] as const) {
+    if (v && !SECRETS[name].re.test(v)) throw new Error(`That doesn't look like ${SECRETS[name].what}.`);
+  }
+  if (botToken) {
+    writeSecret(h.home, "AGENT_WORKS_SLACK_BOT_TOKEN", botToken);
+    process.env.AGENT_WORKS_SLACK_BOT_TOKEN = botToken;
+  }
+  if (appToken) {
+    writeSecret(h.home, "AGENT_WORKS_SLACK_APP_TOKEN", appToken);
+    process.env.AGENT_WORKS_SLACK_APP_TOKEN = appToken;
+    h.restartSlackListener();
+  }
   if (apiKey) {
-    writeLinearKey(HARNESS_HOME, apiKey);
+    writeLinearKey(h.home, apiKey);
     process.env.LINEAR_API_KEY = apiKey;
     h.linear.setApiKey?.(apiKey);
   }
@@ -279,6 +300,20 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     if (req.method === "POST" && path === "/api/settings/check") {
       const b = await readJson(req);
       return json(res, 200, checkRepo(String(b?.repo ?? ""), String(b?.baseBranch ?? "main"))), true;
+    }
+    if (req.method === "POST" && path === "/api/settings/slack") {
+      // Uses what's typed in the form if anything, else the saved values, so it works before saving.
+      const b = await readJson(req);
+      const s = (k: string) => (typeof b?.[k] === "string" && b[k].trim() ? b[k].trim() : undefined);
+      const checks = await checkSlack({
+        botToken: s("botToken") ?? process.env.AGENT_WORKS_SLACK_BOT_TOKEN,
+        appToken: s("appToken") ?? process.env.AGENT_WORKS_SLACK_APP_TOKEN,
+        channel: s("channel")?.toUpperCase() ?? h.cfg.slack.channel,
+        eva: s("eva")?.toUpperCase() ?? h.cfg.slack.eva,
+        michael: s("michael")?.toUpperCase() ?? h.cfg.slack.michael,
+        post: b?.post === true,
+      });
+      return json(res, 200, { ok: checks.every((c) => c.ok), checks, listening: h.slackListening() }), true;
     }
     if (req.method === "GET" && path === "/api/settings/linear") {
       try {

@@ -11,7 +11,8 @@ import { git as realGit } from "./git.ts";
 import { gh as realGh } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
 import { KeyedMutex } from "./mutex.ts";
-import { AGENT_STOPPED_ALERT, EvaNotifier } from "./eva.ts";
+import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
+import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
 
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
@@ -25,10 +26,17 @@ export interface Deps {
   shell?: (cmd: string, cwd: string, logFile: string, env: Record<string, string>) => Promise<number>;
   home?: string;
   sleep?: (ms: number) => Promise<void>;
-  /** For telling Eva (hermes); defaults to global fetch. */
-  fetch?: typeof fetch;
-  /** The board's URL, mentioned to Eva so she can point Michael at it. */
-  boardUrl?: () => string | null;
+  /** Posts in the Slack channel (thread given its parent ts); defaults to chat.postMessage with the bot token. */
+  slackPost?: (text: string, threadTs: string | null) => Promise<string>;
+  /** Builds the Socket Mode listener for Slack replies; defaults to SocketMode. */
+  slackSocket?: (d: SocketDeps) => SlackSocket;
+}
+
+export interface SlackSocket {
+  start(): void;
+  stop(): void;
+  connected: boolean;
+  lastError: string | null;
 }
 
 export interface CmdResult {
@@ -161,6 +169,10 @@ export class Harness {
   nextPollAt = 0;
   lastPollError: string | null = null;
   readonly eva: EvaNotifier;
+  /** Michael's and Eva's replies in the tickets' Slack threads. */
+  readonly evaInbox: EvaInbox;
+  private slackSocket: SlackSocket | null = null;
+  private makeSocket: (d: SocketDeps) => SlackSocket;
 
   constructor(
     public cfg: HarnessConfig,
@@ -174,19 +186,53 @@ export class Harness {
     this.shell = deps.shell ?? defaultShell;
     this.home = deps.home ?? HARNESS_HOME;
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-    this.eva = new EvaNotifier({
-      cfg: () => this.cfg.eva,
-      apiKey: () => process.env.HERMES_API_KEY,
+    const botToken = () => process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+    const evaDeps: EvaDeps = {
+      cfg: () => this.cfg.slack,
+      botToken,
       now: Date.now,
       setTimer: (fn, ms) => setTimeout(fn, ms).unref(),
       clearTimer: (t) => clearTimeout(t as NodeJS.Timeout),
       ticket: (id) => this.store.getTicket(id),
-      tickets: () => this.store.activeTickets(),
+      tickets: () => this.store.allTickets(),
+      save: (id, patch) => void this.store.updateTicket(id, patch),
       lastWords: (t) => lastAssistantText(readTimeline(t.transcript_path)),
-      boardUrl: deps.boardUrl ?? (() => null),
+      post: deps.slackPost ?? ((text, thread) => postMessage(botToken()!, this.cfg.slack.channel!, text, thread)),
       log: (ticket, kind, detail) => this.store.log(ticket, kind, detail),
-      fetch: deps.fetch,
+    };
+    this.makeSocket = deps.slackSocket ?? ((d) => new SocketMode(d));
+    this.eva = new EvaNotifier(evaDeps);
+    this.evaInbox = new EvaInbox(evaDeps, {
+      answerQuestion: (id, a) => this.answerQuestion(id, a),
+      answerPermission: (id, n, msg) => this.answerPermission(id, n, msg),
+      permissionChoices: (id) => this.permissionChoices(id),
+      sendMessage: (id, text) => this.sendMessage(id, text),
     });
+  }
+
+  // ------------------------------------------------------------------ slack
+
+  /**
+   * (Re)starts listening for replies in Slack with the current AGENT_WORKS_SLACK_APP_TOKEN, or stops
+   * if there is none. Called at startup and when Settings saves a new app token.
+   */
+  restartSlackListener(): void {
+    this.slackSocket?.stop();
+    this.slackSocket = null;
+    const appToken = process.env.AGENT_WORKS_SLACK_APP_TOKEN;
+    if (!appToken) return;
+    this.slackSocket = this.makeSocket({
+      appToken,
+      onMessage: (m) => void this.evaInbox.handle(m).catch((e) => this.store.log(null, "eva-error", `inbox: ${(e as Error).message}`)),
+      log: (kind, detail) => this.store.log(null, kind, detail),
+    });
+    this.slackSocket.start();
+  }
+
+  /** Whether replies can reach Agent Works right now. */
+  slackListening(): { running: boolean; connected: boolean; error: string | null } {
+    const s = this.slackSocket;
+    return { running: !!s, connected: !!s?.connected, error: s?.lastError ?? null };
   }
 
   // ------------------------------------------------------------------ helpers
@@ -204,8 +250,8 @@ export class Harness {
     const { port, tmuxSession, worktreeRoot } = this.cfg;
     Object.assign(this.cfg.claude, next.claude);
     Object.assign(this.cfg.linearStates, next.linearStates);
-    Object.assign(this.cfg.eva, next.eva);
-    const { claude: _c, linearStates: _l, eva: _e, ...rest } = next;
+    Object.assign(this.cfg.slack, next.slack);
+    const { claude: _c, linearStates: _l, slack: _s, ...rest } = next;
     Object.assign(this.cfg, rest, { port, tmuxSession, worktreeRoot });
     return restart;
   }
@@ -375,6 +421,8 @@ export class Harness {
       pane_id: null,
       transcript_path: null,
       ask: null,
+      slack_ts: null,
+      slack_ask_ref: null,
       last_pushed_sha: null,
       touched: "[]",
       desc_hash: hash(issue.title + "\n" + issue.description),

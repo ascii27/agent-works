@@ -6,7 +6,7 @@ import { Store } from "./store.ts";
 import { Linear } from "./linear.ts";
 import { tmux } from "./tmux.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
-import { evaEnabled } from "./eva.ts";
+import { slackEnabled } from "./eva.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
 
 export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
@@ -97,11 +97,9 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   const apiKey = process.env.LINEAR_API_KEY;
   if (!apiKey && !overrides.linear) throw new Error("LINEAR_API_KEY is not set (create a personal API key in Linear → Settings → API)");
   const store = new Store(join(HARNESS_HOME, "state.db"));
-  // The board URL without its key: Eva may mention it, but the key never leaves this machine.
   const h = new Harness(cfg, store, {
     linear: overrides.linear ?? new Linear(apiKey!, cfg.linearStates),
     tmux,
-    boardUrl: () => `http://127.0.0.1:${cfg.port}/`,
     ...overrides,
   });
 
@@ -149,11 +147,12 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   writeFileSync(PID_FILE, String(process.pid));
   console.log(`Agent Works daemon listening on 127.0.0.1:${cfg.port}; polling every ${cfg.pollIntervalSec}s`);
   console.log(`Agent Works: ${webUrl(cfg.port, key)}`);
-  console.log(
-    evaEnabled(cfg.eva, process.env.HERMES_API_KEY)
-      ? `Telling Eva at ${cfg.eva.url} (digest every ${cfg.eva.settleSec}s)`
-      : `Eva is off (${!cfg.eva.url ? "set eva.url in config.yaml" : !process.env.HERMES_API_KEY ? "set HERMES_API_KEY in .env" : "eva.enabled is false"})`,
-  );
+  console.log(slackStatus(h));
+  if (/^eva:/m.test(readFileSync(configPath(), "utf8")) || process.env.HERMES_API_KEY) {
+    console.log("Note: the eva: block and HERMES_API_KEY are no longer used. Agent Works talks to Eva over Slack now (ASC-95); see README.");
+  }
+  // Replies come in over Socket Mode. With Slack off, incoming messages are ignored.
+  h.restartSlackListener();
 
   const loop = async () => {
     await h.pollOnce();
@@ -176,4 +175,19 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   });
   setInterval(() => void h.tick().catch((e) => store.log(null, "tick-error", String(e))), 5000);
   return h;
+}
+
+function slackStatus(h: Harness): string {
+  const c = h.cfg.slack;
+  const bot = process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+  if (!slackEnabled(c, bot)) {
+    const why = !c.enabled ? "slack.enabled is false" : !c.channel ? "set slack.channel in config.yaml" : "set AGENT_WORKS_SLACK_BOT_TOKEN in .env";
+    return `Eva over Slack is off (${why})`;
+  }
+  const missing = [
+    !process.env.AGENT_WORKS_SLACK_APP_TOKEN && "AGENT_WORKS_SLACK_APP_TOKEN (replies)",
+    !c.eva && "slack.eva (Eva's user id)",
+    !c.michael && "slack.michael (your user id)",
+  ].filter(Boolean);
+  return `Posting to Eva in Slack channel ${c.channel} (every ${c.settleSec}s)${missing.length ? `; not set: ${missing.join(", ")}` : "; listening for replies"}`;
 }
