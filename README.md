@@ -33,34 +33,25 @@ projects:
 
 See `config.example.yaml` for the optional settings.
 
-## Deploys live in the repo
+## Deploys live in the repo's CLAUDE.md
 
-A repo opts into deploy-for-verification by committing an **executable `.harness/deploy`** script. The harness config knows nothing about deploys.
+Each repo deploys differently, so deploys are written down for Claude rather than scripted for the harness. A repo opts into deploy-for-verification by giving its `CLAUDE.md` (or `.claude/CLAUDE.md`) a heading that starts with **Deploy**, such as `## Deploy` or `## Deployment`, followed by instructions. The harness config knows nothing about deploys.
 
-The harness runs `./.harness/deploy <branch>` from the ticket's worktree. The script gets these environment variables:
+How deploys run:
 
-| variable | value |
-|---|---|
-| `HARNESS_BRANCH` | the ticket's branch (or the base branch after a merge) |
-| `HARNESS_BASE_BRANCH` | the repo's base branch |
-| `HARNESS_TICKET` | the ticket ID (branch deploys only) |
-| `HARNESS_WORKTREE` | the worktree path (branch deploys only) |
-| `HARNESS_MODE` | `branch` when deploying a ticket's branch for you to verify; `main` when restoring the base branch after a merge (only if nothing else is queued) |
+- **The ticket's agent deploys.** After `harness ready`, the branch gets the repo's deploy slot and the agent is told to deploy it by following CLAUDE.md. You can watch it happen in the agent's pane, and it fixes problems it can fix. It reports back with `harness deployed <url>`, or `harness deploy-failed "<reason>"` if it can't deploy.
+- **URL:** the URL the agent reports is shown on the dashboard and posted to Linear as the place to verify. The ticket moves to **In Review** on the first deploy.
+- **One branch at a time:** only one branch per repo is deployed at once. Other tickets queue, and their agent is messaged when it's their turn. If an agent stops without reporting, the dashboard flags it.
+- **After a merge:** if nothing is queued, a headless `claude -p` (using your `claude.permissionMode`) follows the base branch's CLAUDE.md from a scratch worktree to put the base branch back. Its log is in `~/.agent-works/logs/_main/`.
 
-How the harness treats the script:
+Example for tenant-fit's `CLAUDE.md`:
 
-- **Exit code:** 0 means success. Anything else fails the deploy, and the log tail is sent to the agent.
-- **URL:** the last `http(s)://` URL the script prints is shown on the dashboard and posted to Linear as the place to verify.
-- **One branch at a time:** only one branch per repo is deployed at once. Other tickets queue.
+```markdown
+## Deploy
 
-Example for tenant-fit:
-
-```bash
-#!/usr/bin/env bash
-# .harness/deploy
-set -euo pipefail
-./scripts/sandbox-deploy.sh "$1"
-echo "https://tenant-fit.exe.xyz/"
+Deploy a branch to the sandbox VM with `./scripts/sandbox-deploy.sh <branch>`. It takes about two minutes.
+The app is then live at https://tenant-fit.exe.xyz/. If the script fails on migrations, run
+`./scripts/sandbox-reset-db.sh` and deploy again.
 ```
 
 **Folder trust.** Claude Code asks you to trust each new folder. Every ticket gets a new worktree under `~/.agent-works/worktrees`, so each new session may stop on that prompt. The dashboard flags these sessions as **⚠ NEEDS YOU**. Press enter on the row, then accept the prompt.
@@ -80,7 +71,7 @@ echo "https://tenant-fit.exe.xyz/"
 
 Cards answer prompts by pressing the matching keys in the agent's tmux pane, so answering in tmux instead works too. Multi-select questions need the terminal tab.
 
-**Settings.** The Settings button (top right) edits `~/.agent-works/config.yaml`: projects, how many agents run at once, permission mode, Linear key and state names, timing. Saving keeps the file's comments, and most changes apply immediately. Port, tmux session name and worktree folder apply at the next `harness start`. Hand edits to the file are picked up too. If one breaks the file, the board says so and the harness keeps running on the last good settings. Each project shows whether its repo has the base branch and an executable `.harness/deploy` on it.
+**Settings.** The Settings button (top right) edits `~/.agent-works/config.yaml`: projects, how many agents run at once, permission mode, Linear key and state names, timing. Saving keeps the file's comments, and most changes apply immediately. Port, tmux session name and worktree folder apply at the next `harness start`. Hand edits to the file are picked up too. If one breaks the file, the board says so and the harness keeps running on the last good settings. Each project shows whether its repo has the base branch and a Deploy section in CLAUDE.md on it.
 
 **Access.** The board can type into your Claude sessions, so it's locked to this machine and to a random key in `~/.agent-works/web-key`. `harness web` (and `harness start`) print the URL that includes the key. Opening that URL once signs the browser in.
 
@@ -149,14 +140,14 @@ Agent Works types it into the agent's pane and confirms in the thread.
    - opens a tmux window named after the ticket that runs `claude`, briefed on the harness, the ticket, and sibling work
    - moves the ticket to **In Progress**
 3. The dashboard (window 0) shows every ticket. **⚠ NEEDS YOU** means a permission prompt, a question, or a stopped agent. Press **enter** to jump to that agent's window and `prefix + 0` to come back. The tmux status bar shows the count from any window.
-4. When the agent is done, it commits and runs `harness ready` without asking you first. The harness pushes the branch, opens a draft PR, and runs the repo's `.harness/deploy` if it has one. Once the deploy succeeds, the ticket moves to **In Review** and the agent tells you the URL to verify. Agents don't ask you to review anything that isn't deployed yet.
-5. Verify at the deployed URL and give feedback in the agent's pane. When the agent finishes a round of changes, the harness pushes and redeploys automatically.
+4. When the agent is done, it commits and runs `harness ready` without asking you first. The harness pushes the branch and opens a draft PR. If the repo's CLAUDE.md has deploy instructions, the agent then deploys (once its branch has the deploy slot) and reports the URL. Once it's deployed, the ticket moves to **In Review** and the agent tells you the URL to verify. Agents don't ask you to review anything that isn't deployed yet.
+5. Verify at the deployed URL and give feedback in the agent's pane. When the agent finishes a round of changes, the harness pushes and asks the agent to redeploy.
 6. Say **"ship it"** in the pane, or press **s** on the dashboard. The harness then:
    - rebases onto the base branch
    - marks the PR ready and waits for CI
    - squash-merges, moves the ticket to **Done**, and removes the window and worktree
    - tells sibling agents to rebase
-   - deploys the next queued ticket, or redeploys the base branch (`HARNESS_MODE=main`)
+   - hands the deploy slot to the next queued ticket, or redeploys the base branch with a headless `claude -p`
 
 ### Dashboard keys
 

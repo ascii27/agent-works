@@ -34,5 +34,5 @@ projects:
 #   enabled: true
 #   # Tokens go in ~/.agent-works/.env: AGENT_WORKS_SLACK_BOT_TOKEN, AGENT_WORKS_SLACK_APP_TOKEN
 
-# Deploys are NOT configured here. A repo opts in by committing an executable
-# `.harness/deploy` script — see README.
+# Deploys are NOT configured here. A repo opts in with a "## Deploy" section in
+# its CLAUDE.md, which the ticket's agent follows — see README.

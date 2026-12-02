@@ -32,7 +32,8 @@ function send(res: ServerResponse, code: number, body: unknown) {
   res.end(typeof body === "string" ? body : JSON.stringify(body));
 }
 
-export async function runCommand(h: Harness, cmd: string, ticket: string | undefined, args: string[]): Promise<CmdResult> {
+/** `fromAgent`: the command came from inside the ticket's own agent pane (the CLI defaulted to $HARNESS_TICKET). */
+export async function runCommand(h: Harness, cmd: string, ticket: string | undefined, args: string[], fromAgent = false): Promise<CmdResult> {
   const need = () => {
     if (!ticket) throw new Error("no ticket given (pass one, or run inside an agent pane where HARNESS_TICKET is set)");
     return ticket;
@@ -44,9 +45,13 @@ export async function runCommand(h: Harness, cmd: string, ticket: string | undef
       return h.ship(need());
     case "deploy": {
       const t = h.store.getTicket(need());
-      if (t && h.store.leaseHolder(t.repo) !== t.identifier) return { ok: true, message: h.requestDeploy(t.identifier) };
-      return h.deployTicket(need());
+      if (t && h.store.leaseHolder(t.repo) !== t.identifier) return { ok: true, message: await h.requestDeploy(t.identifier, fromAgent) };
+      return h.deployTicket(need(), { reply: fromAgent });
     }
+    case "deployed":
+      return h.deployed(need(), args.join(" "));
+    case "deploy-failed":
+      return h.deployFailed(need(), args.join(" "));
     case "take-deploy":
       return h.takeDeploy(need());
     case "note":
@@ -126,7 +131,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
       }
       if (req.method === "POST" && url.pathname === "/cmd") {
         const body = await readBody(req);
-        const r = await runCommand(h, body.cmd, body.ticket, body.args ?? []);
+        const r = await runCommand(h, body.cmd, body.ticket, body.args ?? [], body.fromAgent === true);
         return send(res, 200, r);
       }
       if (req.method === "POST" && url.pathname === "/shutdown") {

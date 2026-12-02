@@ -107,8 +107,10 @@ Ticket commands (ticket defaults to $HARNESS_TICKET inside agent panes):
   harness note [ticket] "text"  comment on the Linear ticket
   harness status [ticket]       ticket state
   harness siblings [ticket]     other active work in the same repo
-  harness deploy [ticket]       run the repo's .harness/deploy for this branch (queues if another branch is deployed)
+  harness deploy [ticket]       have the agent redeploy this branch per CLAUDE.md (queues if another branch is deployed)
   harness take-deploy [ticket]  deploy this ticket now (queues whoever is currently deployed)
+  harness deployed <url>        (agent) report the branch is live at <url>
+  harness deploy-failed "why"   (agent) report the deploy couldn't be done
   harness nudge [ticket]        deliver queued [harness] messages now
   harness restart [ticket]      restart/resume the claude session (or retry a failed start)
   harness abandon [ticket]      stop work, close session, keep branch
@@ -160,13 +162,15 @@ async function main() {
     default: {
       let ticket = process.env.HARNESS_TICKET;
       let args = rest;
+      let fromAgent = !!ticket;
       if (rest[0] && TICKET_RE.test(rest[0])) {
         ticket = rest[0];
         args = rest.slice(1);
+        fromAgent = false;
       }
       let r: { ok: boolean; message: string };
       try {
-        r = await api("/cmd", { cmd, ticket, args });
+        r = await api("/cmd", { cmd, ticket, args, fromAgent });
       } catch {
         console.error("The Agent Works daemon is not running (start it with `harness start`).");
         process.exit(2);
