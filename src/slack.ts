@@ -25,11 +25,14 @@ export function escapeSlackText(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-async function call(method: string, token: string, body: Record<string, unknown>, fetchFn: typeof fetch): Promise<any> {
+/** One Web API call. Form-encoded, because every method accepts that (some reads refuse JSON). */
+export async function slackCall(method: string, token: string, body: Record<string, unknown>, fetchFn: typeof fetch = fetch): Promise<any> {
+  const form = new URLSearchParams();
+  for (const [k, v] of Object.entries(body)) if (v !== undefined && v !== null) form.set(k, String(v));
   const res = await fetchFn(API + method, {
     method: "POST",
-    headers: { "Content-Type": "application/json; charset=utf-8", Authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: `Bearer ${token}` },
+    body: form.toString(),
     signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) throw new Error(`slack ${method}: HTTP ${res.status}`);
@@ -42,7 +45,7 @@ async function call(method: string, token: string, body: Record<string, unknown>
 export async function postMessage(token: string, channel: string, text: string, threadTs: string | null, fetchFn: typeof fetch = fetch): Promise<string> {
   const body: Record<string, unknown> = { channel, text, unfurl_links: false, unfurl_media: false };
   if (threadTs) body.thread_ts = threadTs;
-  return String((await call("chat.postMessage", token, body, fetchFn)).ts);
+  return String((await slackCall("chat.postMessage", token, body, fetchFn)).ts);
 }
 
 /** What to do with one Socket Mode frame: acknowledge it, hand on a message, reconnect, or nothing. */
@@ -81,6 +84,9 @@ export class SocketMode {
   private stopped = false;
   private backoff = 1000;
   private seen: string[] = [];
+  /** True while the WebSocket is open; shown in Settings. */
+  connected = false;
+  lastError: string | null = null;
 
   constructor(private d: SocketDeps) {}
 
@@ -91,6 +97,7 @@ export class SocketMode {
 
   stop(): void {
     this.stopped = true;
+    this.connected = false;
     this.ws?.close();
   }
 
@@ -114,16 +121,19 @@ export class SocketMode {
   private async connect(): Promise<void> {
     if (this.stopped) return;
     try {
-      const { url } = await call("apps.connections.open", this.d.appToken, {}, this.d.fetch ?? fetch);
+      const { url } = await slackCall("apps.connections.open", this.d.appToken, {}, this.d.fetch ?? fetch);
       const WS = this.d.WebSocket ?? WebSocket;
       const ws = new WS(url);
       this.ws = ws;
       ws.addEventListener("open", () => {
         this.backoff = 1000;
+        this.connected = true;
+        this.lastError = null;
         this.d.log("slack-connected", "listening for replies over Socket Mode");
       });
       ws.addEventListener("message", (ev) => this.frame(String(ev.data), (s) => ws.send(s)));
       ws.addEventListener("close", () => {
+        this.connected = false;
         if (this.ws === ws) this.ws = null;
         this.retry();
       });
@@ -131,6 +141,7 @@ export class SocketMode {
         /* a close event follows */
       });
     } catch (e) {
+      this.lastError = (e as Error).message;
       this.d.log("slack-error", `connecting: ${(e as Error).message}`);
       this.retry();
     }
@@ -142,4 +153,83 @@ export class SocketMode {
     this.backoff = Math.min(this.backoff * 2, 60_000);
     setTimeout(() => void this.connect(), wait).unref();
   }
+}
+
+export interface SlackCheck {
+  ok: boolean;
+  label: string;
+  detail: string;
+}
+
+export interface SlackCheckInput {
+  botToken?: string;
+  appToken?: string;
+  channel: string | null;
+  eva: string | null;
+  michael: string | null;
+  /** Also post a message in the channel, to prove the bot can write there. */
+  post?: boolean;
+}
+
+/**
+ * Tries the Slack setup for real: the bot token, the channel (and that the bot is in it), whose
+ * user ids Eva and Michael are, and whether the app token can open Socket Mode. Nothing is changed
+ * unless `post` is set.
+ */
+export async function checkSlack(c: SlackCheckInput, fetchFn: typeof fetch = fetch): Promise<SlackCheck[]> {
+  const out: SlackCheck[] = [];
+  const push = (ok: boolean, label: string, detail: string) => out.push({ ok, label, detail });
+  const err = (e: unknown) => (e as Error).message.replace(/^slack [\w.]+: /, "");
+  let botId: string | null = null;
+  if (!c.botToken) push(false, "Bot token", "Not set");
+  else {
+    try {
+      const a = await slackCall("auth.test", c.botToken, {}, fetchFn);
+      botId = a.user_id;
+      push(true, "Bot token", `Signed in as @${a.user} in ${a.team}`);
+    } catch (e) {
+      push(false, "Bot token", err(e));
+    }
+  }
+  if (botId && c.botToken) {
+    if (!c.channel) push(false, "Channel", "Not set");
+    else {
+      try {
+        const ch = (await slackCall("conversations.info", c.botToken, { channel: c.channel }, fetchFn)).channel;
+        push(!!ch.is_member, "Channel", ch.is_member ? `#${ch.name}` : `#${ch.name}, but the bot isn't in it yet: /invite the app there`);
+      } catch (e) {
+        push(false, "Channel", err(e));
+      }
+    }
+    for (const [label, id] of [["Eva", c.eva], ["You", c.michael]] as const) {
+      if (!id) {
+        push(false, label, "User id not set");
+        continue;
+      }
+      try {
+        const u = (await slackCall("users.info", c.botToken, { user: id }, fetchFn)).user;
+        push(true, label, `${u.real_name || u.profile?.real_name || u.name}${u.is_bot ? " (bot)" : ""}`);
+      } catch (e) {
+        push(false, label, err(e));
+      }
+    }
+    if (c.post && c.channel) {
+      try {
+        await postMessage(c.botToken, c.channel, "Agent Works is connected. Agents will post here, one thread per ticket.", null, fetchFn);
+        push(true, "Test message", "Posted in the channel");
+      } catch (e) {
+        push(false, "Test message", err(e));
+      }
+    }
+  }
+  if (!c.appToken) push(false, "App token", "Not set, so replies can't reach Agent Works");
+  else {
+    try {
+      await slackCall("apps.connections.open", c.appToken, {}, fetchFn);
+      push(true, "App token", "Socket Mode is available");
+    } catch (e) {
+      push(false, "App token", err(e));
+    }
+  }
+  return out;
 }

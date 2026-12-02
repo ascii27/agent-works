@@ -122,20 +122,16 @@ Agent Works types it into the agent's pane and confirms in the thread.
   approval to ship. Edits to a Slack message are ignored too.
 - **Setup.** Create a Slack app called *Agent Works* from the manifest in
   `docs/superpowers/specs/2026-12-02-eva-slack-design.md`, install it, and invite
-  it (and Eva) to `#agent-works`. Put both tokens in `~/.agent-works/.env`:
-  ```
-  AGENT_WORKS_SLACK_BOT_TOKEN=xoxb-…   # OAuth & Permissions → Bot User OAuth Token
-  AGENT_WORKS_SLACK_APP_TOKEN=xapp-…   # Basic Information → App-Level Tokens (connections:write)
-  ```
-  Add the ids to `config.yaml`, then restart the daemon:
-  ```yaml
-  slack:
-    channel: C0…     # #agent-works (channel details → bottom of About)
-    eva: U0…         # Eva's bot user (her profile → ⋮ → Copy member ID)
-    michael: U0…     # you
-  ```
-  `harness daemon` prints whether posting and listening are on. Replies arrive over
-  Socket Mode, an outbound WebSocket, so nothing on the Mac is exposed.
+  it (and Eva) to `#agent-works`. Then open the board's **Settings → Slack and
+  Eva** and fill in the channel id, Eva's and your Slack user ids, the bot token
+  (`xoxb-…`) and the app-level token (`xapp-…`, with `connections:write`).
+  **Test connection** signs in with both tokens, checks the bot is in the channel,
+  and shows whose user ids you entered; **Send a test message** also posts one.
+  Ids are saved under `slack:` in `config.yaml`, and tokens go to
+  `~/.agent-works/.env` as `AGENT_WORKS_SLACK_BOT_TOKEN` and
+  `AGENT_WORKS_SLACK_APP_TOKEN`. Everything applies without a restart. The panel
+  shows whether Agent Works is listening for replies. Replies arrive over Socket
+  Mode, an outbound WebSocket, so nothing on the Mac is exposed.
 - **Eva's side.** The `eva-agent-works` hermes skill lives in the eva repo
   (`hermes/skills/eva-agent-works/`). It says when an event is worth interrupting
   you for, and how to relay your answers as the directives above. hermes' Slack

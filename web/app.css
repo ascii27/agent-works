@@ -235,6 +235,10 @@ code { font: .9em var(--mono); color: var(--safety); }
 .warnx { color: #ffd98a; }
 .checks .warnx::before { content: "!"; color: var(--safety); }
 .keyline { display: flex; align-items: center; gap: 12px; }
+.tick { display: flex; align-items: center; gap: 10px; font-weight: 600; margin: 0 0 14px; }
+.tick input { width: 18px; height: 18px; accent-color: var(--safety); }
+.set-sec > .help { color: var(--faint); font-size: 13px; margin: -6px 0 12px; }
+.slack-checks { flex-direction: column; margin: 12px 0 4px; }
 .keyset { font: 14px var(--mono); color: var(--muted); }
 .pending { background: rgba(255, 194, 26, .1); border: 1px solid rgba(255, 194, 26, .45); border-radius: 4px; padding: 8px 12px; margin: 0 0 14px; }
 .set-foot { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-top: 1px solid var(--edge); background: var(--plate); }

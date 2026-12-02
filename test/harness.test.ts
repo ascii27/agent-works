@@ -108,6 +108,7 @@ let checks: ChecksResult;
 let merged: number[];
 let deploys: { cmd: string; cwd: string }[];
 let slackPosts: { text: string; thread: string | null }[];
+let sockets: { appToken: string; started: boolean; stopped: boolean }[];
 
 function issue(n: number, title: string): LinearIssue {
   return {
@@ -160,6 +161,7 @@ beforeEach(() => {
   merged = [];
   deploys = [];
   slackPosts = [];
+  sockets = [];
   const fakeGh: typeof realGh = {
     ...realGh,
     async ensureDraftPr(_cwd, branch) {
@@ -197,6 +199,11 @@ beforeEach(() => {
     home: join(root, "home"),
     sleep: async () => {},
     slackPost: async (text, thread) => (slackPosts.push({ text, thread }), `${1000 + slackPosts.length}`),
+    slackSocket: (d) => {
+      const s = { appToken: d.appToken, started: false, stopped: false };
+      sockets.push(s);
+      return { start: () => void (s.started = true), stop: () => void (s.stopped = true), connected: false, lastError: null };
+    },
     shell: async (cmd, cwd, logFile, env) => {
       deploys.push({ cmd: `deploy ${env.HARNESS_BRANCH} (${env.HARNESS_MODE})`, cwd });
       execFileSync("mkdir", ["-p", join(logFile, "..")]);
@@ -563,6 +570,55 @@ test("settings: saving edits config.yaml in place, keeps comments, and applies l
   assert.equal(h.cfg.linearStates.inReview, "Ready for QA");
   assert.equal(h.cfg.projects.length, 2);
   assert.equal(h.cfg.port, 7878);
+});
+
+test("settings: Slack ids go to config.yaml, tokens to .env, and a new app token restarts the listener", async () => {
+  const file = join(root, "config.yaml");
+  writeFileSync(file, `projects:\n  Tenant Fit:\n    repo: ${repo}\nworktreeRoot: ${join(root, "wt")}\n`);
+  const saved = { bot: process.env.AGENT_WORKS_SLACK_BOT_TOKEN, app: process.env.AGENT_WORKS_SLACK_APP_TOKEN };
+  delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+  delete process.env.AGENT_WORKS_SLACK_APP_TOKEN;
+  try {
+    const s = await readSettings(h, file);
+    assert.deepEqual(s.form.slack, { enabled: true, channel: "", eva: "", michael: "", settleSec: 60 });
+    assert.equal(s.slackBotToken, null);
+    assert.deepEqual(s.slackListening, { running: false, connected: false, error: null });
+    const form = structuredClone(s.form);
+    form.slack = { enabled: true, channel: "c0agentworks", eva: "U0EVA1234", michael: "U0MIKE123", settleSec: 30 };
+
+    // A token pasted in the wrong box is refused, and nothing is written.
+    await assert.rejects(saveSettings(h, { settings: form, slackBotToken: "xapp-1-abc" }, file), /Slack bot token/);
+    assert.equal(existsSync(join(h.home, ".env")), false);
+    await assert.rejects(saveSettings(h, { settings: { ...form, slack: { ...form.slack, eva: "Eva" } } }, file), /Eva's Slack user id/);
+
+    const r = await saveSettings(h, { settings: form, slackBotToken: "xoxb-1-abcd", slackAppToken: "xapp-1-wxyz" }, file);
+    assert.equal(r.ok, true);
+    assert.match(readFileSync(file, "utf8"), /slack:\n  channel: C0AGENTWORKS\n  eva: U0EVA1234\n  michael: U0MIKE123\n  settleSec: 30/);
+    assert.deepEqual(h.cfg.slack, { enabled: true, channel: "C0AGENTWORKS", eva: "U0EVA1234", michael: "U0MIKE123", settleSec: 30 });
+    const env = readFileSync(join(h.home, ".env"), "utf8");
+    assert.match(env, /^AGENT_WORKS_SLACK_BOT_TOKEN=xoxb-1-abcd$/m);
+    assert.match(env, /^AGENT_WORKS_SLACK_APP_TOKEN=xapp-1-wxyz$/m);
+    assert.deepEqual(sockets, [{ appToken: "xapp-1-wxyz", started: true, stopped: false }]);
+    const again = await readSettings(h, file);
+    assert.equal(again.slackBotToken, "xoxb-…abcd");
+    assert.equal(again.slackAppToken, "xapp-…wxyz");
+    assert.equal(again.slackListening.running, true);
+
+    // A new app token replaces the listener; saving without tokens leaves them alone.
+    await saveSettings(h, { settings: again.form, slackAppToken: "xapp-2-new" }, file);
+    assert.deepEqual(sockets.map((x) => [x.appToken, x.stopped]), [["xapp-1-wxyz", true], ["xapp-2-new", false]]);
+    assert.equal(readFileSync(join(h.home, ".env"), "utf8").match(/AGENT_WORKS_SLACK_APP_TOKEN/g)!.length, 1);
+
+    // Clearing an id removes it from the file; Slack posting is then off.
+    await saveSettings(h, { settings: { ...again.form, slack: { ...again.form.slack, channel: "" } } }, file);
+    assert.doesNotMatch(readFileSync(file, "utf8"), /channel:/);
+    assert.equal(h.cfg.slack.channel, null);
+  } finally {
+    if (saved.bot === undefined) delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+    else process.env.AGENT_WORKS_SLACK_BOT_TOKEN = saved.bot;
+    if (saved.app === undefined) delete process.env.AGENT_WORKS_SLACK_APP_TOKEN;
+    else process.env.AGENT_WORKS_SLACK_APP_TOKEN = saved.app;
+  }
 });
 
 test("settings: bad values and removing a project with work in progress are refused", async () => {

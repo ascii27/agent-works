@@ -17,7 +17,7 @@ import {
   type AgentControls,
   type EvaEvent,
 } from "../src/eva.ts";
-import { SocketMode, decodeSlackText, readFrame, type SlackMessage } from "../src/slack.ts";
+import { SocketMode, checkSlack, decodeSlackText, readFrame, type SlackMessage } from "../src/slack.ts";
 
 function ticket(patch: Partial<Ticket> = {}): Ticket {
   return {
@@ -392,4 +392,37 @@ test("slack: Socket Mode frames are acknowledged, de-duplicated and handed on", 
   sm.frame(env("e3", "6"), (s) => sent.push(s));
   assert.deepEqual(sent.map((s) => JSON.parse(s).envelope_id), ["e1", "e2", "e3"]);
   assert.deepEqual(got.map((m) => m.ts), ["5", "6"]);
+});
+
+test("checkSlack: signs in, checks the channel and both users, and the app token", async () => {
+  const calls: { method: string; auth: string; body: string }[] = [];
+  const answers: Record<string, any> = {
+    "auth.test": { ok: true, user: "agent_works", user_id: "UBOT", team: "Galloway" },
+    "conversations.info": { ok: true, channel: { name: "agent-works", is_member: false } },
+    "users.info": { ok: true, user: { real_name: "Eva", is_bot: true } },
+    "apps.connections.open": { ok: false, error: "invalid_auth" },
+    "chat.postMessage": { ok: true, ts: "1.2" },
+  };
+  const fake = (async (url: string, init: RequestInit) => {
+    const method = url.split("/").pop()!;
+    calls.push({ method, auth: (init.headers as Record<string, string>).Authorization, body: String(init.body) });
+    return new Response(JSON.stringify(answers[method]));
+  }) as unknown as typeof fetch;
+  const r = await checkSlack({ botToken: "xoxb-1", appToken: "xapp-1", channel: "C1", eva: "UEVA", michael: "UMIKE" }, fake);
+  assert.deepEqual(r, [
+    { ok: true, label: "Bot token", detail: "Signed in as @agent_works in Galloway" },
+    { ok: false, label: "Channel", detail: "#agent-works, but the bot isn't in it yet: /invite the app there" },
+    { ok: true, label: "Eva", detail: "Eva (bot)" },
+    { ok: true, label: "You", detail: "Eva (bot)" },
+    { ok: false, label: "App token", detail: "invalid_auth" },
+  ]);
+  assert.equal(calls.find((c) => c.method === "conversations.info")!.body, "channel=C1");
+  assert.equal(calls.find((c) => c.method === "apps.connections.open")!.auth, "Bearer xapp-1");
+  assert.ok(!calls.some((c) => c.method === "chat.postMessage"), "nothing posted unless asked");
+
+  await checkSlack({ botToken: "xoxb-1", appToken: "xapp-1", channel: "C1", eva: "UEVA", michael: "UMIKE", post: true }, fake);
+  assert.match(calls.find((c) => c.method === "chat.postMessage")!.body, /^channel=C1&text=Agent\+Works\+is\+connected/);
+
+  const none = await checkSlack({ channel: null, eva: null, michael: null }, fake);
+  assert.deepEqual(none.map((c) => `${c.label}: ${c.detail}`), ["Bot token: Not set", "App token: Not set, so replies can't reach Agent Works"]);
 });

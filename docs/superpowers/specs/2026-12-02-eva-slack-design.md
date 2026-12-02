@@ -76,6 +76,9 @@ oauth_config:
       - chat:write
       - channels:history
       - groups:history
+      - channels:read      # Settings → Test connection: the channel's name, and whether the bot is in it
+      - groups:read
+      - users:read         # Settings → Test connection: whose user ids Eva's and yours are
 settings:
   event_subscriptions:
     bot_events:
@@ -88,7 +91,10 @@ settings:
 
 Then: *Basic Information → App-Level Tokens* → generate one with `connections:write`
 (`AGENT_WORKS_SLACK_APP_TOKEN`), install to the workspace (`AGENT_WORKS_SLACK_BOT_TOKEN`), and
-`/invite @Agent Works` and Eva to `#agent-works`.
+`/invite @Agent Works` and Eva to `#agent-works`. Fill in the board's Settings → *Slack and Eva*
+(ids in config.yaml, tokens in `.env`) and press *Test connection*: it signs in with both tokens,
+checks the bot is in the channel, and names the two user ids. *Send a test message* also posts one.
+A new app token restarts the listener at once; no daemon restart is needed.
 
 ## What the eva repo needs (follow-up)
 

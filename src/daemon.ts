@@ -7,7 +7,6 @@ import { Linear } from "./linear.ts";
 import { tmux } from "./tmux.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
 import { slackEnabled } from "./eva.ts";
-import { SocketMode } from "./slack.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
 
 export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
@@ -152,15 +151,8 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   if (/^eva:/m.test(readFileSync(configPath(), "utf8")) || process.env.HERMES_API_KEY) {
     console.log("Note: the eva: block and HERMES_API_KEY are no longer used. Agent Works talks to Eva over Slack now (ASC-95); see README.");
   }
-  // Replies come in over Socket Mode. Started once; with Slack off, incoming messages are ignored.
-  const appToken = process.env.AGENT_WORKS_SLACK_APP_TOKEN;
-  if (appToken) {
-    new SocketMode({
-      appToken,
-      onMessage: (m) => void h.evaInbox.handle(m).catch((e) => store.log(null, "eva-error", `inbox: ${(e as Error).message}`)),
-      log: (kind, detail) => store.log(null, kind, detail),
-    }).start();
-  }
+  // Replies come in over Socket Mode. With Slack off, incoming messages are ignored.
+  h.restartSlackListener();
 
   const loop = async () => {
     await h.pollOnce();
