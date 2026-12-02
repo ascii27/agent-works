@@ -47,6 +47,10 @@ export interface Ticket {
   transcript_path: string | null;
   /** JSON of a pending question/permission prompt (see Ask in harness.ts), or null. */
   ask: string | null;
+  /** ts of the message that opens this ticket's Slack thread, once one was posted. */
+  slack_ts: string | null;
+  /** askRef of the last prompt posted to Slack: a directive without a ref may only answer that one. */
+  slack_ask_ref: string | null;
   last_pushed_sha: string | null;
   touched: string; // JSON string[]
   desc_hash: string | null;
@@ -103,6 +107,8 @@ export class Store {
         pane_id TEXT,
         transcript_path TEXT,
         ask TEXT,
+        slack_ts TEXT,
+        slack_ask_ref TEXT,
         last_pushed_sha TEXT,
         touched TEXT NOT NULL DEFAULT '[]',
         desc_hash TEXT,
@@ -144,6 +150,8 @@ export class Store {
     if (!cols("tickets").includes("pane_id")) this.db.exec("ALTER TABLE tickets ADD COLUMN pane_id TEXT");
     if (!cols("tickets").includes("transcript_path")) this.db.exec("ALTER TABLE tickets ADD COLUMN transcript_path TEXT");
     if (!cols("tickets").includes("ask")) this.db.exec("ALTER TABLE tickets ADD COLUMN ask TEXT");
+    if (!cols("tickets").includes("slack_ts")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ts TEXT");
+    if (!cols("tickets").includes("slack_ask_ref")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ask_ref TEXT");
     if (cols("leases").includes("vm")) {
       // Leases used to be keyed by exe.dev VM; they're now per repo. They're transient, so start fresh.
       this.db.exec("DROP TABLE leases; CREATE TABLE leases (repo TEXT PRIMARY KEY, holder TEXT, updated_at INTEGER NOT NULL);");

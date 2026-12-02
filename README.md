@@ -86,32 +86,64 @@ Cards answer prompts by pressing the matching keys in the agent's tmux pane, so 
 
 ## Eva, the manager of the workers
 
-Agent Works can report to Eva (hermes, in the `eva` repo) whenever something
-happens that you'd want to know about. That covers an agent asking a question,
-waiting on a permission, stopping to wait for you, having work ready to review,
-shipping stopping on CI or a conflict, and a merge. Eva then decides whether to
-reach you, at the desk or over Slack.
+Agents and Eva (hermes, in the `eva` repo) talk over Slack, in both directions
+(ASC-95). When something happens that you'd want to know about, Agent Works posts
+it in `#agent-works`, in the ticket's own thread, and @mentions Eva. That covers
+an agent asking a question, waiting on a permission, stopping to wait for you,
+having work ready to review, shipping stopping on CI or a conflict, and a merge.
+Eva decides whether to reach you, at the desk or in Slack. Your answer comes back
+the same way: you, or Eva relaying what you told her, reply in the thread, and
+Agent Works types it into the agent's pane and confirms in the thread.
 
-- **What hermes is told.** Events wait `eva.settleSec` (60s), then go out as one
-  digest to hermes' OpenAI-compatible API (`POST {eva.url}/chat/completions`,
-  `X-Hermes-Session-Key: agent-works`, one session id per day). Anything no longer
-  true by then is dropped, such as a question you already answered at the desk.
-  It's fire-and-forget: a failed send is logged (`eva-error`) and not retried.
-  Eva's one-line reply is logged as `eva-reply`.
-- **Notify only.** Eva can't answer the agents. You still answer in the pane or
-  on the board. The board URL is sent to her without its key.
-- **Setup.** Add the following to `config.yaml`:
-  ```yaml
-  eva:
-    url: https://orbit-python.exe.xyz/v1   # hermes' API server, ending in /v1
+- **One thread per ticket.** The first post opens it (`*ASC-95* · title · Linear`).
+  Events wait `slack.settleSec` (60s) and go out as one message per ticket.
+  Anything no longer true by then is dropped, such as a question you already
+  answered at the desk. A merge is posted without the mention, as FYI. A failed
+  post is logged (`eva-error`) and not retried; the board still shows everything.
+- **Replies are directives.** Each message ends with the exact reply to use. The
+  ref (`#q…` for a question, `#p…` for a permission prompt) names the prompt, so an
+  answer can never land on a newer one.
+
+  | Reply in the thread | What happens |
+  |---|---|
+  | `[[answer 2 #q1a2b3]]` | picks option 2 (one directive per question, in order) |
+  | `[[answer #q1a2b3: make it blue]]` | answers in words |
+  | `[[allow #p1a2b3]]` | approves the permission prompt **this once** |
+  | `[[deny #p1a2b3: use pnpm]]` | refuses it, optionally saying what to do instead |
+  | `[[tell: the CI failure is flaky, re-run it]]` | types a message into the agent's pane |
+
+  Anything else in the thread is conversation and is ignored.
+- **Only you decide.** Directives are accepted only from your Slack user
+  (`slack.michael`) and Eva's (`slack.eva`), who only relays what you confirmed.
+  Everyone else's are ignored. "Always allow" is never picked. Shipping is never
+  accepted over Slack: `[[ship]]`, or a message that mentions shipping, is refused.
+  Messages typed in from Slack start with `[slack · Michael]` or
+  `[slack · Eva, for Michael]`, and the agents' brief says those never count as
+  approval to ship. Edits to a Slack message are ignored too.
+- **Setup.** Create a Slack app called *Agent Works* from the manifest in
+  `docs/superpowers/specs/2026-12-02-eva-slack-design.md`, install it, and invite
+  it (and Eva) to `#agent-works`. Put both tokens in `~/.agent-works/.env`:
   ```
-  Put `HERMES_API_KEY=…` (hermes' `API_SERVER_KEY`) in `~/.agent-works/.env`, then
-  restart the daemon. `harness daemon` prints whether Eva is on.
+  AGENT_WORKS_SLACK_BOT_TOKEN=xoxb-…   # OAuth & Permissions → Bot User OAuth Token
+  AGENT_WORKS_SLACK_APP_TOKEN=xapp-…   # Basic Information → App-Level Tokens (connections:write)
+  ```
+  Add the ids to `config.yaml`, then restart the daemon:
+  ```yaml
+  slack:
+    channel: C0…     # #agent-works (channel details → bottom of About)
+    eva: U0…         # Eva's bot user (her profile → ⋮ → Copy member ID)
+    michael: U0…     # you
+  ```
+  `harness daemon` prints whether posting and listening are on. Replies arrive over
+  Socket Mode, an outbound WebSocket, so nothing on the Mac is exposed.
 - **Eva's side.** The `eva-agent-works` hermes skill lives in the eva repo
-  (`hermes/skills/eva-agent-works/`, ASC-93). It tells Eva what each event means
-  and when it's worth interrupting you. The eva repo is Eva's skill marketplace
-  (ASC-94): new Eva skills go there, and hermes pulls them through its own skill
-  install path. Don't copy skills to the host by hand.
+  (`hermes/skills/eva-agent-works/`). It says when an event is worth interrupting
+  you for, and how to relay your answers as the directives above. hermes' Slack
+  gateway must answer mentions from the Agent Works bot. The eva repo is Eva's skill
+  marketplace (ASC-94): new Eva skills go there, and hermes pulls them through its
+  own skill install path. Don't copy skills to the host by hand.
+- **Retired.** The ASC-92 digest POSTed to hermes' API server is gone. `eva.url`
+  and `HERMES_API_KEY` are no longer read; the daemon says so if they're still set.
 
 ## Day to day
 
@@ -183,7 +215,8 @@ src/web.ts               web board server: auth, /api/* routes
 src/view.ts              ticket → station, robot face, status, card
 src/transcript.ts        Claude transcript (JSONL) → timeline
 web/                     Agent Works front end (vanilla JS, xterm.js from node_modules)
-src/eva.ts               tells Eva (hermes) what needs you: event policy, digest, send
+src/eva.ts               Eva over Slack: event policy, per-ticket messages, reply directives
+src/slack.ts             Slack transport: chat.postMessage and Socket Mode (no dependencies)
 src/brief.ts             system-prompt brief that makes Claude harness-aware
 src/{linear,gh,git,tmux,store,config}.ts
 ```

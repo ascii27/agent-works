@@ -1,8 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { normalizeConfig, type EvaConfig } from "../src/config.ts";
+import { normalizeConfig, type SlackConfig } from "../src/config.ts";
 import type { Ticket } from "../src/store.ts";
-import { AGENT_STOPPED_ALERT, EvaNotifier, addEvent, classify, digestMessage, sendToHermes, stillTrue, type EvaEvent } from "../src/eva.ts";
+import {
+  AGENT_STOPPED_ALERT,
+  EvaInbox,
+  EvaNotifier,
+  addEvent,
+  allowOnceOption,
+  askRef,
+  classify,
+  denyOption,
+  parseDirectives,
+  stillTrue,
+  ticketMessage,
+  type AgentControls,
+  type EvaEvent,
+} from "../src/eva.ts";
+import { SocketMode, decodeSlackText, readFrame, type SlackMessage } from "../src/slack.ts";
 
 function ticket(patch: Partial<Ticket> = {}): Ticket {
   return {
@@ -27,6 +42,8 @@ function ticket(patch: Partial<Ticket> = {}): Ticket {
     pane_id: "%1",
     transcript_path: null,
     ask: null,
+    slack_ts: null,
+    slack_ask_ref: null,
     last_pushed_sha: null,
     touched: "[]",
     desc_hash: null,
@@ -45,11 +62,11 @@ const question = JSON.stringify({
   questions: [{ question: "Which approach?", options: [{ label: "Simple", description: "do less" }, { label: "Full" }] }],
 });
 
-test("eva config: off without a url, defaults otherwise", () => {
+test("slack config: off without a channel, defaults otherwise", () => {
   const off = normalizeConfig({ projects: { x: { repo: "/" } } });
-  assert.equal(off.eva.url, null);
-  const on = normalizeConfig({ projects: { x: { repo: "/" } }, eva: { url: " https://h.example/v1 " } });
-  assert.deepEqual(on.eva, { enabled: true, url: "https://h.example/v1", model: "hermes-agent", settleSec: 60, sessionKey: "agent-works" });
+  assert.equal(off.slack.channel, null);
+  const on = normalizeConfig({ projects: { x: { repo: "/" } }, slack: { channel: " C1 ", eva: "UEVA", michael: "UMIKE" } });
+  assert.deepEqual(on.slack, { enabled: true, channel: "C1", eva: "UEVA", michael: "UMIKE", settleSec: 60 });
 });
 
 test("classify: alerts and state changes become events; noise does not", () => {
@@ -93,120 +110,286 @@ test("stillTrue and addEvent: answered questions drop, newer alerts replace olde
   assert.deepEqual(list.map((e) => `${e.ticket} ${e.kind}`), ["ASC-2 waiting", "ASC-1 merged", "ASC-1 waiting"]);
 });
 
-test("digest: groups what's blocked, ready and FYI, and lists every agent", () => {
-  const t1 = ticket({ alert: "Has a question", ask: question });
-  const t2 = ticket({ identifier: "ASC-2", title: "Other", state: "verifying", busy: 0, deploy_url: "https://vm/" });
-  const events = [classify(ticket(), t1, Date.now())!, classify(ticket({ identifier: "ASC-2", state: "deploying" }), t2, Date.now())!];
-  const msg = digestMessage({ events, tickets: [t1, t2], lastWords: { "ASC-2": "Deployed; check the settings page." }, boardUrl: "http://127.0.0.1:7878/", at: Date.now() });
-  assert.match(msg, /Blocked on Michael:\n- ASC-1 "Do the thing" \(Agent Works\) has a question/);
-  assert.match(msg, /Q: Which approach\?/);
-  assert.match(msg, /Ready for Michael to review:\n- ASC-2 "Other"/);
-  assert.match(msg, /Agent's last message: "Deployed; check the settings page\."/);
-  assert.match(msg, /All agents right now:\n- ASC-1 "Do the thing" \(Agent Works\): working — needs Michael: Has a question\n- ASC-2 "Other" \(Agent Works\): verifying/);
-  assert.match(msg, /http:\/\/127\.0\.0\.1:7878\//);
-  assert.match(msg, /eva-agent-works skill/);
-  assert.doesNotMatch(msg, /FYI:/);
+const permission = JSON.stringify({ kind: "permission", tool: "Bash", input: { command: "npm install x" }, at: 5 });
+
+test("askRef: short, stable, and different per prompt", () => {
+  const q = askRef(question)!;
+  assert.match(q, /^q[0-9a-f]{5}$/);
+  assert.equal(askRef(question), q);
+  assert.match(askRef(permission)!, /^p[0-9a-f]{5}$/);
+  assert.notEqual(askRef(JSON.stringify({ ...JSON.parse(question), at: 1 })), q);
+  assert.equal(askRef(null), null);
+  assert.equal(askRef("not json"), null);
 });
 
-test("sendToHermes posts an OpenAI-style request with hermes' session headers", async () => {
-  const cfg: EvaConfig = { enabled: true, url: "https://h.example/v1/", model: "hermes-agent", settleSec: 60, sessionKey: "agent-works" };
-  let seen: { url: string; init: RequestInit } | null = null;
-  const fake = (async (url: string, init: RequestInit) => {
-    seen = { url, init };
-    return new Response(JSON.stringify({ choices: [{ message: { content: " pinged Michael " } }] }), { status: 200 });
-  }) as unknown as typeof fetch;
-  const reply = await sendToHermes(cfg, "k", "hello", new Date(2026, 11, 2, 10).getTime(), fake);
-  assert.equal(reply, "pinged Michael");
-  assert.equal(seen!.url, "https://h.example/v1/chat/completions");
-  const headers = seen!.init.headers as Record<string, string>;
-  assert.equal(headers.Authorization, "Bearer k");
-  assert.equal(headers["X-Hermes-Session-Key"], "agent-works");
-  assert.equal(headers["X-Hermes-Session-Id"], "agent-works-2026-12-02");
-  assert.deepEqual(JSON.parse(String(seen!.init.body)), { model: "hermes-agent", stream: false, messages: [{ role: "user", content: "hello" }] });
+test("ticketMessage: mentions Eva, says what happened and how to answer", () => {
+  const t = ticket({ alert: "Has a question", ask: question });
+  const e = classify(ticket(), t, 1)!;
+  const msg = ticketMessage({ ticket: t, events: [e], lastWords: null, eva: "UEVA" });
+  const ref = askRef(question);
+  assert.match(msg, /^<@UEVA> \*ASC-1\* has a question/);
+  assert.match(msg, /Q: Which approach\?\n {3}1\. Simple — do less\n {3}2\. Full/);
+  assert.match(msg, new RegExp(`\\[\\[answer N #${ref}\\]\\]`));
 
-  const failing = (async () => new Response("no", { status: 401 })) as unknown as typeof fetch;
-  await assert.rejects(sendToHermes(cfg, "k", "x", 0, failing), /HTTP 401/);
+  const p = ticket({ alert: "Needs permission", ask: permission });
+  assert.match(ticketMessage({ ticket: p, events: [classify(ticket(), p, 1)!], lastWords: null, eva: "UEVA" }), /\[\[allow #p[0-9a-f]{5}\]\]/);
+
+  const w = ticket({ alert: AGENT_STOPPED_ALERT });
+  const wm = ticketMessage({ ticket: w, events: [classify(ticket(), w, 1)!], lastWords: "Done <b>&</b>", eva: "UEVA" });
+  assert.match(wm, /Agent's last message: "Done &lt;b&gt;&amp;&lt;\/b&gt;"/);
+  assert.match(wm, /\[\[tell: your words\]\]/);
+
+  // A merge is FYI: no mention, no instructions.
+  const m = ticket({ state: "done", pr_url: "https://gh/pr/1" });
+  const mm = ticketMessage({ ticket: m, events: [classify(ticket({ state: "merging" }), m, 1)!], lastWords: null, eva: "UEVA" });
+  assert.equal(mm, "*ASC-1* merged (https://gh/pr/1)");
 });
 
-function harness(opts: { url?: string | null; key?: string } = {}) {
-  const cfg: EvaConfig = { enabled: true, url: opts.url === undefined ? "https://h/v1" : opts.url, model: "m", settleSec: 60, sessionKey: "agent-works" };
+test("parseDirectives: answers, permissions and messages; everything else is conversation", () => {
+  assert.deepEqual(parseDirectives("Michael says blue. [[answer 2 #qABC12]]"), [{ kind: "answer", option: 2, text: undefined, ref: "qabc12" }]);
+  assert.deepEqual(parseDirectives("[[answer #q1: make it green]] [[answer 1]]"), [
+    { kind: "answer", option: undefined, text: "make it green", ref: "q1" },
+    { kind: "answer", option: 1, text: undefined, ref: undefined },
+  ]);
+  assert.deepEqual(parseDirectives("`[[allow #p1]]`"), [{ kind: "allow", ref: "p1" }]);
+  assert.deepEqual(parseDirectives("[[deny #p1: use pnpm]] [[deny]]"), [
+    { kind: "deny", text: "use pnpm", ref: "p1" },
+    { kind: "deny", text: undefined, ref: undefined },
+  ]);
+  assert.deepEqual(parseDirectives("[[tell: retry the CI fix\nthen stop]]"), [{ kind: "tell", text: "retry the CI fix\nthen stop" }]);
+  assert.deepEqual(parseDirectives("[[ship]]"), [{ kind: "ship" }]);
+  assert.deepEqual(parseDirectives("hello [[brightness 15]] there"), []);
+  assert.deepEqual(
+    parseDirectives("[[answer]] [[answer 2: both]] [[allow 1]] [[tell]]").map((d) => d.kind),
+    ["malformed", "malformed", "malformed", "malformed"],
+  );
+});
+
+test("permission options: allow means this once, never 'always'", () => {
+  const choices = [
+    { n: 1, label: "Yes" },
+    { n: 2, label: "Yes, and always allow access to /x from this project" },
+    { n: 3, label: "No" },
+  ];
+  assert.equal(allowOnceOption(choices), 1);
+  assert.equal(denyOption(choices), 3);
+  assert.equal(allowOnceOption([{ n: 1, label: "Yes, and don't ask again for npm" }, { n: 2, label: "No" }]), null);
+  assert.equal(allowOnceOption([]), null);
+});
+
+function slack(opts: { channel?: string | null; token?: string } = {}) {
+  const cfg: SlackConfig = { enabled: true, channel: opts.channel === undefined ? "C1" : opts.channel, eva: "UEVA", michael: "UMIKE", settleSec: 60 };
   const rows = new Map<string, Ticket>();
   const timers: { fn: () => void; ms: number }[] = [];
-  const sent: string[] = [];
+  const posts: { text: string; thread: string | null }[] = [];
   const logs: string[] = [];
   let release: () => void = () => {};
   let hold = false;
-  const n = new EvaNotifier({
+  let ts = 100;
+  const deps = {
     cfg: () => cfg,
-    apiKey: () => ("key" in opts ? opts.key : "k"),
+    botToken: () => ("token" in opts ? opts.token : "xoxb"),
     now: () => 1000,
-    setTimer: (fn, ms) => (timers.push({ fn, ms }), timers.length),
+    setTimer: (fn: () => void, ms: number) => (timers.push({ fn, ms }), timers.length),
     clearTimer: () => {},
-    ticket: (id) => rows.get(id),
+    ticket: (id: string) => rows.get(id),
     tickets: () => [...rows.values()],
+    save: (id: string, patch: Partial<Ticket>) => void rows.set(id, { ...rows.get(id)!, ...patch }),
     lastWords: () => null,
-    boardUrl: () => null,
-    log: (_t, kind, detail) => logs.push(`${kind}: ${detail}`),
-    fetch: (async (_u: string, init: RequestInit) => {
-      sent.push(JSON.parse(String(init.body)).messages[0].content);
+    post: async (text: string, thread: string | null) => {
+      posts.push({ text, thread });
       if (hold) {
         hold = false;
         await new Promise<void>((r) => (release = r));
       }
-      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
-    }) as unknown as typeof fetch,
-  });
+      return String(ts++);
+    },
+    log: (_t: string | null, kind: string, detail: string) => void logs.push(`${kind}: ${detail}`),
+  };
+  const n = new EvaNotifier(deps);
+  const calls: string[] = [];
+  let screen = [{ n: 1, label: "Yes" }, { n: 2, label: "Yes, and always allow" }, { n: 3, label: "No" }];
+  const agent: AgentControls = {
+    answerQuestion: async (id, a) => (calls.push(`answer ${id} ${JSON.stringify(a)}`), rows.set(id, { ...rows.get(id)!, ask: null, alert: null }), { ok: true, message: "Answered." }),
+    answerPermission: async (id, o, msg) => (calls.push(`permission ${id} ${o}${msg ? ` ${msg}` : ""}`), { ok: true, message: "ok" }),
+    permissionChoices: async () => screen,
+    sendMessage: async (id, text) => (calls.push(`message ${id} ${text}`), { ok: true, message: "Sent." }),
+  };
+  const inbox = new EvaInbox(deps, agent);
   const change = (before: Ticket | undefined, after: Ticket) => {
-    rows.set(after.identifier, after);
+    rows.set(after.identifier, { ...after, slack_ts: rows.get(after.identifier)?.slack_ts ?? after.slack_ts, slack_ask_ref: rows.get(after.identifier)?.slack_ask_ref ?? after.slack_ask_ref });
     n.onChange(before, after);
   };
-  return { n, cfg, rows, timers, sent, logs, change, holdNext: () => (hold = true), release: () => release() };
+  const reply = (text: string, user = "UMIKE", thread = "100"): SlackMessage => ({ channel: "C1", user, text, ts: String(ts++), thread_ts: thread });
+  return { n, inbox, cfg, rows, timers, posts, logs, calls, change, reply, setScreen: (s: typeof screen) => (screen = s), holdNext: () => (hold = true), release: () => release() };
 }
 
-test("notifier: settles into one digest, skips what's no longer true", async () => {
-  const x = harness();
+test("notifier: opens the ticket's thread, settles, skips what's no longer true", async () => {
+  const x = slack();
   x.change(ticket(), ticket({ alert: AGENT_STOPPED_ALERT }));
   x.change(ticket({ identifier: "ASC-2" }), ticket({ identifier: "ASC-2", alert: "Has a question", ask: question }));
   assert.equal(x.timers.length, 1, "one settle timer for the burst");
   assert.equal(x.timers[0].ms, 60_000);
-  // Michael answers ASC-2 at the desk before the digest goes out.
+  // Michael answers ASC-2 at the desk before anything goes out.
   x.change(ticket({ identifier: "ASC-2", alert: "Has a question" }), ticket({ identifier: "ASC-2" }));
   await x.n.flush();
-  assert.equal(x.sent.length, 1);
-  assert.match(x.sent[0], /ASC-1 "Do the thing" \(Agent Works\) stopped and is waiting/);
-  assert.doesNotMatch(x.sent[0], /Which approach/);
+  assert.equal(x.posts.length, 2, "thread parent + one message");
+  assert.match(x.posts[0].text, /^\*ASC-1\* · Do the thing \(Agent Works\) · <https:\/\/linear\.app\/x\/ASC-1\|Linear>$/);
+  assert.equal(x.posts[0].thread, null);
+  assert.match(x.posts[1].text, /^<@UEVA> \*ASC-1\* stopped and is waiting/);
+  assert.equal(x.posts[1].thread, "100");
+  assert.equal(x.rows.get("ASC-1")!.slack_ts, "100");
   assert.ok(x.logs.includes("eva-skipped: 1 event(s) no longer true"));
-  assert.ok(x.logs.includes("eva-reply: ASC-1: ok"));
 
-  // Nothing left to say: no second message.
+  // The thread is reused.
+  x.change(ticket({ state: "merging" }), ticket({ state: "done" }));
   await x.n.flush();
-  assert.equal(x.sent.length, 1);
+  assert.equal(x.posts.length, 3);
+  assert.equal(x.posts[2].thread, "100");
+  assert.equal(x.posts[2].text, "*ASC-1* merged");
 });
 
-test("notifier: one digest in flight; events meanwhile go out after it", async () => {
-  const x = harness();
+test("notifier: one flush in flight; events meanwhile go out after it", async () => {
+  const x = slack();
   x.change(ticket(), ticket({ alert: AGENT_STOPPED_ALERT }));
   x.holdNext();
   const first = x.n.flush();
   await new Promise((r) => setImmediate(r));
   x.change(ticket({ state: "merging" }), ticket({ state: "done" }));
-  assert.equal(x.timers.length, 1, "no new timer while a digest is in flight");
+  assert.equal(x.timers.length, 1, "no new timer while posting");
   x.release();
   await first;
-  assert.equal(x.timers.length, 2, "re-armed once the first digest finished");
-  x.timers[1].fn();
+  assert.equal(x.timers.length, 2, "re-armed once the first flush finished");
   await x.n.flush();
-  assert.equal(x.sent.length, 2);
-  assert.match(x.sent[1], /FYI:\n- ASC-1 .* merged/);
+  assert.match(x.posts.at(-1)!.text, /merged/);
 });
 
-test("notifier: off without a url or key", () => {
-  for (const x of [harness({ url: null }), harness({ key: undefined })]) {
+test("notifier: off without a channel or bot token", () => {
+  for (const x of [slack({ channel: null }), slack({ token: undefined })]) {
     x.change(ticket(), ticket({ alert: AGENT_STOPPED_ALERT }));
     assert.equal(x.timers.length, 0);
   }
-  const x = harness();
+  const x = slack();
   x.cfg.enabled = false;
   x.change(ticket(), ticket({ alert: AGENT_STOPPED_ALERT }));
   assert.equal(x.timers.length, 0);
+});
+
+/** A ticket whose question was posted to its thread (ts 100). */
+async function asked(ask = question) {
+  const x = slack();
+  x.change(ticket(), ticket({ alert: "Has a question", ask }));
+  await x.n.flush();
+  return x;
+}
+
+test("inbox: Michael's answer, or Eva's relay, is typed in and confirmed in the thread", async () => {
+  const x = await asked();
+  const ref = askRef(question)!;
+  assert.equal(x.rows.get("ASC-1")!.slack_ask_ref, ref);
+  await x.inbox.handle({ ...x.reply(`[[answer 2 #${ref}]]`, "UEVA"), subtype: "bot_message" });
+  assert.deepEqual(x.calls, [`answer ASC-1 [{"option":2}]`]);
+  assert.equal(x.posts.at(-1)!.text, "✓ Answered ASC-1 for Eva: 2. Full");
+  assert.equal(x.posts.at(-1)!.thread, "100");
+
+  // Without a ref, an answer is accepted only for the prompt that was posted.
+  const y = await asked();
+  await y.inbox.handle(y.reply("[[answer: keep it simple]]"));
+  assert.deepEqual(y.calls, [`answer ASC-1 [{"text":"keep it simple"}]`]);
+  assert.match(y.posts.at(-1)!.text, /✓ Answered ASC-1 for Michael: "keep it simple"/);
+});
+
+test("inbox: stale, unauthorized, out-of-thread and impossible answers do nothing", async () => {
+  const x = await asked();
+  // Someone else in the channel.
+  await x.inbox.handle(x.reply("[[answer 1]]", "USTRANGER"));
+  // Not in the ticket's thread, or top-level.
+  await x.inbox.handle(x.reply("[[answer 1]]", "UMIKE", "999"));
+  await x.inbox.handle({ channel: "C1", user: "UMIKE", text: "[[answer 1]]", ts: "500" });
+  // An edit.
+  await x.inbox.handle({ ...x.reply("[[answer 1]]"), subtype: "message_changed" });
+  // Plain conversation.
+  await x.inbox.handle(x.reply("thanks Eva"));
+  assert.deepEqual(x.calls, []);
+  assert.equal(x.posts.length, 2, "no replies posted");
+  assert.ok(x.logs.some((l) => /eva-ignored: directive from USTRANGER/.test(l)));
+
+  // A ref for another prompt.
+  await x.inbox.handle(x.reply("[[answer 1 #qdead0]]", "UEVA"));
+  assert.match(x.posts.at(-1)!.text, /^<@UEVA> ✗ That answer is for an earlier prompt/);
+  // No such option; wrong number of answers.
+  await x.inbox.handle(x.reply("[[answer 7]]"));
+  assert.match(x.posts.at(-1)!.text, /^✗ Question 1 has no option 7/);
+  await x.inbox.handle(x.reply("[[answer 1]] [[answer 2]]"));
+  assert.match(x.posts.at(-1)!.text, /asked 1 question\(s\) and the reply answers 2/);
+  assert.deepEqual(x.calls, []);
+
+  // A new prompt appeared after the posted one: an answer without a ref is refused.
+  const newer = JSON.stringify({ ...JSON.parse(question), at: 9 });
+  x.rows.set("ASC-1", { ...x.rows.get("ASC-1")!, ask: newer });
+  await x.inbox.handle(x.reply("[[answer 1]]"));
+  assert.match(x.posts.at(-1)!.text, /not posted yet\)\. Nothing was sent\./);
+
+  // Answered at the desk meanwhile.
+  x.rows.set("ASC-1", { ...x.rows.get("ASC-1")!, ask: null, alert: null });
+  await x.inbox.handle(x.reply("[[answer 1]]"));
+  assert.match(x.posts.at(-1)!.text, /isn't asking a question right now/);
+  assert.deepEqual(x.calls, []);
+});
+
+test("inbox: permissions are allowed once or denied, never always", async () => {
+  const x = await asked(permission);
+  const ref = askRef(permission)!;
+  await x.inbox.handle(x.reply(`[[allow #${ref}]]`));
+  assert.deepEqual(x.calls, ["permission ASC-1 1"]);
+  assert.equal(x.posts.at(-1)!.text, "✓ Allowed once Bash on ASC-1 for Michael");
+
+  await x.inbox.handle(x.reply(`[[deny #${ref}: use pnpm]]`, "UEVA"));
+  assert.equal(x.calls.at(-1), "permission ASC-1 3 use pnpm");
+  assert.match(x.posts.at(-1)!.text, /Denied Bash on ASC-1 for Eva, saying: "use pnpm"/);
+
+  x.setScreen([{ n: 1, label: "Yes, and don't ask again" }, { n: 2, label: "No" }]);
+  await x.inbox.handle(x.reply(`[[allow #${ref}]]`));
+  assert.match(x.posts.at(-1)!.text, /has no "Yes \(once\)" option/);
+  assert.equal(x.calls.length, 2);
+
+  await x.inbox.handle(x.reply(`[[answer 1 #${ref}]]`));
+  assert.match(x.posts.at(-1)!.text, /isn't asking a question/);
+});
+
+test("inbox: messages reach the pane labelled; shipping never does", async () => {
+  const x = await asked();
+  await x.inbox.handle(x.reply("[[tell: the CI failure is flaky, re-run the tests]]", "UEVA"));
+  assert.deepEqual(x.calls, ["message ASC-1 [slack · Eva, for Michael] the CI failure is flaky, re-run the tests"]);
+  assert.match(x.posts.at(-1)!.text, /^✓ Sent to ASC-1/);
+
+  await x.inbox.handle(x.reply("[[tell: ship it]]"));
+  await x.inbox.handle(x.reply("[[ship]]"));
+  await x.inbox.handle(x.reply("[[tell: run harness ship]]"));
+  assert.equal(x.calls.length, 1, "nothing about shipping is typed in");
+  assert.match(x.posts.at(-3)!.text, /✗ Not sent: instructions about shipping/);
+  assert.match(x.posts.at(-2)!.text, /✗ Shipping isn't accepted over Slack/);
+
+  // Slack's escaping is undone before text reaches the pane.
+  await x.inbox.handle(x.reply("[[tell: use a &lt;div&gt; &amp; flex]]"));
+  assert.equal(x.calls.at(-1), "message ASC-1 [slack · Michael] use a <div> & flex");
+});
+
+test("slack: Socket Mode frames are acknowledged, de-duplicated and handed on", () => {
+  assert.equal(decodeSlackText("a &lt;b&gt; &amp;amp;"), "a <b> &amp;");
+  const env = (id: string, ts: string) =>
+    JSON.stringify({ envelope_id: id, type: "events_api", payload: { event: { type: "message", channel: "C1", user: "U1", text: "hi", ts, thread_ts: "1" } } });
+  assert.deepEqual(readFrame(env("e1", "5")), { ack: "e1", message: { channel: "C1", user: "U1", text: "hi", ts: "5", thread_ts: "1", subtype: undefined } });
+  assert.deepEqual(readFrame(JSON.stringify({ type: "disconnect" })), { reconnect: true });
+  assert.deepEqual(readFrame(JSON.stringify({ type: "hello" })), {});
+  assert.deepEqual(readFrame("{not json"), {});
+
+  const got: SlackMessage[] = [];
+  const sent: string[] = [];
+  const sm = new SocketMode({ appToken: "xapp", onMessage: (m) => got.push(m), log: () => {} });
+  sm.frame(env("e1", "5"), (s) => sent.push(s));
+  sm.frame(env("e2", "5"), (s) => sent.push(s)); // Slack redelivering the same message
+  sm.frame(env("e3", "6"), (s) => sent.push(s));
+  assert.deepEqual(sent.map((s) => JSON.parse(s).envelope_id), ["e1", "e2", "e3"]);
+  assert.deepEqual(got.map((m) => m.ts), ["5", "6"]);
 });

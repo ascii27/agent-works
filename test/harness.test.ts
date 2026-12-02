@@ -107,7 +107,7 @@ let h: Harness;
 let checks: ChecksResult;
 let merged: number[];
 let deploys: { cmd: string; cwd: string }[];
-let hermes: { headers: Record<string, string>; content: string }[];
+let slackPosts: { text: string; thread: string | null }[];
 
 function issue(n: number, title: string): LinearIssue {
   return {
@@ -159,7 +159,7 @@ beforeEach(() => {
   checks = { status: "pass" };
   merged = [];
   deploys = [];
-  hermes = [];
+  slackPosts = [];
   const fakeGh: typeof realGh = {
     ...realGh,
     async ensureDraftPr(_cwd, branch) {
@@ -196,11 +196,7 @@ beforeEach(() => {
     gh: fakeGh,
     home: join(root, "home"),
     sleep: async () => {},
-    fetch: (async (_url: string, init: RequestInit) => {
-      hermes.push({ headers: init.headers as Record<string, string>, content: JSON.parse(String(init.body)).messages[0].content });
-      return new Response(JSON.stringify({ choices: [{ message: { content: "pinged Michael on Slack" } }] }));
-    }) as unknown as typeof fetch,
-    boardUrl: () => "http://127.0.0.1:7878/",
+    slackPost: async (text, thread) => (slackPosts.push({ text, thread }), `${1000 + slackPosts.length}`),
     shell: async (cmd, cwd, logFile, env) => {
       deploys.push({ cmd: `deploy ${env.HARNESS_BRANCH} (${env.HARNESS_MODE})`, cwd });
       execFileSync("mkdir", ["-p", join(logFile, "..")]);
@@ -584,40 +580,59 @@ test("settings: bad values and removing a project with work in progress are refu
   assert.equal(readFileSync(file, "utf8"), `projects:\n  Tenant Fit:\n    repo: ${repo}\n`); // untouched
 });
 
-test("eva: a question, a stop and a review reach hermes as digests; nothing is sent while she's off", async () => {
+test("eva over Slack: a question goes to the ticket's thread, Michael answers there, a review follows", async () => {
+  const colour = { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] } };
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] } });
+  await h.onHook("TF-1", "PreToolUse", colour);
   await h.eva.flush();
-  assert.equal(hermes.length, 0, "off by default");
+  assert.equal(slackPosts.length, 0, "off by default");
 
-  cfg.eva.url = "https://hermes.example/v1";
-  process.env.HERMES_API_KEY = "test-key";
+  Object.assign(cfg.slack, { channel: "C1", eva: "UEVA", michael: "UMIKE" });
+  process.env.AGENT_WORKS_SLACK_BOT_TOKEN = "xoxb-test";
   try {
     await h.onHook("TF-1", "UserPromptSubmit", {});
-    await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] } });
+    await h.onHook("TF-1", "PreToolUse", colour);
     await h.eva.flush();
-    assert.equal(hermes.length, 1);
-    assert.equal(hermes[0].headers["X-Hermes-Session-Key"], "agent-works");
-    assert.match(hermes[0].content, /TF-1 "one" \(Tenant Fit\) has a question/);
-    assert.match(hermes[0].content, /Q: Which colour\?\n\s+1\. Red\n\s+2\. Blue/);
-    assert.match(hermes[0].content, /http:\/\/127\.0\.0\.1:7878\//);
-    assert.ok(h.store.recentEvents(50).some((e) => e.kind === "eva-reply" && /pinged Michael on Slack/.test(e.detail)));
+    assert.equal(slackPosts.length, 2);
+    assert.match(slackPosts[0].text, /^\*TF-1\* · one \(Tenant Fit\) · <https:\/\/linear\.app\/x\/TF-1\|Linear>/);
+    const thread = h.store.getTicket("TF-1")!.slack_ts!;
+    assert.equal(thread, "1001");
+    assert.equal(slackPosts[1].thread, thread);
+    assert.match(slackPosts[1].text, /^<@UEVA> \*TF-1\* has a question/);
+    assert.match(slackPosts[1].text, /Q: Which colour\?\n\s+1\. Red\n\s+2\. Blue/);
+    const ref = slackPosts[1].text.match(/#(q[0-9a-f]+)/)![1];
 
-    // A question answered before the digest goes out is never told.
+    // Michael answers in the thread: the option is picked in the pane and confirmed in Slack.
+    await h.evaInbox.handle({ channel: "C1", user: "UMIKE", text: `[[answer 2 #${ref}]]`, ts: "2000", thread_ts: thread });
+    assert.deepEqual(tmuxF.keys.at(-1), { name: "TF-1", keys: ["2"] });
+    assert.equal(h.store.getTicket("TF-1")!.ask, null);
+    assert.equal(slackPosts.at(-1)!.text, "✓ Answered TF-1 for Michael: 2. Blue");
+    // Clearing the question is not news.
+    await h.eva.flush();
+    assert.equal(slackPosts.length, 3);
+
+    // A message from Eva is typed in, labelled, and never counts as ship approval.
+    await h.evaInbox.handle({ channel: "C1", user: "UEVA", text: "[[tell: also add a test]]", ts: "2001", thread_ts: thread });
+    assert.equal(tmuxF.pasted.at(-1)!.text, "[slack · Eva, for Michael] also add a test");
+    await h.evaInbox.handle({ channel: "C1", user: "UEVA", text: "[[ship]]", ts: "2002", thread_ts: thread });
+    assert.equal(h.store.getTicket("TF-1")!.state, "working");
+
+    // A question answered before anything goes out is never posted.
     await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Again?", options: [{ label: "Yes" }] }] } });
     await h.onHook("TF-1", "PostToolUse", {});
+    const before = slackPosts.length;
     await h.eva.flush();
-    assert.equal(hermes.length, 1);
+    assert.equal(slackPosts.length, before);
 
-    // Ready → deploy → verifying is a review event, with the deploy URL.
+    // Ready → deploy → verifying is a review event in the same thread, with the deploy URL.
     agentCommit("TF-1", "a.txt", "a");
     assert.equal((await h.ready("TF-1")).ok, true);
     await settle();
     await h.eva.flush();
-    assert.equal(hermes.length, 2);
-    assert.match(hermes[1].content, /Ready for Michael to review:\n- TF-1 "one" \(Tenant Fit\) ready for Michael to verify — deployed at https:\/\/tf-vm\.exe\.xyz\//);
+    assert.equal(slackPosts.at(-1)!.thread, thread);
+    assert.match(slackPosts.at(-1)!.text, /^<@UEVA> \*TF-1\* ready for Michael to verify — deployed at https:\/\/tf-vm\.exe\.xyz\//);
   } finally {
-    delete process.env.HERMES_API_KEY;
+    delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
   }
 });
