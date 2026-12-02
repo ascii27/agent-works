@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { normalizeConfig, type HarnessConfig } from "../src/config.ts";
 import { Store } from "../src/store.ts";
-import { Harness, AGENT_STOPPED_ALERT } from "../src/harness.ts";
+import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT } from "../src/harness.ts";
+import { runCommand } from "../src/daemon.ts";
+import { hasDeploySection } from "../src/deploy.ts";
 import { viewTicket } from "../src/view.ts";
 import { parseTranscript, lastAssistantText, type TimelineEvent } from "../src/transcript.ts";
 import { webState, sameOrigin, readSettings, saveSettings } from "../src/web.ts";
@@ -106,7 +108,8 @@ let tmuxF: FakeTmux;
 let h: Harness;
 let checks: ChecksResult;
 let merged: number[];
-let deploys: { cmd: string; cwd: string }[];
+/** Headless base-branch deploys the harness ran (branch deploys are done by the agent). */
+let deploys: { cmd: string; mode: string; cwd: string }[];
 let slackPosts: { text: string; thread: string | null }[];
 let sockets: { appToken: string; started: boolean; stopped: boolean }[];
 
@@ -144,8 +147,7 @@ beforeEach(() => {
   sh(repo, "config", "user.email", "t@t");
   sh(repo, "config", "user.name", "t");
   writeFileSync(join(repo, "README.md"), "hi\n");
-  execFileSync("mkdir", ["-p", join(repo, ".harness")]);
-  writeFileSync(join(repo, ".harness/deploy"), "#!/bin/bash\necho deployed $1 to https://tf-vm.exe.xyz/\n", { mode: 0o755 });
+  writeFileSync(join(repo, "CLAUDE.md"), "# TF\n\n## Deploy\n\nRun `./scripts/sandbox-deploy.sh <branch>`; it prints the URL.\n");
   sh(repo, "add", ".");
   sh(repo, "commit", "-qm", "init");
   sh(repo, "push", "-q", "origin", "HEAD:main");
@@ -205,9 +207,9 @@ beforeEach(() => {
       return { start: () => void (s.started = true), stop: () => void (s.stopped = true), connected: false, lastError: null };
     },
     shell: async (cmd, cwd, logFile, env) => {
-      deploys.push({ cmd: `deploy ${env.HARNESS_BRANCH} (${env.HARNESS_MODE})`, cwd });
+      deploys.push({ cmd, mode: env.HARNESS_MODE, cwd });
       execFileSync("mkdir", ["-p", join(logFile, "..")]);
-      writeFileSync(logFile, `ok\nhttps://tf-vm.exe.xyz/\n`);
+      writeFileSync(logFile, `ok\nDEPLOYED https://tf-vm.exe.xyz/\n`);
       return 0;
     },
   });
@@ -253,22 +255,41 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
 
   sh(wt, "add", ".");
   sh(wt, "commit", "-qm", "work");
+  await h.onHook("TF-1", "UserPromptSubmit", {});
   r = await h.ready("TF-1");
   assert.equal(r.ok, true, r.message);
-  await settle();
+  // The agent called ready itself, so the deploy instructions come back in the reply.
+  assert.match(r.message, /deploy slot.*CLAUDE\.md/s);
+  assert.match(r.message, /harness deployed <url>/);
   let t = h.store.getTicket("TF-1")!;
-  assert.equal(t.state, "verifying");
+  assert.equal(t.state, "deploying");
   assert.equal(t.pr_number, 101);
-  assert.deepEqual(deploys.map((d) => d.cmd), ["deploy tf-1-branch (branch)"]);
   assert.equal(h.store.leaseHolder(repo), "TF-1");
-  assert.equal(t.deploy_url, "https://tf-vm.exe.xyz/");
-  assert.ok(linear.states.some((s) => s.key === "inReview"));
-  const told = [...h.store.pendingNudges("TF-1").map((n) => n.text), ...tmuxF.pasted.map((p) => p.text)].join("\n");
-  assert.match(told, /Deployed .* to https:\/\/tf-vm\.exe\.xyz\/.*ready to verify/s);
+  assert.equal(deploys.length, 0, "the harness runs no deploy itself");
+  assert.ok(!linear.states.some((s) => s.key === "inReview"), "In Review waits for the deploy");
   assert.match(readFileSync(join(h.home, "sessions/TF-1/launch.sh"), "utf8"), /--permission-mode auto/);
+  assert.match(readFileSync(join(h.home, "sessions/TF-1/brief.md"), "utf8"), /CLAUDE\.md has deploy instructions/);
   assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
 
-  // Feedback round: agent commits again, Stop → auto push + redeploy, no alert.
+  // Stopping without reporting the deploy is flagged.
+  await h.onHook("TF-1", "Stop", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, DEPLOY_UNREPORTED_ALERT);
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+
+  assert.equal((await h.deployed("TF-1", "not a url")).ok, false);
+  r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
+  assert.equal(r.ok, true, r.message);
+  assert.match(r.message, /ready to verify at https:\/\/tf-vm\.exe\.xyz\//);
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "verifying");
+  assert.equal(t.deploy_url, "https://tf-vm.exe.xyz/");
+  assert.equal(t.last_deployed_sha, sh(wt, "rev-parse", "HEAD"));
+  assert.ok(linear.states.some((s) => s.key === "inReview"));
+  assert.ok(linear.comments_.some((c) => /Deployed .* https:\/\/tf-vm\.exe\.xyz\//.test(c.body)));
+  await h.onHook("TF-1", "Stop", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+
+  // Feedback round: agent commits again, Stop → auto push + the agent is asked to redeploy, no alert.
   await h.onHook("TF-1", "UserPromptSubmit", {});
   writeFileSync(join(wt, "web/app.ts"), "y");
   sh(wt, "commit", "-qam", "feedback");
@@ -276,8 +297,12 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   await settle();
   t = h.store.getTicket("TF-1")!;
   assert.equal(t.alert, null);
-  assert.equal(deploys.length, 2);
+  assert.equal(t.state, "deploying");
   assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
+  const told = [...h.store.pendingNudges("TF-1").map((n) => n.text), ...tmuxF.pasted.map((p) => p.text)].join("\n");
+  assert.match(told, /\[harness\] You now hold this repo's deploy slot\. Deploy branch `tf-1-branch`/);
+  r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
+  assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
 
   // Ship (agent busy during the call, then Stop triggers merge).
   await h.onHook("TF-1", "UserPromptSubmit", {});
@@ -293,7 +318,11 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.ok(!tmuxF.windows.has("TF-1"));
   assert.ok(!existsSync(t.worktree));
   assert.equal(h.store.leaseHolder(repo), null);
-  assert.equal(deploys.at(-1)!.cmd, "deploy main (main)");
+  // No agent is left after the merge, so a headless claude redeploys main from a scratch worktree.
+  assert.equal(deploys.length, 1);
+  assert.equal(deploys[0].mode, "main");
+  assert.match(deploys[0].cmd, /^claude -p '.*CLAUDE\.md.*' --permission-mode auto$/s);
+  assert.match(deploys[0].cwd, /deploy-main/);
   assert.ok(linear.states.some((s) => s.key === "done"));
 });
 
@@ -305,11 +334,12 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
     agentCommit(id, `web/${id}.ts`, id);
   }
   await h.ready("TF-1");
-  await settle();
-  await h.ready("TF-2");
-  await settle();
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
+  const queued = await h.ready("TF-2");
+  assert.match(queued.message, /TF-1 is currently deployed.*queued/s);
   assert.equal(h.store.getTicket("TF-2")!.state, "waiting_deploy");
   assert.equal(h.store.leaseHolder(repo), "TF-1");
+  assert.equal((await h.deployed("TF-2", "https://x/")).ok, false, "only the slot holder can report a deploy");
 
   await h.ship("TF-1");
   await h.onHook("TF-1", "Stop", {});
@@ -317,10 +347,22 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
   await settle();
   assert.equal(h.store.getTicket("TF-1")!.state, "done");
   assert.equal(h.store.leaseHolder(repo), "TF-2");
-  assert.equal(h.store.getTicket("TF-2")!.state, "verifying");
-  assert.equal(deploys.at(-1)!.cmd, "deploy tf-2-branch (branch)");
+  assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
+  assert.equal(deploys.length, 0, "slot went to TF-2, so main isn't redeployed");
   const all = [...tmuxF.pasted.filter((p) => p.name === "TF-2").map((p) => p.text), ...h.store.pendingNudges("TF-2").map((n) => n.text)];
   assert.ok(all.some((t) => /TF-1 .*merged/.test(t)), JSON.stringify(all));
+  assert.ok(all.some((t) => /deploy slot\. Deploy branch `tf-2-branch`/.test(t)), JSON.stringify(all));
+
+  // A failed deploy goes back to review with the reason.
+  await h.deployFailed("TF-2", "VM is out of disk");
+  const t2 = h.store.getTicket("TF-2")!;
+  assert.equal(t2.state, "verifying");
+  assert.equal(t2.note, "deploy failed: VM is out of disk");
+
+  // `harness deploy` from inside the agent's pane answers with the instructions directly.
+  const r = await runCommand(h, "deploy", "TF-2", [], true);
+  assert.match(r.message, /Deploy branch `tf-2-branch`/);
+  assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
 });
 
 test("overlapping files nudge both agents once", async () => {
@@ -345,7 +387,7 @@ test("CI failure returns ticket to verifying and nudges the agent", async () => 
   await h.pollOnce();
   agentCommit("TF-1", "a.ts", "a");
   await h.ready("TF-1");
-  await settle();
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
   assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
   checks = { status: "fail", summary: "- test: link" };
   await h.ship("TF-1");
@@ -378,7 +420,11 @@ test("tick flags a folder-trust prompt that blocks before hooks fire", async () 
   assert.equal(h.store.getTicket("TF-1")!.alert, null);
 });
 
-test("repo without .harness/deploy skips deploy; YAML config parses", async () => {
+test("repo without a Deploy section in CLAUDE.md skips deploy; YAML config parses", async () => {
+  assert.ok(hasDeploySection("# X\n\n## Deployment\nssh ..."));
+  assert.ok(hasDeploySection("### Deploying to exe.dev"));
+  assert.ok(!hasDeploySection("# X\n\nWe deploy with ssh.\n## Tests"));
+
   const { parse } = await import("yaml");
   const c = normalizeConfig(parse("projects:\n  Tenant Fit:\n    repo: ~/dev/tf\nmaxConcurrentAgents: 5\n"));
   assert.equal(c.projects[0].linearProject, "Tenant Fit");
@@ -389,7 +435,8 @@ test("repo without .harness/deploy skips deploy; YAML config parses", async () =
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
   const wt = h.store.getTicket("TF-1")!.worktree;
-  sh(wt, "rm", "-q", ".harness/deploy");
+  writeFileSync(join(wt, "CLAUDE.md"), "# TF\n\n## Tests\nnpm test\n");
+  sh(wt, "add", ".");
   sh(wt, "commit", "-qm", "no deploy");
   await h.ready("TF-1");
   await settle();
@@ -681,9 +728,11 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     await h.eva.flush();
     assert.equal(slackPosts.length, before);
 
-    // Ready → deploy → verifying is a review event in the same thread, with the deploy URL.
+    // Ready → the agent deploys and reports → verifying is a review event in the same thread, with the URL.
     agentCommit("TF-1", "a.txt", "a");
     assert.equal((await h.ready("TF-1")).ok, true);
+    await settle();
+    assert.equal((await h.deployed("TF-1", "https://tf-vm.exe.xyz/")).ok, true);
     await settle();
     await h.eva.flush();
     assert.equal(slackPosts.at(-1)!.thread, thread);

@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from "node:crypto";
-import { mkdirSync, writeFileSync, createWriteStream, readFileSync, existsSync, accessSync, constants as fsc } from "node:fs";
+import { mkdirSync, writeFileSync, createWriteStream, readFileSync, existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ import { KeyedMutex } from "./mutex.ts";
 import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
 import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
+import { baseDeployPrompt, deployInstructions, hasDeployInstructions } from "./deploy.ts";
 
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
 
@@ -55,6 +56,7 @@ export interface Snapshot {
 }
 
 export { AGENT_STOPPED_ALERT };
+export const DEPLOY_UNREPORTED_ALERT = "Stopped without reporting the deploy (harness deployed <url>)";
 export const SESSION_DOWN_ALERT = "Claude session is not running (r to restart)";
 
 export interface AskQuestion {
@@ -135,25 +137,13 @@ function tail(file: string, lines = 40): string {
   }
 }
 
-/** Repo-owned deploy hook: an executable at <repo>/.harness/deploy */
-export const DEPLOY_SCRIPT = join(".harness", "deploy");
-
-export function hasDeployScript(dir: string): boolean {
-  const f = join(dir, DEPLOY_SCRIPT);
-  if (!existsSync(f)) return false;
-  try {
-    accessSync(f, fsc.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
+/** A deploy URL the agent reports must be a plain http(s) URL. */
+export function parseDeployUrl(text: string): string | null {
+  const s = text.trim();
+  return /^https?:\/\/[^\s'"<>]+$/.test(s) ? s : null;
 }
 
-/** The last http(s) URL a deploy script printed is where the user verifies. */
-export function lastUrl(text: string): string | null {
-  const m = text.match(/https?:\/\/[^\s'"<>)]+/g);
-  return m ? m[m.length - 1] : null;
-}
+const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
@@ -440,7 +430,7 @@ export class Harness {
       mkdirSync(dirname(worktree), { recursive: true });
       await this.git.addWorktree(project.repo, worktree, t.branch, project.baseBranch);
       const comments = await this.linear.comments(issue.id).catch(() => []);
-      this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy: hasDeployScript(worktree) }));
+      this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy: hasDeployInstructions(worktree) }));
       await this.launchWindow(t, false);
       this.set(id, { state: "working", note: null });
       await this.linearSafe("set In Progress", id, () => this.linear.setState(issue.id, issue.teamId, "inProgress"));
@@ -586,6 +576,9 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       this.set(id, { alert: AGENT_STOPPED_ALERT });
     } else if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
       await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
+      // Asked to deploy but stopped without reporting back (and no deploy request is still waiting to be delivered).
+      t = this.ticket(id);
+      if (t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length) this.set(id, { alert: DEPLOY_UNREPORTED_ALERT });
     }
     await this.deliverNudges(id);
     void this.processMergeQueue(t.repo);
@@ -598,7 +591,8 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     if (head === t.last_pushed_sha) return;
     await this.git.pushBranch(t.worktree, t.branch);
     this.set(id, { last_pushed_sha: head, note: "updated after feedback" });
-    if (this.store.leaseHolder(t.repo) === id && head !== t.last_deployed_sha) {
+    // Mid-deploy commits are the agent fixing its own deploy; it reports when that's done.
+    if (this.store.leaseHolder(t.repo) === id && t.state !== "deploying" && head !== t.last_deployed_sha) {
       void this.deployTicket(id);
     }
   }
@@ -675,15 +669,15 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         const deployable = await this.needsDeploy(this.ticket(id));
         if (firstTime) {
           await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Draft PR opened: ${pr.url}`));
-          // With a deploy hook, the ticket moves to In Review once the branch is actually deployed.
+          // With deploy instructions, the ticket moves to In Review once the branch is actually deployed.
           if (!deployable) await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
         }
         await this.refreshTouched(this.ticket(id)).catch(() => {});
         if (deployable) {
-          const msg = this.requestDeploy(id);
+          const msg = await this.requestDeploy(id, true);
           return {
             ok: true,
-            message: `Pushed. Draft PR: ${pr.url}\n${msg}\nStop now. Do not ask the user to review yet: the harness will message you with the deployed URL, and then you tell the user where to verify.`,
+            message: `Pushed. Draft PR: ${pr.url}\n${msg}\nDon't tell the user it's ready to review until it's deployed and you've run \`harness deployed <url>\`.`,
           };
         }
         this.set(id, { state: "verifying" });
@@ -696,27 +690,39 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   }
 
   private async needsDeploy(t: Ticket): Promise<boolean> {
-    return hasDeployScript(t.worktree);
+    return hasDeployInstructions(t.worktree);
   }
 
   // ------------------------------------------------------------------ deploy slot (one deployed branch per repo) + deploy
+  //
+  // Deploys are repo-defined: the ticket's agent follows the Deploy section of the repo's CLAUDE.md when its branch
+  // gets the slot, then reports back with `harness deployed <url>` (or `harness deploy-failed`). "deploying" means
+  // the agent has been asked to deploy and the harness is waiting for that report.
 
-  /** Take the repo's deploy slot if free (and deploy), else queue. Returns a human message. */
-  requestDeploy(id: string): string {
+  /** Repos whose base branch is being redeployed by a headless claude right now. */
+  private baseDeploys = new Set<string>();
+
+  /**
+   * Take the repo's deploy slot if free (and ask the agent to deploy), else queue. With `reply`, the caller is the
+   * agent itself, so the deploy instructions come back in the returned message instead of a [harness] message.
+   */
+  async requestDeploy(id: string, reply = false): Promise<string> {
     const t = this.ticket(id);
     const holder = this.store.leaseHolder(t.repo);
     if (!holder || holder === id) {
       this.store.setLease(t.repo, id);
+      // While the base branch is being redeployed, wait for it in the background rather than blocking the agent.
+      if (reply && !this.baseDeploys.has(t.repo)) return (await this.deployTicket(id, { reply: true })).message;
       void this.deployTicket(id);
-      return `Deploying via ${DEPLOY_SCRIPT} (the harness will report the URL back).`;
+      return "This branch holds the deploy slot. The harness will message you with deploy instructions shortly.";
     }
     this.set(id, { state: "waiting_deploy", queued_at: Date.now(), note: `waiting to deploy (${holder} is deployed)` });
-    return `${holder} is currently deployed for verification; queued. This branch deploys when that frees up or the user takes the slot.`;
+    return `${holder} is currently deployed for verification; queued. The harness will message you when it's this branch's turn to deploy, or the user takes the slot.`;
   }
 
   async takeDeploy(id: string): Promise<CmdResult> {
     const t = this.ticket(id);
-    if (!hasDeployScript(t.worktree)) return { ok: false, message: `${id}'s branch has no executable ${DEPLOY_SCRIPT}.` };
+    if (!hasDeployInstructions(t.worktree)) return { ok: false, message: `${id}'s repo has no Deploy section in CLAUDE.md.` };
     if (!t.ready) return { ok: false, message: `${id} hasn't been published yet (agent must run harness ready).` };
     const holder = this.store.leaseHolder(t.repo);
     if (holder && holder !== id) {
@@ -727,54 +733,60 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     }
     this.store.setLease(t.repo, id);
     void this.deployTicket(id);
-    return { ok: true, message: `${id} now holds the deploy slot; deploying.` };
+    return { ok: true, message: `${id} now holds the deploy slot; its agent has been asked to deploy.` };
   }
 
-  async deployTicket(id: string): Promise<CmdResult> {
+  /** Ask the slot holder's agent to deploy its branch (see deployInstructions). */
+  async deployTicket(id: string, opts: { reply?: boolean } = {}): Promise<CmdResult> {
     const t0 = this.ticket(id);
     return this.locks.run(`deploy:${t0.repo}`, async () => {
       const t = this.ticket(id);
-      if (!hasDeployScript(t.worktree)) return { ok: false, message: `No executable ${DEPLOY_SCRIPT} on this branch.` };
+      if (!hasDeployInstructions(t.worktree)) return { ok: false, message: "This repo's CLAUDE.md has no Deploy section, so there is nothing to deploy." };
       if (this.store.leaseHolder(t.repo) !== id) return { ok: false, message: `${id} does not hold the deploy slot.` };
-      const project = this.project(t);
-      const prev = t.state;
-      this.set(id, { state: "deploying", note: "deploying" });
       const head = await this.git.head(t.worktree);
-      const log = this.logFile(id, "deploy");
-      const code = await this.shell(`./${DEPLOY_SCRIPT} ${JSON.stringify(t.branch)}`, t.worktree, log, {
-        HARNESS_BRANCH: t.branch,
-        HARNESS_BASE_BRANCH: project.baseBranch,
-        HARNESS_TICKET: id,
-        HARNESS_WORKTREE: t.worktree,
-        HARNESS_MODE: "branch",
-      });
-      const after = this.ticket(id);
-      const nextState: TicketState = after.state === "deploying" ? "verifying" : after.state;
-      const url = lastUrl(tail(log, 200)) ?? t.deploy_url;
-      if (code === 0) {
-        this.set(id, { state: nextState, last_deployed_sha: head, deploy_url: url, note: `deployed ${head.slice(0, 7)}${url ? " → " + url : ""}` });
-        await this.linearSafe("comment", id, () =>
-          this.linear.comment(t.linear_id, `🤖 Deployed \`${head.slice(0, 7)}\` for verification${url ? `: ${url}` : "."}`),
-        );
-        if (!t.last_deployed_sha) {
-          await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
-        }
-        this.nudge(
-          id,
-          `Deployed ${head.slice(0, 7)}${url ? ` to ${url}` : ""}. Tell the user in one or two lines that it's ready to verify${
-            url ? ` at ${url}` : ""
-          } and what to check. Don't start other work.`,
-        );
-        this.store.log(id, "deployed", url ?? "");
-        return { ok: true, message: `Deployed${url ? ` to ${url}` : ""}.` };
-      }
-      this.set(id, { state: nextState, note: `deploy failed (exit ${code})` });
-      this.nudge(id, `Deploy (${DEPLOY_SCRIPT}) failed with exit ${code}. Log: ${log}\nLast lines:\n${tail(log)}\nInvestigate; if it's a code problem fix and commit (the harness redeploys when you stop).`);
-      return { ok: false, message: `Deploy failed (exit ${code}); see ${log}` };
+      this.set(id, { state: "deploying", queued_at: null, note: `deploying ${head.slice(0, 7)}` });
+      this.store.log(id, "deploy-requested", head.slice(0, 7));
+      const text = deployInstructions(t.branch, head);
+      if (opts.reply) return { ok: true, message: text };
+      this.nudge(id, text);
+      void this.deliverNudges(id);
+      return { ok: true, message: `${id}'s agent has been asked to deploy ${head.slice(0, 7)}.` };
     });
   }
 
-  /** Free the repo's deploy slot: deploy the next queued ticket, else redeploy the base branch. */
+  /** The agent reports its deploy is live. */
+  async deployed(id: string, urlArg: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    const holder = this.store.leaseHolder(t.repo);
+    if (holder !== id) {
+      return { ok: false, message: `This branch doesn't hold the deploy slot (${holder ?? "nobody"} does). Stop; the harness will tell you when it's your turn.` };
+    }
+    const url = parseDeployUrl(urlArg);
+    if (!url) return { ok: false, message: "Usage: harness deployed <url>, the http(s) URL where the user should try the change." };
+    const head = await this.git.head(t.worktree);
+    const firstDeploy = !t.last_deployed_sha;
+    const state: TicketState = t.state === "deploying" || t.state === "working" ? "verifying" : t.state;
+    this.set(id, { state, last_deployed_sha: head, deploy_url: url, note: `deployed ${head.slice(0, 7)} → ${url}` });
+    this.store.log(id, "deployed", url);
+    await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Deployed \`${head.slice(0, 7)}\` for verification: ${url}`));
+    if (firstDeploy) await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
+    return {
+      ok: true,
+      message: `Recorded ${head.slice(0, 7)} as deployed at ${url}. Now tell the user in one or two lines that it's ready to verify at ${url} and what to check. Don't start other work.`,
+    };
+  }
+
+  /** The agent reports it couldn't deploy. */
+  async deployFailed(id: string, reason: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    const why = reason.trim() || "no reason given";
+    const state: TicketState = t.state === "deploying" ? "verifying" : t.state;
+    this.set(id, { state, note: `deploy failed: ${why}` });
+    this.store.log(id, "deploy-failed", why);
+    return { ok: true, message: "Recorded. Tell the user what went wrong and what they can do about it, then wait." };
+  }
+
+  /** Free the repo's deploy slot: hand it to the next queued ticket, else redeploy the base branch. */
   async releaseDeploy(repo: string): Promise<void> {
     this.store.setLease(repo, null);
     const next = this.store
@@ -788,26 +800,31 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     }
     const project = this.cfg.projects.find((p) => p.repo === repo);
     if (!project) return;
-    await this.locks.run(`deploy:${repo}`, async () => {
-      // Run the base branch's own deploy script from a scratch worktree so the user's main checkout is untouched.
-      await this.git.fetch(repo).catch(() => {});
-      const dir = join(this.home, "deploy-main", basename(repo));
-      await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
-      const add = await this.git.exec(repo, "worktree", "add", "--detach", dir, `origin/${project.baseBranch}`);
-      if (add.code !== 0) return;
-      try {
-        if (!hasDeployScript(dir)) return;
-        const log = this.logFile("_main", basename(repo));
-        const code = await this.shell(`./${DEPLOY_SCRIPT} ${JSON.stringify(project.baseBranch)}`, dir, log, {
-          HARNESS_BRANCH: project.baseBranch,
-          HARNESS_BASE_BRANCH: project.baseBranch,
-          HARNESS_MODE: "main",
-        });
-        this.store.log(null, code === 0 ? "deploy-main" : "deploy-main-failed", `${basename(repo)} exit ${code}`);
-      } finally {
+    this.baseDeploys.add(repo);
+    try {
+      await this.locks.run(`deploy:${repo}`, async () => {
+        // No agent is left to do this, so a headless claude follows the base branch's own deploy instructions,
+        // from a scratch worktree so the user's main checkout is untouched.
+        await this.git.fetch(repo).catch(() => {});
+        const dir = join(this.home, "deploy-main", basename(repo));
         await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
-      }
-    });
+        const add = await this.git.exec(repo, "worktree", "add", "--detach", dir, `origin/${project.baseBranch}`);
+        if (add.code !== 0) return;
+        try {
+          if (!hasDeployInstructions(dir)) return;
+          const log = this.logFile("_main", basename(repo));
+          const cmd = ["claude", "-p", shq(baseDeployPrompt(project.baseBranch)), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
+          const code = await this.shell(cmd, dir, log, { HARNESS_BRANCH: project.baseBranch, HARNESS_BASE_BRANCH: project.baseBranch, HARNESS_MODE: "main" });
+          const out = tail(log, 20);
+          const ok = code === 0 && /^DEPLOYED\b/m.test(out) && !/DEPLOY FAILED/.test(out);
+          this.store.log(null, ok ? "deploy-main" : "deploy-main-failed", `${basename(repo)} exit ${code}; log ${log}`);
+        } finally {
+          await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
+        }
+      });
+    } finally {
+      this.baseDeploys.delete(repo);
+    }
   }
 
   // ------------------------------------------------------------------ ship / merge queue
@@ -984,9 +1001,9 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       message: [
         `${id}: ${t.state}${t.note ? ` (${t.note})` : ""}`,
         t.pr_url ? `PR: ${t.pr_url}` : "PR: none yet",
-        hasDeployScript(t.worktree)
-          ? `Deploy: ${holder === id ? `this branch is deployed${t.deploy_url ? " at " + t.deploy_url : ""}` : `slot held by ${holder ?? "nobody"}`}`
-          : `Deploy: none (no ${DEPLOY_SCRIPT} in this repo)`,
+        hasDeployInstructions(t.worktree)
+          ? `Deploy: ${holder === id ? `this branch holds the deploy slot${t.deploy_url ? " (live at " + t.deploy_url + ")" : ""}` : `slot held by ${holder ?? "nobody"}`}`
+          : "Deploy: none (CLAUDE.md has no Deploy section)",
       ].join("\n"),
     };
   }
@@ -1002,10 +1019,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     for (const t of this.store.activeTickets()) {
       if (t.state === "merging") this.set(t.identifier, { state: "merge_queued", busy: 0 });
       if (t.state === "publishing") this.set(t.identifier, { state: "working", alert: "Publish was interrupted; ask the agent to run `harness ready` again" });
-      if (t.state === "deploying") {
-        this.set(t.identifier, { state: "verifying" });
-        void this.deployTicket(t.identifier);
-      }
+      // "deploying" is left alone: the agent runs the deploy in its own session, which outlives the daemon.
     }
   }
 
@@ -1143,7 +1157,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         return {
           ...t,
           pendingNudges: this.store.pendingNudges(t.identifier).length,
-          deployable: t.state !== "done" && t.state !== "abandoned" && hasDeployScript(t.worktree),
+          deployable: t.state !== "done" && t.state !== "abandoned" && hasDeployInstructions(t.worktree),
           holdsDeploy: this.store.leaseHolder(t.repo) === t.identifier,
           deployQueuePos: pos >= 0 ? pos + 1 : null,
           deployUrl: t.deploy_url,

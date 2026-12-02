@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { parse as parseYaml, parseDocument, isMap } from "yaml";
+import { CLAUDE_MD_PATHS, hasDeployInstructions, hasDeploySection } from "./deploy.ts";
 import { expandHome, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type SlackConfig, type UserConfig } from "./config.ts";
 
 /** What the settings form edits. Paths are kept as the user wrote them (e.g. with ~). */
@@ -223,17 +224,11 @@ export function checkRepo(repo: string, baseBranch: string): RepoCheck {
       return null;
     }
   };
-  // Worktrees branch from the base, so that's where the deploy script has to be (and executable).
+  // Worktrees branch from the base, so that's where the deploy instructions have to be.
   const ref = git ? [`refs/remotes/origin/${base}`, `refs/heads/${base}`].find((r) => git_("rev-parse", "--verify", "--quiet", r) !== null) : undefined;
-  let deploy = !!ref && /^100755 /.test(git_("ls-tree", ref, ".harness/deploy") ?? "");
-  if (!deploy && !ref) {
-    try {
-      accessSync(join(dir, ".harness/deploy"), constants.X_OK);
-      deploy = true;
-    } catch {
-      deploy = false;
-    }
-  }
+  const deploy = ref
+    ? CLAUDE_MD_PATHS.some((p) => hasDeploySection(git_("show", `${ref}:${p}`) ?? ""))
+    : exists && hasDeployInstructions(dir);
   return { exists, git, branch: !!ref, deploy };
 }
 

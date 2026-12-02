@@ -106,8 +106,8 @@ function checkLine(c, i) {
     bits.push(c.branch ? `<span class="ok">Has ${esc(p.baseBranch || "main")}</span>` : `<span class="bad">No branch called ${esc(p.baseBranch || "main")}</span>`);
     bits.push(
       c.deploy
-        ? `<span class="ok">Deploy script</span>`
-        : `<span class="warnx">No executable <code>.harness/deploy</code> on ${esc(p.baseBranch || "main")}, so changes won't be deployed for you to try</span>`,
+        ? `<span class="ok">Deploy instructions</span>`
+        : `<span class="warnx">No Deploy section in CLAUDE.md on ${esc(p.baseBranch || "main")}, so changes won't be deployed for you to try</span>`,
     );
   }
   return bits.join("");

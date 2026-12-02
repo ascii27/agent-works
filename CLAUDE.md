@@ -2,7 +2,7 @@
 
 A TypeScript daemon (Node ≥24, run via tsx, no build step) that turns Linear Todo tickets into interactive `claude` sessions in tmux worktrees and shepherds them through PR → exe.dev deploy → user verification → CI → squash-merge. Design: `docs/superpowers/specs/2026-11-25-local-harness-design.md`.
 
-- Config is YAML at `~/.agent-works/config.yaml` (projects keyed by Linear project name → repo). Deploys are NOT in config: a repo opts in by committing an executable `.harness/deploy`.
+- Config is YAML at `~/.agent-works/config.yaml` (projects keyed by Linear project name → repo). Deploys are NOT in config: a repo opts in with a `Deploy…` heading in its CLAUDE.md. The ticket's agent follows it when its branch gets the repo's deploy slot and reports with `harness deployed <url>`. After a merge, a headless `claude -p` redeploys the base branch.
 
 - Core logic lives in `src/harness.ts` (`Harness` class). External systems sit behind injectable deps (`LinearApi`, `Tmux`, `gh`, `shell`), so tests use fakes with a real git repo.
 - Never merge without user approval. Approval means dashboard `s`, `harness ship`, or the user telling the agent "ship it".

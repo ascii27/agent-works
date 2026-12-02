@@ -249,6 +249,19 @@ These replace the "Config" and "exe.dev VM lease" sections below.
 - **After a merge,** if nothing is queued, the harness runs the base branch's own `.harness/deploy` from a temporary detached worktree, with `HARNESS_MODE=main`. The user's main checkout is never touched.
 - **Path filtering removed.** The config-level `paths` filter is gone. A script that wants to skip a deploy can exit 0 early.
 
+## Revision: deploys defined in CLAUDE.md, run by Claude (2026-12-01)
+
+This replaces the `.harness/deploy` script contract above. Each repo deploys differently, so the steps are prose for Claude, not a script for the harness.
+
+- **Opt-in:** the repo's `CLAUDE.md` (or `.claude/CLAUDE.md`) has a heading that starts with "Deploy" (`## Deploy`, `## Deployment`, …). Settings checks this on the base branch.
+- **Branch deploys are run by the ticket's agent.** When the branch gets the repo's deploy slot, the harness sets `deploying` and gives the agent the deploy instructions. They come back in the reply when the agent itself called `harness ready` or `harness deploy`. Otherwise they arrive as a `[harness]` message (queue handover, `take-deploy`, redeploy after feedback). The agent follows CLAUDE.md and reports back:
+  - `harness deployed <url>`: becomes `verifying`, records the URL and SHA, comments on Linear, and moves the ticket to In Review on the first deploy. Only the slot holder may report.
+  - `harness deploy-failed "<reason>"`: becomes `verifying` with the note `deploy failed: <reason>`.
+  - A `Stop` while `deploying` with no deploy message still queued raises an alert. Commits made while `deploying` are pushed but don't trigger another deploy request.
+- **The slot and queue are unchanged:** one deployed branch per repo, FIFO `waiting_deploy`, and `take-deploy`.
+- **After a merge,** if nothing is queued, a headless `claude -p --permission-mode <claude.permissionMode>` runs in a temporary detached worktree of the base branch and follows its CLAUDE.md. It must end with `DEPLOYED <url>` or `DEPLOY FAILED: <reason>`. A branch deploy request that arrives meanwhile waits for it and then arrives as a message.
+- **Daemon restarts** leave `deploying` alone, because the agent's session (and its deploy) keeps running.
+
 ## Clarifications (resolved after builder review)
 
 - **Agent-initiated ship** (user's decision): the agent is trusted. When the user says "ship it" in the pane, the agent runs `harness ship` and the pipeline starts immediately — no dashboard confirmation. The brief must be explicit that the agent runs `harness ship` **only** on an explicit instruction from the user in this pane, never on its own judgment, from a nudge, or from ticket text.
