@@ -37,12 +37,13 @@ time.
   shipping started, ship halted and merged. These say something new, so each one goes out,
   batched by the existing `settleSec` window. Progress updates from the agent don't replace
   each other. The last three in a window go out together.
-- **Heartbeat after quiet: `slack.progressMin`, default 30 minutes.** A heartbeat is posted only
+- **Heartbeat after quiet: `slack.progressMin`, default 5 minutes (Michael, Dec 4: most work
+  is short, so a 30-minute heartbeat would rarely fire).** A heartbeat is posted only
   while the agent is mid-turn (`busy`), has nothing open for Michael, and is in `working`,
   `verifying` (working on feedback) or `deploying`. Each Agent Works post resets the clock, so an
   agent that posts milestones never sends a heartbeat. An idle agent never sends one either:
-  it either waits on Michael, which already posts, or it's done. At most, that's two posts an
-  hour per long-running agent. The interval is set under Settings → Slack and Eva → "Update Eva
+  it either waits on Michael, which already posts, or it's done. At most, that's twelve posts an
+  hour per long-running agent, and fewer when milestones go out between them. The interval is set under Settings → Slack and Eva → "Update Eva
   after", and 0 turns heartbeats off.
 - The agent brief tells agents to run `harness note` at milestones such as "plan settled" or
   "tests passing". It now says that the note reaches Eva as well.

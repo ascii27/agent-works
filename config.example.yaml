@@ -31,7 +31,7 @@ projects:
 #   eva: U0…                  # Eva's bot user: mentioned to wake her; her replies are accepted
 #   michael: U0…              # your Slack user: your replies are accepted
 #   settleSec: 60             # events wait this long and go out as one message per ticket
-#   progressMin: 30           # a busy agent quiet this long gets a "still working" post to Eva; 0 = never
+#   progressMin: 5            # a busy agent quiet this long gets a "still working" post to Eva; 0 = never
 #   enabled: true
 #   # Tokens go in ~/.agent-works/.env: AGENT_WORKS_SLACK_BOT_TOKEN, AGENT_WORKS_SLACK_APP_TOKEN
 

@@ -134,7 +134,7 @@ Agent Works types it into the agent's pane and confirms in the thread.
   each one starts, its milestones (`harness note`, which also comments on Linear,
   and `harness progress`, which goes to Slack only; deploy and shipping started),
   and a "still working" heartbeat when a busy agent has been quiet for
-  `slack.progressMin` (30) minutes. These posts end with
+  `slack.progressMin` (5) minutes. These posts end with
   `Status only: nothing needed from Michael. Now: <phase>.` She notes them and
   doesn't bother you. To check on an agent, she (or you) replies `[[status]]` in
   its thread. Agent Works answers at once with what it knows. If the agent is

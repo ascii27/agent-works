@@ -71,7 +71,7 @@ test("slack config: off without a channel, defaults otherwise", () => {
   const off = normalizeConfig({ projects: { x: { repo: "/" } } });
   assert.equal(off.slack.channel, null);
   const on = normalizeConfig({ projects: { x: { repo: "/" } }, slack: { channel: " C1 ", eva: "UEVA", michael: "UMIKE" } });
-  assert.deepEqual(on.slack, { enabled: true, channel: "C1", eva: "UEVA", michael: "UMIKE", settleSec: 60, progressMin: 30 });
+  assert.deepEqual(on.slack, { enabled: true, channel: "C1", eva: "UEVA", michael: "UMIKE", settleSec: 60, progressMin: 5 });
 });
 
 test("classify: alerts and state changes become events; noise does not", () => {

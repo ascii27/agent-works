@@ -116,7 +116,7 @@ function validateSlack(s: any): SettingsForm["slack"] {
   };
   const settle = Number(s?.settleSec ?? 60);
   if (!Number.isInteger(settle) || settle < 0 || settle > 3600) throw new Error("The Slack delay must be a whole number from 0 to 3600 seconds.");
-  const progress = Number(s?.progressMin ?? 30);
+  const progress = Number(s?.progressMin ?? 5);
   if (!Number.isInteger(progress) || progress < 0 || progress > 1440) throw new Error("The update interval must be a whole number of minutes from 0 (never) to 1440.");
   return {
     enabled: s?.enabled !== false,

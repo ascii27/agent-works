@@ -627,7 +627,7 @@ test("settings: Slack ids go to config.yaml, tokens to .env, and a new app token
   delete process.env.AGENT_WORKS_SLACK_APP_TOKEN;
   try {
     const s = await readSettings(h, file);
-    assert.deepEqual(s.form.slack, { enabled: true, channel: "", eva: "", michael: "", settleSec: 60, progressMin: 30 });
+    assert.deepEqual(s.form.slack, { enabled: true, channel: "", eva: "", michael: "", settleSec: 60, progressMin: 5 });
     assert.equal(s.slackBotToken, null);
     assert.deepEqual(s.slackListening, { running: false, connected: false, error: null });
     const form = structuredClone(s.form);

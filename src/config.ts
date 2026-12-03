@@ -100,7 +100,7 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
       eva: user.slack?.eva?.trim() || null,
       michael: user.slack?.michael?.trim() || null,
       settleSec: user.slack?.settleSec ?? 60,
-      progressMin: user.slack?.progressMin ?? 30,
+      progressMin: user.slack?.progressMin ?? 5,
     },
     projects: entries.map(([linearProject, p]) => ({
       linearProject,
