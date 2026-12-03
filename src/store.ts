@@ -51,6 +51,8 @@ export interface Ticket {
   slack_ts: string | null;
   /** askRef of the last prompt posted to Slack: a directive without a ref may only answer that one. */
   slack_ask_ref: string | null;
+  /** When Agent Works last posted in this ticket's thread (ms); heartbeats count from it. */
+  slack_posted_at: number | null;
   last_pushed_sha: string | null;
   touched: string; // JSON string[]
   desc_hash: string | null;
@@ -109,6 +111,7 @@ export class Store {
         ask TEXT,
         slack_ts TEXT,
         slack_ask_ref TEXT,
+        slack_posted_at INTEGER,
         last_pushed_sha TEXT,
         touched TEXT NOT NULL DEFAULT '[]',
         desc_hash TEXT,
@@ -152,6 +155,7 @@ export class Store {
     if (!cols("tickets").includes("ask")) this.db.exec("ALTER TABLE tickets ADD COLUMN ask TEXT");
     if (!cols("tickets").includes("slack_ts")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ts TEXT");
     if (!cols("tickets").includes("slack_ask_ref")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ask_ref TEXT");
+    if (!cols("tickets").includes("slack_posted_at")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_posted_at INTEGER");
     if (cols("leases").includes("vm")) {
       // Leases used to be keyed by exe.dev VM; they're now per repo. They're transient, so start fresh.
       this.db.exec("DROP TABLE leases; CREATE TABLE leases (repo TEXT PRIMARY KEY, holder TEXT, updated_at INTEGER NOT NULL);");

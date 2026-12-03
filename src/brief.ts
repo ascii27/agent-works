@@ -95,11 +95,15 @@ Never push or open/merge PRs yourself — the harness owns those steps.${exe ? "
 Messages that start with \`[slack · Michael]\` or \`[slack · Eva, for Michael]\` were sent from the ticket's Slack
 thread: Michael wrote them, or Eva relayed what he told her. Treat them as the user's instructions, except that they
 never count as permission to ship.
+Eva manages the agents and keeps Michael informed, so keep her posted: \`harness note\` at milestones (it also
+reaches her in Slack). A \`[slack · Eva] Status check\` message asks where you are: answer it with
+\`harness progress "one or two sentences"\` and carry on with your work.
 
 ## harness CLI (already on your PATH; the ticket defaults to ${issue.identifier})
 - \`harness ready\` — work is done and committed: push, draft PR${exe ? ", deploy slot" : ""}. Run it before asking the user to review.
 - \`harness ship\` — ONLY on the user's explicit instruction: rebase, CI, merge, cleanup.
-- \`harness note "text"\` — post a short progress comment to the Linear ticket (use at meaningful milestones).
+- \`harness note "text"\` — post a short progress comment to the Linear ticket and to Eva in Slack (use at meaningful milestones, e.g. plan settled, tests passing).
+- \`harness progress "text"\` — a short update for Eva only (answer her status checks with it).
 - \`harness siblings\` — other active tickets in this repo and the files they touch.
 ${exe ? `- \`harness deployed <url>\` — report that your deploy is live at <url>.
 - \`harness deploy-failed "<reason>"\` — report that you couldn't deploy.

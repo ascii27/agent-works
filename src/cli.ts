@@ -104,7 +104,8 @@ Operator commands:
 Ticket commands (ticket defaults to $HARNESS_TICKET inside agent panes):
   harness ready [ticket]        push, draft PR, deploy, ask the user to verify
   harness ship [ticket]         rebase, CI, squash-merge, cleanup
-  harness note [ticket] "text"  comment on the Linear ticket
+  harness note [ticket] "text"  comment on the Linear ticket (and tell Eva in Slack)
+  harness progress [ticket] "text"  a short update for Eva in the ticket's Slack thread
   harness status [ticket]       ticket state
   harness siblings [ticket]     other active work in the same repo
   harness deploy [ticket]       have the agent redeploy this branch per CLAUDE.md (queues if another branch is deployed)

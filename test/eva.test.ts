@@ -6,12 +6,16 @@ import {
   AGENT_STOPPED_ALERT,
   EvaInbox,
   EvaNotifier,
+  STATUS_REQUEST,
   addEvent,
   allowOnceOption,
   askRef,
   classify,
   denyOption,
+  heartbeatDue,
   parseDirectives,
+  phase,
+  progressEvent,
   stillTrue,
   ticketMessage,
   type AgentControls,
@@ -44,6 +48,7 @@ function ticket(patch: Partial<Ticket> = {}): Ticket {
     ask: null,
     slack_ts: null,
     slack_ask_ref: null,
+    slack_posted_at: null,
     last_pushed_sha: null,
     touched: "[]",
     desc_hash: null,
@@ -66,7 +71,7 @@ test("slack config: off without a channel, defaults otherwise", () => {
   const off = normalizeConfig({ projects: { x: { repo: "/" } } });
   assert.equal(off.slack.channel, null);
   const on = normalizeConfig({ projects: { x: { repo: "/" } }, slack: { channel: " C1 ", eva: "UEVA", michael: "UMIKE" } });
-  assert.deepEqual(on.slack, { enabled: true, channel: "C1", eva: "UEVA", michael: "UMIKE", settleSec: 60 });
+  assert.deepEqual(on.slack, { enabled: true, channel: "C1", eva: "UEVA", michael: "UMIKE", settleSec: 60, progressMin: 5 });
 });
 
 test("classify: alerts and state changes become events; noise does not", () => {
@@ -178,7 +183,7 @@ test("permission options: allow means this once, never 'always'", () => {
 });
 
 function slack(opts: { channel?: string | null; token?: string } = {}) {
-  const cfg: SlackConfig = { enabled: true, channel: opts.channel === undefined ? "C1" : opts.channel, eva: "UEVA", michael: "UMIKE", settleSec: 60 };
+  const cfg: SlackConfig = { enabled: true, channel: opts.channel === undefined ? "C1" : opts.channel, eva: "UEVA", michael: "UMIKE", settleSec: 60, progressMin: 30 };
   const rows = new Map<string, Ticket>();
   const timers: { fn: () => void; ms: number }[] = [];
   const posts: { text: string; thread: string | null }[] = [];
@@ -186,16 +191,19 @@ function slack(opts: { channel?: string | null; token?: string } = {}) {
   let release: () => void = () => {};
   let hold = false;
   let ts = 100;
+  let clock = 1000;
+  let words: string | null = null;
+  let alive = true;
   const deps = {
     cfg: () => cfg,
     botToken: () => ("token" in opts ? opts.token : "xoxb"),
-    now: () => 1000,
+    now: () => clock,
     setTimer: (fn: () => void, ms: number) => (timers.push({ fn, ms }), timers.length),
     clearTimer: () => {},
     ticket: (id: string) => rows.get(id),
     tickets: () => [...rows.values()],
     save: (id: string, patch: Partial<Ticket>) => void rows.set(id, { ...rows.get(id)!, ...patch }),
-    lastWords: () => null,
+    lastWords: () => words,
     post: async (text: string, thread: string | null) => {
       posts.push({ text, thread });
       if (hold) {
@@ -214,6 +222,7 @@ function slack(opts: { channel?: string | null; token?: string } = {}) {
     answerPermission: async (id, o, msg) => (calls.push(`permission ${id} ${o}${msg ? ` ${msg}` : ""}`), { ok: true, message: "ok" }),
     permissionChoices: async () => screen,
     sendMessage: async (id, text) => (calls.push(`message ${id} ${text}`), { ok: true, message: "Sent." }),
+    live: async () => alive,
   };
   const inbox = new EvaInbox(deps, agent);
   const change = (before: Ticket | undefined, after: Ticket) => {
@@ -221,7 +230,8 @@ function slack(opts: { channel?: string | null; token?: string } = {}) {
     n.onChange(before, after);
   };
   const reply = (text: string, user = "UMIKE", thread = "100"): SlackMessage => ({ channel: "C1", user, text, ts: String(ts++), thread_ts: thread });
-  return { n, inbox, cfg, rows, timers, posts, logs, calls, change, reply, setScreen: (s: typeof screen) => (screen = s), holdNext: () => (hold = true), release: () => release() };
+  return { n, inbox, cfg, rows, timers, posts, logs, calls, change, reply, setScreen: (s: typeof screen) => (screen = s), holdNext: () => (hold = true), release: () => release(),
+    setNow: (n: number) => (clock = n), setWords: (w: string | null) => (words = w), setAlive: (a: boolean) => (alive = a) };
 }
 
 test("notifier: opens the ticket's thread, settles, skips what's no longer true", async () => {
@@ -425,4 +435,129 @@ test("checkSlack: signs in, checks the channel and both users, and the app token
 
   const none = await checkSlack({ channel: null, eva: null, michael: null }, fake);
   assert.deepEqual(none.map((c) => `${c.label}: ${c.detail}`), ["Bot token: Not set", "App token: Not set, so replies can't reach Agent Works"]);
+});
+
+// ---- ASC-98: status posts keep Eva informed ---------------------------------
+
+test("classify: start, deploy and shipping are status events; a resume is not", () => {
+  const started = classify(ticket({ state: "starting" }), ticket({ state: "working" }), 1);
+  assert.equal(started?.kind, "started");
+  assert.equal(started?.summary, 'started working on "Do the thing"');
+  assert.equal(classify(ticket({ state: "waiting_deploy" }), ticket({ state: "deploying" }), 1)?.kind, "deploy_started");
+  assert.equal(classify(ticket({ state: "verifying" }), ticket({ state: "merge_queued" }), 1)?.kind, "shipping");
+  assert.equal(classify(ticket({ state: "paused" }), ticket({ state: "working" }), 1), null);
+
+  // A milestone the ticket has already moved past is dropped (the newer event says it).
+  const deploy = classify(ticket({ state: "waiting_deploy" }), ticket({ state: "deploying" }), 1)!;
+  assert.equal(stillTrue(deploy, ticket({ state: "deploying" })), true);
+  assert.equal(stillTrue(deploy, ticket({ state: "verifying" })), false);
+});
+
+test("ticketMessage: status posts mention Eva and say nothing is needed; what needs Michael leads", () => {
+  const t = ticket();
+  const started = classify(ticket({ state: "starting" }), t, 1)!;
+  assert.equal(
+    ticketMessage({ ticket: t, events: [started], lastWords: null, eva: "UEVA" }),
+    '<@UEVA> *ASC-1* started working on "Do the thing"\nStatus only: nothing needed from Michael. Now: working.',
+  );
+
+  const q = ticket({ alert: "Has a question", ask: question });
+  const progress = progressEvent(t, "progress: tests pass", [], 1);
+  const msg = ticketMessage({ ticket: q, events: [progress, classify(t, q, 2)!], lastWords: null, eva: "UEVA" });
+  assert.match(msg, /^<@UEVA> \*ASC-1\* has a question/);
+  assert.match(msg, /\n\*ASC-1\* progress: tests pass\n/);
+  assert.match(msg, /To answer, reply in this thread/);
+  assert.doesNotMatch(msg, /Status only/);
+});
+
+test("addEvent: progress updates all go out, the last three at most", () => {
+  let list: EvaEvent[] = [];
+  for (const n of [1, 2, 3, 4]) list = addEvent(list, progressEvent(ticket(), `progress: ${n}`, [], n));
+  list = addEvent(list, progressEvent(ticket({ identifier: "ASC-2" }), "progress: other", [], 5));
+  assert.deepEqual(list.map((e) => e.summary), ["progress: 2", "progress: 3", "progress: 4", "progress: other"]);
+});
+
+test("heartbeatDue: only a busy agent with nothing open, quiet for progressMin", () => {
+  const min = 60_000;
+  assert.equal(heartbeatDue(ticket({ created_at: 0 }), 30 * min, 30), true);
+  assert.equal(heartbeatDue(ticket({ created_at: 0 }), 29 * min, 30), false);
+  assert.equal(heartbeatDue(ticket({ created_at: 0, slack_posted_at: 10 * min }), 30 * min, 30), false);
+  assert.equal(heartbeatDue(ticket({ created_at: 0, busy: 0 }), 99 * min, 30), false);
+  assert.equal(heartbeatDue(ticket({ created_at: 0, alert: "Has a question" }), 99 * min, 30), false);
+  assert.equal(heartbeatDue(ticket({ created_at: 0, state: "merging" }), 99 * min, 30), false);
+  assert.equal(heartbeatDue(ticket({ created_at: 0, state: "verifying" }), 99 * min, 30), true, "working on review feedback");
+  assert.equal(heartbeatDue(ticket({ created_at: 0 }), 99 * min, 0), false, "0 = never");
+});
+
+test("notifier: heartbeats after a quiet spell, once, with what the agent last said", async () => {
+  const x = slack();
+  x.rows.set("ASC-1", ticket({ created_at: 0, slack_ts: "100", note: "updated after feedback" }));
+  x.rows.set("ASC-2", ticket({ identifier: "ASC-2", created_at: 0, busy: 0 }));
+  x.setWords("Running the test suite now.");
+  x.setNow(31 * 60_000);
+  x.n.heartbeats();
+  x.n.heartbeats();
+  await x.n.flush();
+  assert.equal(x.posts.length, 1);
+  assert.equal(
+    x.posts[0].text,
+    '<@UEVA> *ASC-1* still working (no update for 31 min)\nDoing: updated after feedback\nAgent\'s latest message: "Running the test suite now."\nStatus only: nothing needed from Michael. Now: working.',
+  );
+  assert.equal(x.rows.get("ASC-1")!.slack_posted_at, 31 * 60_000);
+  x.setNow(50 * 60_000);
+  x.n.heartbeats();
+  await x.n.flush();
+  assert.equal(x.posts.length, 1, "not again until progressMin after the last post");
+});
+
+test("notifier: the agent's own progress goes to its thread; nothing when Slack is off", async () => {
+  const x = slack();
+  x.rows.set("ASC-1", ticket({ slack_ts: "100" }));
+  assert.equal(x.n.progress("ASC-1", "PR opened, CI running"), true);
+  await x.n.flush();
+  assert.match(x.posts[0].text, /^<@UEVA> \*ASC-1\* progress: PR opened, CI running\nStatus only/);
+  assert.equal(x.n.progress("ASC-1", "  "), false);
+  const off = slack({ token: undefined });
+  off.rows.set("ASC-1", ticket());
+  assert.equal(off.n.progress("ASC-1", "hi"), false);
+});
+
+test("parseDirectives: [[status]] takes no words", () => {
+  assert.deepEqual(parseDirectives("how is it going? [[status]]"), [{ kind: "status" }]);
+  assert.deepEqual(parseDirectives("[[status: now]]"), [{ kind: "malformed", token: "[[status: now]]" }]);
+});
+
+test("phase: where a ticket is, in words", () => {
+  assert.equal(phase(ticket()), "working");
+  assert.equal(phase(ticket({ busy: 0 })), "working — between turns");
+  assert.equal(phase(ticket({ alert: "Has a question", ask: question })), "waiting on Michael — has a question");
+  assert.equal(phase(ticket({ alert: "x", ask: permission })), "waiting on Michael — needs permission to use Bash");
+  assert.equal(phase(ticket({ alert: AGENT_STOPPED_ALERT, busy: 0 })), "waiting on Michael — stopped and waiting");
+  assert.equal(phase(ticket({ state: "verifying", busy: 0 })), "in review — waiting for Michael to verify");
+  assert.equal(phase(ticket({ state: "merge_queued" })), "shipping");
+  assert.equal(phase(ticket({ state: "done" })), "shipped");
+  assert.equal(phase(ticket({ state: "paused", alert: "Ticket was canceled in Linear" })), "stopped — Ticket was canceled in Linear");
+});
+
+test("inbox: [[status]] answers at once, and asks a busy agent for a fresh update", async () => {
+  const x = slack();
+  x.rows.set("ASC-1", ticket({ slack_ts: "99", pr_url: "https://gh/pr/1", note: "waiting for CI" }));
+  x.setWords("Fixing the flaky test.");
+  await x.inbox.handle(x.reply("[[status]]", "UEVA", "99"));
+  assert.deepEqual(x.calls, [`message ASC-1 [slack · Eva] ${STATUS_REQUEST}`]);
+  assert.equal(
+    x.posts.at(-1)!.text,
+    '✓ ASC-1 is working (waiting for CI).\nPR https://gh/pr/1\nAgent\'s latest message: "Fixing the flaky test."\nAsked the agent for a fresh update; it will post here.',
+  );
+
+  // Waiting on a prompt, idle, or without a live pane: the snapshot only; nothing is typed in.
+  for (const [patch, alive] of [[{ alert: "Has a question", ask: question }, true], [{ state: "verifying", busy: 0 }, true], [{}, false]] as const) {
+    const y = slack();
+    y.setAlive(alive);
+    y.rows.set("ASC-1", ticket({ slack_ts: "99", ...patch }));
+    await y.inbox.handle(y.reply("[[status]]", "UMIKE", "99"));
+    assert.deepEqual(y.calls, []);
+    assert.match(y.posts.at(-1)!.text, /^✓ ASC-1 is /);
+    assert.doesNotMatch(y.posts.at(-1)!.text, /Asked the agent/);
+  }
 });

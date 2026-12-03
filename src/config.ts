@@ -39,6 +39,8 @@ export interface SlackConfig {
   michael: string | null;
   /** Events wait this long and go out as one message per ticket. */
   settleSec: number;
+  /** A busy agent with nothing posted for this many minutes gets a heartbeat post to Eva; 0 = never. */
+  progressMin: number;
 }
 
 export interface HarnessConfig {
@@ -98,6 +100,7 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
       eva: user.slack?.eva?.trim() || null,
       michael: user.slack?.michael?.trim() || null,
       settleSec: user.slack?.settleSec ?? 60,
+      progressMin: user.slack?.progressMin ?? 5,
     },
     projects: entries.map(([linearProject, p]) => ({
       linearProject,
