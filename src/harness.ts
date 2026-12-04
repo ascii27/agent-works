@@ -14,6 +14,7 @@ import { KeyedMutex } from "./mutex.ts";
 import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
 import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
+import { sessionAllowRules } from "./permissions.ts";
 import { baseDeployPrompt, deployInstructions, hasDeployInstructions } from "./deploy.ts";
 
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
@@ -56,6 +57,22 @@ export interface Snapshot {
 }
 
 export { AGENT_STOPPED_ALERT };
+/** How many times per stage an agent that stopped is told to carry on before the stop is flagged. */
+const CARRY_ON_MAX = 2;
+
+/** What an agent that stopped mid-work is told (ASC-109): Michael is needed only at ship. */
+export const CARRY_ON_WORKING = `You stopped before the work reached review. Michael is needed only at ship, so don't wait for him:
+- If you offered to do something (deploy, run checks, open the PR) or asked something you can settle from the ticket, the code or sensible defaults, decide, note the assumption for your review message, and carry on.
+- If the work is done: make sure tests and typecheck pass, commit, and run \`harness ready\`.
+- Only if something truly blocks you (a decision only Michael can make, missing access, a failure you can't fix) say exactly what you need from him in one or two lines and stop.`;
+
+/** What an agent that stopped while holding the deploy slot is told. */
+export const CARRY_ON_DEPLOYING = `You stopped without reporting the deploy. Deploy now by following this repo's CLAUDE.md (don't ask first), then run \`harness deployed <url> "<result>"\` (or \`harness no-deploy "<why>"\` if CLAUDE.md says this change needs none). If it can't be done, run \`harness deploy-failed "<reason>"\` and say what went wrong.`;
+
+/** How the agent closes a stage that reached review: the review post Michael reads before he says ship. */
+const REVIEW_MESSAGE = (where: string) =>
+  `Now write the review message, short, for Michael: what is live (${where}), what to look at and how to check it, and any assumptions or decisions you made on your own. Don't ask whether to deploy or ship.`;
+
 export const DEPLOY_UNREPORTED_ALERT = "Stopped without reporting the deploy (harness deployed / no-deploy / deploy-failed)";
 export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
 /** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
@@ -493,7 +510,9 @@ export class Harness {
     const hooks: Record<string, unknown[]> = Object.fromEntries(all.map((ev) => [ev, [{ matcher: "", hooks: [hook(ev)] }]]));
     // Questions also show up here, even in modes that skip the permission dialog.
     hooks.PreToolUse = [{ matcher: "AskUserQuestion", hooks: [hook("PreToolUse")] }];
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ hooks }, null, 2));
+    // The repo's documented deploy and check commands are pre-approved, so auto mode never stops the agent on them (ASC-109).
+    const permissions = { allow: sessionAllowRules(t.worktree) };
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ permissions, hooks }, null, 2));
   }
 
   private writeSessionFiles(t: Ticket, brief: string) {
@@ -593,6 +612,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         this.set(id, { busy: 1, alert: null, ask: null, denied: null });
         break;
       case "PostToolUse":
+        { const c = this.carriedOn.get(id); if (c) c.worked = true; }
         if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
         break;
       case "Notification": {
@@ -628,15 +648,34 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     t = this.ticket(id);
 
     if (t.state === "working" && !t.alert) {
-      this.set(id, { alert: AGENT_STOPPED_ALERT });
+      // Mid-ticket stops are usually an offer or a question the agent can settle itself; it is told once to decide
+      // and carry on. Stopping again without doing anything in between is a real stop (ASC-109).
+      if (!this.carryOn(id, t.state, CARRY_ON_WORKING)) this.set(id, { alert: AGENT_STOPPED_ALERT });
     } else if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
       await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
       // Asked to deploy but stopped without reporting back (and no deploy request is still waiting to be delivered).
       t = this.ticket(id);
-      if (t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length) this.set(id, { alert: DEPLOY_UNREPORTED_ALERT });
+      if (t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length && !this.carryOn(id, t.state, CARRY_ON_DEPLOYING)) {
+        this.set(id, { alert: DEPLOY_UNREPORTED_ALERT });
+      }
     }
     await this.deliverNudges(id);
     void this.processMergeQueue(t.repo);
+  }
+
+  /**
+   * Tells an agent that stopped mid-stage to carry on, unless it was already told since it last did any work, or
+   * has been told CARRY_ON_MAX times in this stage. Returns whether it was told.
+   */
+  private carryOn(id: string, state: TicketState, text: string): boolean {
+    const c = this.carriedOn.get(id);
+    const n = c && c.state === state ? c.count : 0;
+    if (c?.state === state && !c.worked) return false;
+    if (n >= CARRY_ON_MAX) return false;
+    this.carriedOn.set(id, { state, count: n + 1, worked: false });
+    this.nudge(id, text);
+    this.store.log(id, "carry-on", `${state} #${n + 1}`);
+    return true;
   }
 
   /** After the agent responded to feedback: push new commits and redeploy if it holds the repo's deploy slot. */
@@ -740,7 +779,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         }
         // Not silent (ASC-102/107): the review post says why nothing was deployed.
         this.set(id, { state: "verifying", deploy_result: NO_DEPLOY_SECTION });
-        return { ok: true, message: `Pushed. Draft PR: ${pr.url}\nThe user will now verify. Stop and wait for feedback.` };
+        return { ok: true, message: `Pushed. Draft PR: ${pr.url}\n${REVIEW_MESSAGE("the change is in the draft PR (this repo has no deploy)")} Then stop and wait for feedback.` };
       } catch (e) {
         this.set(id, { state: prevState === "publishing" ? "working" : prevState, note: `publish failed` });
         return { ok: false, message: `Publish failed: ${(e as Error).message}` };
@@ -757,6 +796,9 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   // Deploys are repo-defined: the ticket's agent follows the Deploy section of the repo's CLAUDE.md when its branch
   // gets the slot, then reports back with `harness deployed <url>` (or `harness deploy-failed`). "deploying" means
   // the agent has been asked to deploy and the harness is waiting for that report.
+
+  /** Agents told to carry on after a stop in a stage (see carryOn); `worked` = it used a tool since. */
+  private carriedOn = new Map<string, { state: TicketState; count: number; worked: boolean }>();
 
   /** Repos whose base branch is being redeployed by a headless claude right now. */
   private baseDeploys = new Set<string>();
@@ -837,7 +879,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     if (firstDeploy) await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
     return {
       ok: true,
-      message: `Recorded ${head.slice(0, 7)} as deployed at ${url}. Now tell the user in one or two lines that it's ready to verify at ${url} and what to check. Don't start other work.`,
+      message: `Recorded ${head.slice(0, 7)} as deployed at ${url}. ${REVIEW_MESSAGE(`it's live at ${url}`)} Don't start other work.`,
     };
   }
 
@@ -872,7 +914,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     if (!t.last_deployed_sha) await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
     // Nothing of this branch is live, so the slot goes to whoever is next, and the base branch needs no redeploy.
     if (holds && !t.last_deployed_sha) await this.releaseDeploy(t.repo, { redeployBase: false });
-    return { ok: true, message: "Recorded: no deploy needed. Now tell the user in one or two lines that it's ready to review, what to check, and why nothing was deployed." };
+    return { ok: true, message: `Recorded: no deploy needed. ${REVIEW_MESSAGE(`nothing deployed: ${why}`)}` };
   }
 
   /** Free the repo's deploy slot: hand it to the next queued ticket, else redeploy the base branch. */
