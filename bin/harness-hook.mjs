@@ -27,7 +27,7 @@ const clip = (v, depth = 0) => {
   if (v && typeof v === "object") return depth > 4 ? {} : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, clip(x, depth + 1)]));
   return v;
 };
-const wantsTool = event === "PermissionRequest" || event === "PreToolUse";
+const wantsTool = event === "PermissionRequest" || event === "PreToolUse" || event === "PermissionDenied";
 const slim = {
   message: payload.message,
   source: payload.source,
@@ -36,6 +36,8 @@ const slim = {
   notification_type: payload.notification_type,
   tool_name: payload.tool_name,
   tool_input: wantsTool ? clip(payload.tool_input) : undefined,
+  // Why auto mode denied the call (PermissionDenied).
+  reason: event === "PermissionDenied" ? clip(payload.reason) : undefined,
 };
 const body = JSON.stringify({ ticket, event, payload: slim, at: Date.now() });
 

@@ -529,6 +529,44 @@ test("permission prompts show the command and the on-screen options", async () =
   assert.equal(tmuxF.typed.at(-1)!.text, "hi");
 });
 
+test("a call auto mode blocks becomes a permission prompt when the agent stops, answered by typing (ASC-104)", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await h.onHook("TF-1", "PermissionDenied", { tool_name: "Bash", tool_input: { command: "npm run deploy" }, reason: "deploys to production" });
+  // Still mid-turn: nothing to answer yet.
+  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+  await h.onHook("TF-1", "Stop", {});
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, "Auto mode blocked Bash; needs your OK");
+  assert.equal(t.denied, null);
+  const ask = JSON.parse(t.ask!);
+  assert.equal(ask.kind, "permission");
+  assert.equal(ask.blocked, true);
+  assert.equal(ask.reason, "deploys to production");
+  // No dialog on screen; Yes/No still come from the harness, for the board and for Eva.
+  tmuxF.screenText = "› ";
+  assert.deepEqual(await h.permissionChoices("TF-1"), [{ n: 1, label: "Yes" }, { n: 2, label: "No" }]);
+  assert.equal((await h.answerPermission("TF-1", 1)).ok, true);
+  assert.match(tmuxF.pasted.at(-1)!.text, /^Yes, I approve: run `npm run deploy` now, this once\./);
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+  assert.equal(t.alert, null);
+  assert.equal((await h.answerPermission("TF-1", 1)).ok, false, "answered once only");
+
+  // A no, with what to do instead.
+  await h.onHook("TF-1", "PermissionDenied", { tool_name: "Bash", tool_input: { command: "npm run deploy" } });
+  await h.onHook("TF-1", "Stop", {});
+  await h.answerPermission("TF-1", 2, "Wait until tonight.");
+  assert.equal(tmuxF.pasted.at(-1)!.text, "No, don't run `npm run deploy`. Wait until tonight.");
+
+  // A new prompt from the user forgets a denial that never surfaced.
+  await h.onHook("TF-1", "PermissionDenied", { tool_name: "Bash", tool_input: { command: "rm -rf x" } });
+  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await h.onHook("TF-1", "Stop", {});
+  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+});
+
 test("resumed sessions get the new hook settings, including PermissionRequest", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
@@ -537,6 +575,7 @@ test("resumed sessions get the new hook settings, including PermissionRequest", 
   await h.restart("TF-1");
   const s = JSON.parse(readFileSync(file, "utf8"));
   assert.ok(s.hooks.PermissionRequest);
+  assert.ok(s.hooks.PermissionDenied);
   assert.equal(s.hooks.PreToolUse[0].matcher, "AskUserQuestion");
 });
 

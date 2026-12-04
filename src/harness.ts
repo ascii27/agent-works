@@ -65,10 +65,29 @@ export interface AskQuestion {
   multiSelect?: boolean;
   options: { label: string; description?: string }[];
 }
-/** A prompt Claude is blocked on in the pane, captured from PermissionRequest / PreToolUse hooks. */
+/**
+ * A prompt Claude is blocked on in the pane, captured from PermissionRequest / PreToolUse hooks.
+ * A `blocked` permission is one auto mode denied (PermissionDenied hook, ASC-104): there is no
+ * dialog on screen, the agent stopped instead, so the answer is typed in as Michael's message.
+ */
 export type Ask =
   | { kind: "question"; questions: AskQuestion[]; at: number }
-  | { kind: "permission"; tool: string; input: Record<string, unknown>; at: number };
+  | { kind: "permission"; tool: string; input: Record<string, unknown>; at: number; blocked?: boolean; reason?: string };
+
+/** The choices for a blocked permission, shaped like a dialog's so the board and Eva answer it the same way. */
+export const BLOCKED_CHOICES = [
+  { n: 1, label: "Yes" },
+  { n: 2, label: "No" },
+];
+
+export const blockedAlert = (tool: string) => `Auto mode blocked ${tool}; needs your OK`;
+
+/** What is typed into the pane when Michael answers a blocked permission. */
+export function blockedAnswer(ask: { tool: string; input: Record<string, unknown> }, allow: boolean, message?: string): string {
+  const cmd = ask.tool === "Bash" && typeof ask.input.command === "string" ? `\`${ask.input.command.trim()}\`` : `the ${ask.tool} call auto mode blocked`;
+  if (allow) return `Yes, I approve: run ${cmd} now, this once. (Auto mode blocked it and I have reviewed it.) Then carry on.`;
+  return `No, don't run ${cmd}.${message?.trim() ? ` ${message.trim()}` : " Tell me what you'll do instead."}`;
+}
 
 export function parseAsk(t: Pick<Ticket, "ask">): Ask | null {
   if (!t.ask) return null;
@@ -196,6 +215,7 @@ export class Harness {
       answerQuestion: (id, a) => this.answerQuestion(id, a),
       answerPermission: (id, n, msg) => this.answerPermission(id, n, msg),
       permissionChoices: (id) => this.permissionChoices(id),
+      ship: (id) => this.ship(id),
       sendMessage: (id, text) => this.sendMessage(id, text),
       live: async (id) => {
         const t = this.store.getTicket(id);
@@ -415,6 +435,7 @@ export class Harness {
       pane_id: null,
       transcript_path: null,
       ask: null,
+      denied: null,
       slack_ts: null,
       slack_ask_ref: null,
       slack_posted_at: null,
@@ -457,7 +478,7 @@ export class Harness {
       command: `HARNESS_TICKET=${t.identifier} HARNESS_PORT=${this.cfg.port} ${JSON.stringify(process.execPath)} ${JSON.stringify(join(BIN_DIR, "harness-hook.mjs"))} ${event}`,
       timeout: 10,
     });
-    const all = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PermissionRequest"];
+    const all = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PermissionRequest", "PermissionDenied"];
     const hooks: Record<string, unknown[]> = Object.fromEntries(all.map((ev) => [ev, [{ matcher: "", hooks: [hook(ev)] }]]));
     // Questions also show up here, even in modes that skip the permission dialog.
     hooks.PreToolUse = [{ matcher: "AskUserQuestion", hooks: [hook("PreToolUse")] }];
@@ -549,10 +570,16 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         if (ask) this.set(id, { ask: JSON.stringify(ask), alert, busy: 1 });
         break;
       }
+      case "PermissionDenied": {
+        // Auto mode refused a call; Claude carries on (usually to stop and ask). Kept until it stops.
+        const tool: string | undefined = payload?.tool_name;
+        if (tool) this.set(id, { denied: JSON.stringify({ tool, input: payload?.tool_input ?? {}, reason: payload?.reason ?? null }) });
+        break;
+      }
         this.store.log(id, "session-start", payload?.source ?? "");
         break;
       case "UserPromptSubmit":
-        this.set(id, { busy: 1, alert: null, ask: null });
+        this.set(id, { busy: 1, alert: null, ask: null, denied: null });
         break;
       case "PostToolUse":
         if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
@@ -572,7 +599,19 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   }
 
   private async onStop(id: string) {
-    let t = this.set(id, { busy: 0, last_stop_at: Date.now(), ask: null });
+    const before = this.ticket(id);
+    // Auto mode denied a call this turn: the agent stopped for want of it, so it becomes a permission prompt.
+    const denied = before.denied ? (JSON.parse(before.denied) as { tool: string; input: Record<string, unknown>; reason: string | null }) : null;
+    const blocked: Ask | null = denied
+      ? { kind: "permission", tool: denied.tool, input: denied.input, at: Date.now(), blocked: true, ...(denied.reason ? { reason: denied.reason } : {}) }
+      : null;
+    let t = this.set(id, {
+      busy: 0,
+      last_stop_at: Date.now(),
+      denied: null,
+      ask: blocked ? JSON.stringify(blocked) : null,
+      ...(blocked ? { alert: blockedAlert(blocked.tool) } : {}),
+    });
     if (t.state === "starting") t = this.set(id, { state: "working" });
     await this.refreshTouched(t).catch(() => {});
     t = this.ticket(id);
@@ -1107,6 +1146,8 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   /** Current options of the permission dialog on screen. */
   async permissionChoices(id: string): Promise<{ n: number; label: string }[]> {
     const t = this.ticket(id);
+    const ask = parseAsk(t);
+    if (ask?.kind === "permission" && ask.blocked) return BLOCKED_CHOICES;
     if (!t.pane_id) return [];
     return permissionOptions(await this.tmux.capture(t.pane_id).catch(() => ""));
   }
@@ -1116,6 +1157,14 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     const ask = parseAsk(this.ticket(id));
     if (!ask || ask.kind !== "permission") return { ok: false, message: "That request has already been answered." };
     const pane = await this.livePane(id);
+    if (ask.blocked) {
+      const choice = BLOCKED_CHOICES.find((c) => c.n === option);
+      if (!choice) return { ok: false, message: "Pick Yes or No." };
+      await this.tmux.paste(pane, blockedAnswer(ask, option === 1, message));
+      this.set(id, { ask: null, alert: null, busy: 1 });
+      this.store.log(id, "permission", `${ask.tool} (blocked by auto mode): ${choice.label}`);
+      return { ok: true, message: choice.label };
+    }
     const choices = permissionOptions(await this.tmux.capture(pane));
     const choice = choices.find((c) => c.n === option);
     if (!choice) return { ok: false, message: "The permission prompt is no longer on screen. Check the terminal tab." };
