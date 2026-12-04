@@ -41,6 +41,8 @@ export interface Ticket {
   pr_url: string | null;
   last_deployed_sha: string | null;
   deploy_url: string | null;
+  /** What the deploy stage concluded, for the review post: the agent's deploy checks, why no deploy was needed, or why none ran (ASC-107). */
+  deploy_result: string | null;
   /** tmux pane id of the agent claude session (e.g. "%12"). */
   pane_id: string | null;
   /** Claude Code transcript (JSONL) for this session, reported by hooks. */
@@ -108,6 +110,7 @@ export class Store {
         pr_url TEXT,
         last_deployed_sha TEXT,
         deploy_url TEXT,
+        deploy_result TEXT,
         pane_id TEXT,
         transcript_path TEXT,
         ask TEXT,
@@ -153,6 +156,7 @@ export class Store {
     const cols = (table: string) =>
       (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
     if (!cols("tickets").includes("deploy_url")) this.db.exec("ALTER TABLE tickets ADD COLUMN deploy_url TEXT");
+    if (!cols("tickets").includes("deploy_result")) this.db.exec("ALTER TABLE tickets ADD COLUMN deploy_result TEXT");
     if (!cols("tickets").includes("pane_id")) this.db.exec("ALTER TABLE tickets ADD COLUMN pane_id TEXT");
     if (!cols("tickets").includes("transcript_path")) this.db.exec("ALTER TABLE tickets ADD COLUMN transcript_path TEXT");
     if (!cols("tickets").includes("ask")) this.db.exec("ALTER TABLE tickets ADD COLUMN ask TEXT");

@@ -149,7 +149,8 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
   }
   if (moved && after.state === "verifying" && ["publishing", "waiting_deploy", "deploying"].includes(before?.state ?? "")) {
     const where = [after.deploy_url && `deployed at ${after.deploy_url}`, after.pr_url && `PR ${after.pr_url}`].filter(Boolean).join(", ");
-    return ev("review", `ready for Michael to verify${where ? ` — ${where}` : ""}`);
+    // The deploy stage's outcome goes in the review post (ASC-107): what landed and how it was checked, or why nothing was deployed.
+    return ev("review", `ready for Michael to verify${where ? ` — ${where}` : ""}`, after.deploy_result ? [`Deploy: ${clip(after.deploy_result, 500)}`] : []);
   }
 
   if (!after.alert || after.alert === before?.alert) return null;

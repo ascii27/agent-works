@@ -50,6 +50,7 @@ function ticket(patch: Partial<Ticket> = {}): Ticket {
     pr_url: null,
     last_deployed_sha: null,
     deploy_url: null,
+    deploy_result: null,
     pane_id: "%1",
     transcript_path: null,
     ask: null,
@@ -99,6 +100,13 @@ test("classify: alerts and state changes become events; noise does not", () => {
   const review = classify(ticket({ state: "deploying" }), ticket({ state: "verifying", deploy_url: "https://vm/", pr_url: "https://gh/pr/1" }), 1);
   assert.equal(review?.kind, "review");
   assert.match(review!.summary, /deployed at https:\/\/vm\/, PR https:\/\/gh\/pr\/1/);
+  assert.deepEqual(review!.detail, []);
+  const withResult = classify(ticket({ state: "deploying" }), ticket({ state: "verifying", deploy_url: "https://vm/", deploy_result: "healthz build 2s old; rsync dry run clean" }), 1);
+  assert.deepEqual(withResult!.detail, ["Deploy: healthz build 2s old; rsync dry run clean"]);
+  const skipped = classify(ticket({ state: "waiting_deploy" }), ticket({ state: "verifying", deploy_result: "No deploy needed: docs only" }), 1);
+  assert.deepEqual(skipped!.detail, ["Deploy: No deploy needed: docs only"]);
+  // A failed deploy is an alert that wakes Eva, not a review.
+  assert.equal(classify(ticket({ state: "deploying" }), ticket({ state: "deploying", alert: "Deploy failed: no SSH access" }), 1)?.kind, "attention");
   assert.equal(classify(ticket({ state: "merging" }), ticket({ state: "verifying", note: "CI failed" }), 1)?.summary, "shipping stopped: CI failed");
   assert.equal(classify(ticket({ state: "merging" }), ticket({ state: "done", pr_url: "https://gh/pr/1" }), 1)?.kind, "merged");
 

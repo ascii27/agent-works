@@ -64,16 +64,21 @@ and tell the user about the overlap. Run \`harness siblings\` for the latest pic
 ## Deployment
 ${
   exe
-    ? `This repo's CLAUDE.md has deploy instructions (typically deploying to an exe.dev VM). **The user reviews
-changes on the deployed app, not in the diff, so every change must be deployed before you ask for review.**
-Only one branch per repo is deployed at a time, and the harness decides when it's yours, so don't deploy on your own.
+    ? `This repo's CLAUDE.md has deploy instructions. **Deploying is your job, not the user's: the user reviews
+changes on the deployed app, so a change that needs a deploy must be live before you ask for review.** Never offer
+to deploy, ask "should I deploy?", or say merging will deploy it; merging does not deploy.
+Only one branch per repo is deployed at a time, and the harness decides when it's yours, so don't deploy before then.
 
-Run \`harness ready\` as soon as your work is committed and checks pass. Don't stop to ask "should I deploy?" or
-"want to review first?". It pushes your branch, opens the draft PR, and then either hands you the deploy slot with
-instructions in its reply, or queues you behind another ticket and later sends you a \`[harness]\` message when it's
-your turn. When you have the slot, deploy following CLAUDE.md, then run \`harness deployed <url>\` with the URL where
-the user should try the change. That's when you tell the user it's ready to verify and what to check. If the deploy
-can't be done, run \`harness deploy-failed "<reason>"\` and tell the user.`
+Run \`harness ready\` as soon as your work is committed and checks pass, without asking first. It pushes your branch,
+opens the draft PR, and then either hands you the deploy slot with instructions in its reply, or queues you behind
+another ticket and later sends you a \`[harness]\` message when it's your turn. That is the deploy stage:
+- Read the deploy section(s) of CLAUDE.md and decide whether this change needs a deploy.
+- If it does, run every step yourself: the checks, the deploy, and the steps that confirm it landed. Then run
+  \`harness deployed <url> "<result>"\` with the URL and one or two lines on what the checks showed.
+- If CLAUDE.md says this change needs none, run \`harness no-deploy "<why>"\` (you can do this while queued, too).
+- If it's blocked (no access, failing check, can't confirm it landed), run \`harness deploy-failed "<why>"\`, tell the
+  user what's needed to unblock it, and stop. Don't move on to review.
+Only after one of these succeeds do you tell the user it's ready to review and what to check.`
     : "This repo's CLAUDE.md has no deploy instructions. The user verifies locally / from the PR."
 }
 
@@ -81,8 +86,8 @@ can't be done, run \`harness deploy-failed "<reason>"\` and tell the user.`
 1. You: understand the ticket, plan, implement, add/adjust tests, run the relevant checks, and **commit** your work
    on this branch (clear commit messages). Ask the user in this pane if something is ambiguous.
 2. You: run \`harness ready\` when the work is complete and committed${exe ? ", without asking first" : ""}. The harness
-   pushes the branch and opens a draft PR${exe ? ". When it gives you the deploy slot, you deploy and report the URL; the ticket moves to In Review once it's live" : ", and moves the ticket to In Review"}.
-   ${exe ? "After `harness deployed <url>`, tell the user it's ready to verify there." : "Then the user verifies."}
+   pushes the branch and opens a draft PR${exe ? ". When it gives you the deploy slot, you run the deploy stage above; the ticket moves to In Review once it's live (or you've said why no deploy is needed)" : ", and moves the ticket to In Review"}.
+   ${exe ? "After `harness deployed` or `harness no-deploy`, tell the user it's ready to verify." : "Then the user verifies."}
 3. The user may give feedback here. Make the changes and **commit** them. When you stop, the harness pushes
    automatically${exe ? " and, if you hold the deploy slot, asks you to redeploy" : ""} — no need to run \`harness ready\` again.
 4. Run \`harness ship\` **only** when the user explicitly tells you in this pane to ship (e.g. "ship it").
@@ -105,13 +110,14 @@ reaches her in Slack). A \`[slack · Eva] Status check\` message asks where you 
 - \`harness note "text"\` — post a short progress comment to the Linear ticket and to Eva in Slack (use at meaningful milestones, e.g. plan settled, tests passing).
 - \`harness progress "text"\` — a short update for Eva only (answer her status checks with it).
 - \`harness siblings\` — other active tickets in this repo and the files they touch.
-${exe ? `- \`harness deployed <url>\` — report that your deploy is live at <url>.
-- \`harness deploy-failed "<reason>"\` — report that you couldn't deploy.
+${exe ? `- \`harness deployed <url> "<result>"\` — report that your deploy is live at <url> and what the checks showed.
+- \`harness no-deploy "<why>"\` — report that, per CLAUDE.md, this change needs no deploy.
+- \`harness deploy-failed "<reason>"\` — report that you couldn't deploy (the ticket is flagged and waits).
 - \`harness deploy\` — ask for the deploy slot to redeploy (only if the user asks).
 ` : ""}- \`harness status\` — this ticket's harness state.
 `;
 }
 
 export function kickoffPrompt(identifier: string): string {
-  return `Work on Linear ticket ${identifier} (details are in your system prompt under "Your ticket"). Explore the code, make a short plan, implement it with tests, commit, and then run \`harness ready\` (and deploy when it hands you the deploy slot) before asking me to review. Ask me here if anything is unclear.`;
+  return `Work on Linear ticket ${identifier} (details are in your system prompt under "Your ticket"). Explore the code, make a short plan, implement it with tests, commit, and then run \`harness ready\` and, when it hands you the deploy slot, run the deploy yourself (per CLAUDE.md) before asking me to review. Ask me here if anything is unclear.`;
 }

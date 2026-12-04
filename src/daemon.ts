@@ -52,6 +52,8 @@ export async function runCommand(h: Harness, cmd: string, ticket: string | undef
       return h.deployed(need(), args.join(" "));
     case "deploy-failed":
       return h.deployFailed(need(), args.join(" "));
+    case "no-deploy":
+      return h.noDeploy(need(), args.join(" "));
     case "take-deploy":
       return h.takeDeploy(need());
     case "note":

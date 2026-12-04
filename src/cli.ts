@@ -110,8 +110,9 @@ Ticket commands (ticket defaults to $HARNESS_TICKET inside agent panes):
   harness siblings [ticket]     other active work in the same repo
   harness deploy [ticket]       have the agent redeploy this branch per CLAUDE.md (queues if another branch is deployed)
   harness take-deploy [ticket]  deploy this ticket now (queues whoever is currently deployed)
-  harness deployed <url>        (agent) report the branch is live at <url>
-  harness deploy-failed "why"   (agent) report the deploy couldn't be done
+  harness deployed <url> "result"  (agent) report the branch is live at <url>, with what the deploy checks showed
+  harness no-deploy "why"       (agent) report that, per CLAUDE.md, this change needs no deploy
+  harness deploy-failed "why"   (agent) report the deploy couldn't be done (flags it; no review until it's fixed)
   harness nudge [ticket]        deliver queued [harness] messages now
   harness restart [ticket]      restart/resume the claude session (or retry a failed start)
   harness abandon [ticket]      stop work, close session, keep branch
