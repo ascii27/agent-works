@@ -47,6 +47,8 @@ export interface Ticket {
   transcript_path: string | null;
   /** JSON of a pending question/permission prompt (see Ask in harness.ts), or null. */
   ask: string | null;
+  /** JSON of the last tool call auto mode denied this turn (PermissionDenied hook); becomes a permission ask when the agent stops (ASC-104). */
+  denied: string | null;
   /** ts of the message that opens this ticket's Slack thread, once one was posted. */
   slack_ts: string | null;
   /** askRef of the last prompt posted to Slack: a directive without a ref may only answer that one. */
@@ -109,6 +111,7 @@ export class Store {
         pane_id TEXT,
         transcript_path TEXT,
         ask TEXT,
+        denied TEXT,
         slack_ts TEXT,
         slack_ask_ref TEXT,
         slack_posted_at INTEGER,
@@ -153,6 +156,7 @@ export class Store {
     if (!cols("tickets").includes("pane_id")) this.db.exec("ALTER TABLE tickets ADD COLUMN pane_id TEXT");
     if (!cols("tickets").includes("transcript_path")) this.db.exec("ALTER TABLE tickets ADD COLUMN transcript_path TEXT");
     if (!cols("tickets").includes("ask")) this.db.exec("ALTER TABLE tickets ADD COLUMN ask TEXT");
+    if (!cols("tickets").includes("denied")) this.db.exec("ALTER TABLE tickets ADD COLUMN denied TEXT");
     if (!cols("tickets").includes("slack_ts")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ts TEXT");
     if (!cols("tickets").includes("slack_ask_ref")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ask_ref TEXT");
     if (!cols("tickets").includes("slack_posted_at")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_posted_at INTEGER");

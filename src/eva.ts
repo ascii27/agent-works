@@ -19,7 +19,12 @@
 // - **Only Michael decides.** Directives are accepted from Michael's Slack user and from Eva's
 //   (who only relays what he confirmed), and only for the prompt that is on screen now: each prompt
 //   carries a ref, and an answer to an older one is refused. Permissions can be allowed once or
-//   denied, never "always allowed". Shipping is never accepted over Slack.
+//   denied, never "always allowed". A call auto mode blocked (a deploy, say) is a permission prompt
+//   too, answered by typing Michael's yes or no into the pane (ASC-104).
+// - **Shipping takes an explicit yes (ASC-104).** A ticket in review carries a ship ref tied to the
+//   commit Michael was shown. `[[ship #s…]]` ships it, through the same call as the board's `s`;
+//   no ref, an old ref (new commits since), or an agent still at work is refused. Eva relays it only
+//   after Michael says yes to shipping that ticket. Free text about shipping is never typed in.
 // - **Keep Eva in the picture (ASC-98).** Eva manages the agents, so she also hears when one starts,
 //   reaches a milestone (deploy or shipping started, `harness note`/`harness progress`), or has been
 //   busy a while without a word (a heartbeat every `progressMin`). These status posts mention her
@@ -160,7 +165,12 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
   }
   if (ask?.kind === "permission") {
     const { summary, code } = summarizeTool(String(ask.tool), ask.input, after.worktree);
-    return ev("permission", `needs permission to use ${ask.tool} and is blocked until someone approves`, [`${summary}${code ? `: ${clip(code, 200)}` : ""}`]);
+    const what = `${summary}${code ? `: ${clip(code, 200)}` : ""}`;
+    if (ask.blocked) {
+      const why = ask.reason ? [`Auto mode's reason: ${clip(String(ask.reason), 300)}`] : [];
+      return ev("permission", `was blocked by auto mode from using ${ask.tool} and needs Michael's OK to go ahead`, [what, ...why]);
+    }
+    return ev("permission", `needs permission to use ${ask.tool} and is blocked until someone approves`, [what]);
   }
   if (after.alert === AGENT_STOPPED_ALERT) return ev("waiting", "stopped and is waiting for Michael");
   return ev("attention", after.alert);
@@ -250,8 +260,25 @@ export function statusSnapshot(t: Ticket, lastWords: string | null, asked: boole
   if (links.length) lines.push(links.join(" · "));
   if (lastWords) lines.push(`Agent's latest message: "${clipEnds(lastWords, 600)}"`);
   if (asked) lines.push("Asked the agent for a fresh update; it will post here.");
+  const ship = shipRef(t);
+  if (ship) lines.push(shipLine(ship));
   return lines.join("\n");
 }
+
+// ---- shipping ----------------------------------------------------------------
+
+/**
+ * The ref that ships a ticket in review: it changes with every pushed commit, so Michael's yes
+ * covers exactly the version he was shown. Null while there is nothing to ship (not in review, or
+ * the agent is still working on feedback).
+ */
+export function shipRef(t: Ticket): string | null {
+  if (t.state !== "verifying" || t.busy || t.ask) return null;
+  return "s" + createHash("sha256").update(`${t.identifier}:${t.last_pushed_sha ?? ""}`).digest("hex").slice(0, 5);
+}
+
+const shipLine = (ref: string) =>
+  `To ship (rebase, CI, squash-merge), only after Michael explicitly says yes to shipping it, reply in this thread: \`[[ship #${ref}]]\`.`;
 
 /** What Eva's [[status]] types into a busy agent's pane. */
 export const STATUS_REQUEST =
@@ -317,7 +344,9 @@ export function ticketMessage({ ticket: t, events: all, lastWords, eva }: Ticket
   } else if (wake && events.every((e) => STATUS_ONLY.includes(e.kind))) {
     lines.push(`Status only: nothing needed from Michael. Now: ${phase(t)}.`);
   } else if (wake) {
-    lines.push("To send the agent a message, reply in this thread: `[[tell: your words]]`. Shipping is only approved at the desk.");
+    lines.push("To send the agent a message, reply in this thread: `[[tell: your words]]`.");
+    const ship = shipRef(t);
+    if (ship) lines.push(shipLine(ship));
   }
   return lines.join("\n");
 }
@@ -344,7 +373,7 @@ export type Directive =
   | { kind: "deny"; text?: string; ref?: string }
   | { kind: "tell"; text: string }
   | { kind: "status" }
-  | { kind: "ship" }
+  | { kind: "ship"; ref?: string }
   | { kind: "malformed"; token: string };
 
 /**
@@ -357,6 +386,7 @@ export type Directive =
  *   [[deny #p1a2b3: use pnpm]]    refuse it, optionally saying what to do instead
  *   [[tell: retry the CI fix]]    type a message into the agent's pane
  *   [[status]]                    where is it? (Agent Works answers, and asks a busy agent too)
+ *   [[ship #s1a2b3]]              ship the ticket in review, on Michael's explicit yes
  */
 export function parseDirectives(text: string): Directive[] {
   const out: Directive[] = [];
@@ -368,7 +398,10 @@ export function parseDirectives(text: string): Directive[] {
     const ref = a?.[2]?.toLowerCase();
     const words = a?.[3]?.trim() || undefined;
     const bad = () => out.push({ kind: "malformed", token: m[0] });
-    if (kind === "ship") out.push({ kind: "ship" });
+    if (kind === "ship") {
+      if (option !== undefined || words !== undefined || !a) bad();
+      else out.push({ kind: "ship", ref });
+    }
     else if (kind === "status") {
       if (rest) bad();
       else out.push({ kind: "status" });
@@ -392,7 +425,7 @@ export function parseDirectives(text: string): Directive[] {
   return out;
 }
 
-/** "ship it", "harness ship" … — never typed into a pane from Slack. */
+/** "ship it", "harness ship" … — never typed into a pane from Slack; shipping is [[ship #ref]]. */
 const SHIP_WORDS = /\bship\b|\bharness\s+ship\b|\bsquash-?merge\b/i;
 
 /** The permission-dialog option that allows this one call and nothing more. */
@@ -532,6 +565,8 @@ export interface AgentControls {
   answerQuestion: (id: string, answers: { option?: number; text?: string }[]) => Promise<{ ok: boolean; message: string }>;
   answerPermission: (id: string, option: number, message?: string) => Promise<{ ok: boolean; message: string }>;
   permissionChoices: (id: string) => Promise<{ n: number; label: string }[]>;
+  /** Queue the ticket to ship (rebase, CI, squash-merge): the board's `s`. */
+  ship: (id: string) => Promise<{ ok: boolean; message: string }>;
   sendMessage: (id: string, text: string) => Promise<{ ok: boolean; message: string }>;
   /** Whether the agent's tmux pane is alive (so a status request can reach it). */
   live: (id: string) => Promise<boolean>;
@@ -589,7 +624,15 @@ export class EvaInbox {
     for (const x of directives) {
       if (x.kind === "malformed") out.push({ ok: false, text: `Couldn't read ${x.token}. See the reply formats in the agent's message.` });
       if (x.kind === "status") out.push(await this.status(t, who));
-      if (x.kind === "ship") out.push({ ok: false, text: "Shipping isn't accepted over Slack. Michael ships at the desk: the board, `harness ship`, or telling the agent in its pane." });
+    }
+    const ships = directives.filter((x) => x.kind === "ship");
+    if (ships.length) {
+      if (ships.length > 1 || directives.some((x) => x.kind === "answer" || x.kind === "allow" || x.kind === "deny" || x.kind === "tell")) {
+        out.push({ ok: false, text: "Shipping goes in a reply of its own: just `[[ship #ref]]`. Nothing was done." });
+        return out;
+      }
+      out.push(await this.ship(t, who, ships[0] as Extract<Directive, { kind: "ship" }>));
+      return out;
     }
     if (answers.length && perms.length) {
       out.push({ ok: false, text: "A reply can answer a question or a permission prompt, not both." });
@@ -600,7 +643,8 @@ export class EvaInbox {
     for (const x of directives) {
       if (x.kind !== "tell") continue;
       if (SHIP_WORDS.test(x.text)) {
-        out.push({ ok: false, text: "Not sent: instructions about shipping aren't accepted over Slack. Michael ships at the desk." });
+        const ref = shipRef(t);
+        out.push({ ok: false, text: `Not sent: shipping isn't typed into the agent. Once Michael says yes, ship with ${ref ? `\`[[ship #${ref}]]\`` : "`[[ship #ref]]` when the ticket is in review"}.` });
         continue;
       }
       const r = await this.agent.sendMessage(t.identifier, `[slack · ${who === "Eva" ? "Eva, for Michael" : "Michael"}] ${x.text}`);
@@ -621,6 +665,22 @@ export class EvaInbox {
       asked = r.ok;
     }
     return { ok: true, text: statusSnapshot(this.d.ticket(t.identifier) ?? t, safe(() => this.d.lastWords(t)), asked) };
+  }
+
+  /** [[ship #ref]]: only with the ref of what is in review now, so an old yes can't ship newer commits. */
+  private async ship(t: Ticket, who: string, x: Extract<Directive, { kind: "ship" }>): Promise<{ ok: boolean; text: string }> {
+    const now = shipRef(t);
+    if (!now) {
+      const why = t.state === "verifying" ? "its agent is still working" : `it is ${phase(t)}`;
+      return { ok: false, text: `${t.identifier} can't ship now: ${why}. Nothing was done.` };
+    }
+    if (!x.ref) return { ok: false, text: `Shipping needs the ref, so it is always explicit: \`[[ship #${now}]]\`, after Michael says yes. Nothing was done.` };
+    if (x.ref !== now) {
+      return { ok: false, text: `That ship ref is for an earlier version; ${t.identifier} has new commits since. Check with Michael again; this version ships with \`[[ship #${now}]]\`. Nothing was done.` };
+    }
+    const r = await this.agent.ship(t.identifier);
+    if (!r.ok) return { ok: false, text: r.message };
+    return { ok: true, text: `Shipping ${t.identifier} for ${who}: rebase, CI, then squash-merge. Progress follows in this thread.` };
   }
 
   /** Null if the ref (or, without one, the prompt last posted) matches the prompt on screen now. */

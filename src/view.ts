@@ -83,7 +83,7 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     card = { kind: "question", questions: ask.questions };
   } else if (ask?.kind === "permission") {
     face = "alert";
-    status = permissionVerb(ask.tool);
+    status = ask.blocked ? `${permissionVerb(ask.tool)} (auto mode blocked it)` : permissionVerb(ask.tool);
     card = { kind: "permission", tool: ask.tool, input: ask.input, options: x.permissionOptions };
   } else if (t.alert === SESSION_DOWN_ALERT) {
     face = "alert";

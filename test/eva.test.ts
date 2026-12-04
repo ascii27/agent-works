@@ -20,7 +20,9 @@ import {
   parseDirectives,
   phase,
   progressEvent,
+  shipRef,
   splitText,
+  statusSnapshot,
   stillTrue,
   ticketMessage,
   type AgentControls,
@@ -51,6 +53,7 @@ function ticket(patch: Partial<Ticket> = {}): Ticket {
     pane_id: "%1",
     transcript_path: null,
     ask: null,
+    denied: null,
     slack_ts: null,
     slack_ask_ref: null,
     slack_posted_at: null,
@@ -167,7 +170,7 @@ test("parseDirectives: answers, permissions and messages; everything else is con
     { kind: "deny", text: undefined, ref: undefined },
   ]);
   assert.deepEqual(parseDirectives("[[tell: retry the CI fix\nthen stop]]"), [{ kind: "tell", text: "retry the CI fix\nthen stop" }]);
-  assert.deepEqual(parseDirectives("[[ship]]"), [{ kind: "ship" }]);
+  assert.deepEqual(parseDirectives("[[ship]]"), [{ kind: "ship", ref: undefined }]);
   assert.deepEqual(parseDirectives("hello [[brightness 15]] there"), []);
   assert.deepEqual(
     parseDirectives("[[answer]] [[answer 2: both]] [[allow 1]] [[tell]]").map((d) => d.kind),
@@ -227,6 +230,7 @@ function slack(opts: { channel?: string | null; token?: string } = {}) {
     answerPermission: async (id, o, msg) => (calls.push(`permission ${id} ${o}${msg ? ` ${msg}` : ""}`), { ok: true, message: "ok" }),
     permissionChoices: async () => screen,
     sendMessage: async (id, text) => (calls.push(`message ${id} ${text}`), { ok: true, message: "Sent." }),
+    ship: async (id) => (calls.push(`ship ${id}`), rows.set(id, { ...rows.get(id)!, state: "merge_queued" }), { ok: true, message: "Queued." }),
     live: async () => alive,
   };
   const inbox = new EvaInbox(deps, agent);
@@ -381,9 +385,9 @@ test("inbox: messages reach the pane labelled; shipping never does", async () =>
   await x.inbox.handle(x.reply("[[tell: ship it]]"));
   await x.inbox.handle(x.reply("[[ship]]"));
   await x.inbox.handle(x.reply("[[tell: run harness ship]]"));
-  assert.equal(x.calls.length, 1, "nothing about shipping is typed in");
-  assert.match(x.posts.at(-3)!.text, /✗ Not sent: instructions about shipping/);
-  assert.match(x.posts.at(-2)!.text, /✗ Shipping isn't accepted over Slack/);
+  assert.equal(x.calls.length, 1, "nothing about shipping is typed in, and nothing ships mid-work");
+  assert.match(x.posts.at(-3)!.text, /✗ Not sent: shipping isn't typed into the agent/);
+  assert.match(x.posts.at(-2)!.text, /✗ ASC-1 can't ship now/);
 
   // Slack's escaping is undone before text reaches the pane.
   await x.inbox.handle(x.reply("[[tell: use a &lt;div&gt; &amp; flex]]"));
@@ -624,4 +628,95 @@ test("notifier: posts the full last message before the ticket message that menti
   assert.equal(x.posts[1].thread, "100");
   assert.match(x.posts[2].text, /^<@UEVA> \*ASC-1\* stopped and is waiting/);
   assert.match(x.posts[2].text, /or leave it off\?"/);
+});
+
+// ---- ASC-104: blocked permissions and shipping through Eva -------------------
+
+const blocked = JSON.stringify({ kind: "permission", tool: "Bash", input: { command: "npm run deploy", description: "Deploy" }, at: 0, blocked: true, reason: "deploys to production" });
+
+test("classify: a call auto mode blocked is a permission prompt with a ref, not a plain wait", () => {
+  const after = ticket({ busy: 0, alert: "Auto mode blocked Bash; needs your OK", ask: blocked });
+  const e = classify(ticket(), after, 5)!;
+  assert.equal(e.kind, "permission");
+  assert.match(e.summary, /blocked by auto mode from using Bash and needs Michael's OK/);
+  assert.deepEqual(e.detail, ["Deploy: npm run deploy", "Auto mode's reason: deploys to production"]);
+  const msg = ticketMessage({ ticket: after, events: [e], lastWords: null, eva: "UEVA" });
+  assert.match(msg, new RegExp(`\\[\\[allow #${askRef(blocked)}\\]\\]`));
+  assert.ok(askRef(blocked)!.startsWith("p"));
+});
+
+test("inbox: Eva relays Michael's yes or no to a blocked call", async () => {
+  const x = await asked(blocked);
+  x.setScreen([{ n: 1, label: "Yes" }, { n: 2, label: "No" }]);
+  const ref = askRef(blocked)!;
+  await x.inbox.handle(x.reply(`[[allow #${ref}]]`, "UEVA"));
+  assert.deepEqual(x.calls, ["permission ASC-1 1"]);
+  await x.inbox.handle(x.reply(`[[deny #${ref}: wait for the board to be free]]`));
+  assert.equal(x.calls.at(-1), "permission ASC-1 2 wait for the board to be free");
+});
+
+test("shipRef: only in review with the agent idle, and new for every pushed commit", () => {
+  const review = ticket({ state: "verifying", busy: 0, last_pushed_sha: "abc" });
+  const ref = shipRef(review)!;
+  assert.match(ref, /^s[0-9a-f]{5}$/);
+  assert.equal(shipRef(review), ref);
+  assert.notEqual(shipRef({ ...review, last_pushed_sha: "def" }), ref);
+  assert.equal(shipRef({ ...review, busy: 1 }), null);
+  assert.equal(shipRef({ ...review, state: "working" }), null);
+  assert.equal(shipRef({ ...review, ask: blocked }), null);
+});
+
+test("ticketMessage: a review offers the ship directive with its ref", () => {
+  const before = ticket({ state: "publishing" });
+  const after = ticket({ state: "verifying", busy: 0, last_pushed_sha: "abc", pr_url: "https://gh/pr/1" });
+  const e = classify(before, after, 1)!;
+  assert.equal(e.kind, "review");
+  const msg = ticketMessage({ ticket: after, events: [e], lastWords: null, eva: "UEVA" });
+  assert.match(msg, new RegExp(`only after Michael explicitly says yes.*\\[\\[ship #${shipRef(after)}\\]\\]`));
+  assert.doesNotMatch(msg, /only approved at the desk/);
+  // Not offered while the agent is still at work.
+  assert.doesNotMatch(ticketMessage({ ticket: ticket({ alert: AGENT_STOPPED_ALERT }), events: [classify(ticket(), ticket({ alert: AGENT_STOPPED_ALERT }), 1)!], lastWords: null, eva: "UEVA" }), /\[\[ship/);
+});
+
+test("parseDirectives: [[ship]] takes a ref and nothing else", () => {
+  assert.deepEqual(parseDirectives("yes [[ship #S1a2b3]]"), [{ kind: "ship", ref: "s1a2b3" }]);
+  assert.deepEqual(parseDirectives("[[ship]]"), [{ kind: "ship", ref: undefined }]);
+  assert.equal(parseDirectives("[[ship 2 #s1]]")[0].kind, "malformed");
+  assert.equal(parseDirectives("[[ship #s1: now]]")[0].kind, "malformed");
+});
+
+test("inbox: [[ship #ref]] ships the reviewed version, and only that", async () => {
+  const x = slack();
+  const review = ticket({ state: "verifying", busy: 0, last_pushed_sha: "abc", pr_url: "https://gh/pr/1" });
+  x.change(ticket({ state: "publishing" }), review);
+  await x.n.flush();
+  const ref = shipRef(review)!;
+  assert.ok(x.posts.at(-1)!.text.includes(`[[ship #${ref}]]`));
+
+  // Someone else can't ship; no ref, a wrong ref, or mixing with other directives does nothing.
+  await x.inbox.handle(x.reply(`[[ship #${ref}]]`, "USTRANGER"));
+  await x.inbox.handle(x.reply("[[ship]]"));
+  assert.match(x.posts.at(-1)!.text, new RegExp(`✗ Shipping needs the ref.*\\[\\[ship #${ref}\\]\\]`));
+  await x.inbox.handle(x.reply(`[[ship #${ref}]] [[tell: thanks]]`));
+  assert.match(x.posts.at(-1)!.text, /in a reply of its own/);
+  // New commits since Michael was asked: the old yes doesn't cover them.
+  x.rows.set("ASC-1", { ...x.rows.get("ASC-1")!, last_pushed_sha: "def" });
+  await x.inbox.handle(x.reply(`[[ship #${ref}]]`, "UEVA"));
+  assert.match(x.posts.at(-1)!.text, /^<@UEVA> ✗ That ship ref is for an earlier version/);
+  assert.deepEqual(x.calls, []);
+
+  const now = shipRef(x.rows.get("ASC-1")!)!;
+  await x.inbox.handle(x.reply(`[[ship #${now}]]`, "UEVA"));
+  assert.deepEqual(x.calls, ["ship ASC-1"]);
+  assert.equal(x.posts.at(-1)!.text, "✓ Shipping ASC-1 for Eva: rebase, CI, then squash-merge. Progress follows in this thread.");
+  // Already shipping: a second yes does nothing.
+  await x.inbox.handle(x.reply(`[[ship #${now}]]`));
+  assert.match(x.posts.at(-1)!.text, /can't ship now: it is shipping/);
+  assert.equal(x.calls.length, 1);
+});
+
+test("statusSnapshot: a ticket in review says how to ship it", () => {
+  const t = ticket({ state: "verifying", busy: 0, last_pushed_sha: "abc" });
+  assert.match(statusSnapshot(t, null, false), new RegExp(`\\[\\[ship #${shipRef(t)}\\]\\]`));
+  assert.doesNotMatch(statusSnapshot(ticket(), null, false), /\[\[ship/);
 });
