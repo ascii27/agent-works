@@ -73,6 +73,54 @@ const clip = (s: string, n: number) => {
   return one.length > n ? one.slice(0, n - 1) + "…" : one;
 };
 
+/** The cut that clipEnds marks, so a reader can see text is missing. */
+export const CUT_MARK = " […] ";
+
+/**
+ * Like clip, but keeps the start and the end: an agent's closing question or "done" is at the end,
+ * so a head-only clip hides exactly what Eva decides on. Cuts at word boundaries where it can.
+ */
+export function clipEnds(s: string, n: number): string {
+  const one = s.replace(/\s+/g, " ").trim();
+  if (one.length <= n) return one;
+  const room = n - CUT_MARK.length;
+  const headLen = Math.floor(room / 3);
+  let head = one.slice(0, headLen);
+  const hs = head.lastIndexOf(" ");
+  if (hs > headLen * 0.7) head = head.slice(0, hs);
+  let tail = one.slice(one.length - (room - headLen));
+  const ts = tail.indexOf(" ");
+  if (ts >= 0 && ts < tail.length * 0.3) tail = tail.slice(ts + 1);
+  return head.trimEnd() + CUT_MARK + tail.trimStart();
+}
+
+/** How much of the agent's last message fits in a ticket message before the full text goes in its own replies. */
+export const LAST_WORDS_MAX = 900;
+/** One reply's worth of the full message; Slack truncates a message's text well above this. */
+const REPLY_MAX = 3500;
+
+/** Splits long text into pieces of at most max chars, preferring paragraph, then line, then word breaks. */
+export function splitText(s: string, max: number): string[] {
+  const out: string[] = [];
+  let rest = s.trim();
+  while (rest.length > max) {
+    const win = rest.slice(0, max + 1);
+    let at = -1;
+    for (const sep of ["\n\n", "\n", " "]) {
+      const i = win.lastIndexOf(sep);
+      if (i > max / 2) {
+        at = i;
+        break;
+      }
+    }
+    if (at < 0) at = max;
+    out.push(rest.slice(0, at).trimEnd());
+    rest = rest.slice(at).trimStart();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
 function parseAskJson(ask: string | null): any {
   if (!ask) return null;
   try {
@@ -200,7 +248,7 @@ export function statusSnapshot(t: Ticket, lastWords: string | null, asked: boole
   const lines = [`${t.identifier} is ${phase(t)}${t.note ? ` (${clip(t.note, 160)})` : ""}.`];
   const links = [t.pr_url && `PR ${t.pr_url}`, t.deploy_url && `deployed at ${t.deploy_url}`].filter(Boolean);
   if (links.length) lines.push(links.join(" · "));
-  if (lastWords) lines.push(`Agent's latest message: "${clip(lastWords, 400)}"`);
+  if (lastWords) lines.push(`Agent's latest message: "${clipEnds(lastWords, 600)}"`);
   if (asked) lines.push("Asked the agent for a fresh update; it will post here.");
   return lines.join("\n");
 }
@@ -257,8 +305,10 @@ export function ticketMessage({ ticket: t, events: all, lastWords, eva }: Ticket
     for (const d of e.detail) lines.push(escapeSlackText(d));
   }
   const kinds = new Set(events.map((e) => e.kind));
-  if (lastWords && (kinds.has("waiting") || kinds.has("review") || kinds.has("attention"))) {
-    lines.push(`Agent's last message: "${escapeSlackText(clip(lastWords, 600))}"`);
+  if (showsLastWords(events, lastWords)) {
+    const shown = clipEnds(lastWords!, LAST_WORDS_MAX);
+    lines.push(`Agent's last message: "${escapeSlackText(shown)}"`);
+    if (shown.includes(CUT_MARK)) lines.push("(Long message: the middle is cut above, marked […]. The full message is in the reply just before this one.)");
   }
   if (kinds.has("question") && ref?.startsWith("q")) {
     lines.push(`To answer, reply in this thread: \`[[answer N #${ref}]]\` to pick option N, or \`[[answer #${ref}: your words]]\`. One per question, in order.`);
@@ -270,6 +320,20 @@ export function ticketMessage({ ticket: t, events: all, lastWords, eva }: Ticket
     lines.push("To send the agent a message, reply in this thread: `[[tell: your words]]`. Shipping is only approved at the desk.");
   }
   return lines.join("\n");
+}
+
+function showsLastWords(events: EvaEvent[], lastWords: string | null): boolean {
+  return !!lastWords && events.some((e) => e.kind === "waiting" || e.kind === "review" || e.kind === "attention");
+}
+
+/**
+ * The agent's whole last message, as thread replies posted just before the ticket message, when
+ * that message would show it cut. Empty when it fits. Not a ticket event: no mention, no directive.
+ */
+export function fullLastWords({ ticket: t, events, lastWords }: TicketMessageInput): string[] {
+  if (!showsLastWords(events, lastWords) || !clipEnds(lastWords!, LAST_WORDS_MAX).includes(CUT_MARK)) return [];
+  const parts = splitText(lastWords!, REPLY_MAX);
+  return parts.map((p, i) => `Full last message from the ${t.identifier} agent${parts.length > 1 ? ` (${i + 1}/${parts.length})` : ""}:\n${escapeSlackText(p)}`);
 }
 
 // ---- what comes back from Slack --------------------------------------------
@@ -407,7 +471,7 @@ export class EvaNotifier {
       if (!heartbeatDue(t, now, cfg.progressMin) || this.pending.some((e) => e.ticket === t.identifier)) continue;
       const words = safe(() => this.d.lastWords(t));
       const mins = Math.round((now - (t.slack_posted_at ?? t.created_at)) / 60_000);
-      const detail = [t.note ? `Doing: ${clip(t.note, 160)}` : "", words ? `Agent's latest message: "${clip(words, 400)}"` : ""].filter(Boolean);
+      const detail = [t.note ? `Doing: ${clip(t.note, 160)}` : "", words ? `Agent's latest message: "${clipEnds(words, 600)}"` : ""].filter(Boolean);
       this.pending = addEvent(this.pending, progressEvent(t, `still working (no update for ${mins} min)`, detail, now));
       // Counts as posted now, so a slow Slack can't queue a second heartbeat.
       this.d.save(t.identifier, { slack_posted_at: now });
@@ -443,8 +507,10 @@ export class EvaNotifier {
         if (!t) continue;
         try {
           const thread = await threadFor(this.d, t);
-          const text = ticketMessage({ ticket: t, events: mine, lastWords: safe(() => this.d.lastWords(t)), eva: this.d.cfg().eva });
-          await this.d.post(text, thread);
+          const input = { ticket: t, events: mine, lastWords: safe(() => this.d.lastWords(t)), eva: this.d.cfg().eva };
+          // The full text goes first, so it is already in the thread when the mention wakes Eva.
+          for (const part of fullLastWords(input)) await this.d.post(part, thread);
+          await this.d.post(ticketMessage(input), thread);
           this.d.save(id, { slack_posted_at: this.d.now() });
           // The prompt Michael has now been shown; a directive without a ref may only answer this one.
           if (mine.some((e) => e.kind === "question" || e.kind === "permission")) this.d.save(id, { slack_ask_ref: askRef(t.ask) });

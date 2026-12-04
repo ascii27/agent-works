@@ -10,12 +10,17 @@ import {
   addEvent,
   allowOnceOption,
   askRef,
+  CUT_MARK,
+  LAST_WORDS_MAX,
   classify,
+  clipEnds,
   denyOption,
+  fullLastWords,
   heartbeatDue,
   parseDirectives,
   phase,
   progressEvent,
+  splitText,
   stillTrue,
   ticketMessage,
   type AgentControls,
@@ -560,4 +565,63 @@ test("inbox: [[status]] answers at once, and asks a busy agent for a fresh updat
     assert.match(y.posts.at(-1)!.text, /^✓ ASC-1 is /);
     assert.doesNotMatch(y.posts.at(-1)!.text, /Asked the agent/);
   }
+});
+
+// ---- ASC-105: the end of the agent's last message is never lost ----------
+
+const longWords = "Deployed the meal view to the wall board and checked it renders. " + "Lots of detail about the build. ".repeat(60) + "Should I also turn on the morning refresh, or leave it off?";
+
+test("clipEnds keeps the start and the end, marked", () => {
+  assert.equal(clipEnds("short  and\nsweet", 50), "short and sweet");
+  const c = clipEnds(longWords, LAST_WORDS_MAX);
+  assert.ok(c.length <= LAST_WORDS_MAX, `${c.length} chars`);
+  assert.ok(c.startsWith("Deployed the meal view"));
+  assert.ok(c.endsWith("Should I also turn on the morning refresh, or leave it off?"));
+  assert.ok(c.includes(CUT_MARK));
+});
+
+test("splitText splits at breaks, never over max, losing nothing", () => {
+  const text = Array.from({ length: 40 }, (_, i) => `Paragraph ${i} ` + "word ".repeat(30)).join("\n\n");
+  const parts = splitText(text, 500);
+  assert.ok(parts.length > 1);
+  for (const p of parts) assert.ok(p.length <= 500);
+  assert.equal(parts.join(" ").replace(/\s+/g, " "), text.replace(/\s+/g, " ").trim());
+  assert.deepEqual(splitText("x".repeat(12), 5), ["xxxxx", "xxxxx", "xx"]);
+});
+
+test("ticket message: a long last message shows its ending and points to the full text", () => {
+  const w = ticket({ alert: AGENT_STOPPED_ALERT });
+  const input = { ticket: w, events: [classify(ticket(), w, 1)!], lastWords: longWords, eva: "UEVA" };
+  const msg = ticketMessage(input);
+  assert.match(msg, /Agent's last message: "Deployed the meal view.* \[…\] .*or leave it off\?"/);
+  assert.match(msg, /full message is in the reply just before this one/);
+  const full = fullLastWords(input);
+  assert.equal(full.length, 1);
+  assert.match(full[0], /^Full last message from the ASC-1 agent:\n/);
+  assert.ok(full[0].includes(longWords.trim()));
+
+  // A short one is shown whole, with no extra reply.
+  const short = { ...input, lastWords: "Done, tests pass." };
+  assert.match(ticketMessage(short), /Agent's last message: "Done, tests pass\."$/m);
+  assert.doesNotMatch(ticketMessage(short), /full message/);
+  assert.deepEqual(fullLastWords(short), []);
+
+  // Very long: several numbered replies.
+  const huge = fullLastWords({ ...input, lastWords: "word ".repeat(2000) + "Ship it?" });
+  assert.ok(huge.length >= 3);
+  assert.match(huge[0], /\(1\/\d\):/);
+  assert.ok(huge.at(-1)!.endsWith("Ship it?"));
+});
+
+test("notifier: posts the full last message before the ticket message that mentions Eva", async () => {
+  const x = slack();
+  x.setWords(longWords);
+  x.change(ticket(), ticket({ alert: AGENT_STOPPED_ALERT }));
+  await x.n.flush();
+  assert.equal(x.posts.length, 3, "thread parent, full message, ticket message");
+  assert.match(x.posts[1].text, /^Full last message from the ASC-1 agent:/);
+  assert.doesNotMatch(x.posts[1].text, /<@UEVA>/);
+  assert.equal(x.posts[1].thread, "100");
+  assert.match(x.posts[2].text, /^<@UEVA> \*ASC-1\* stopped and is waiting/);
+  assert.match(x.posts[2].text, /or leave it off\?"/);
 });
