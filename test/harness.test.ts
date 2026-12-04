@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { normalizeConfig, type HarnessConfig } from "../src/config.ts";
 import { Store } from "../src/store.ts";
-import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT } from "../src/harness.ts";
+import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT, NO_DEPLOY_SECTION } from "../src/harness.ts";
 import { runCommand } from "../src/daemon.ts";
 import { hasDeploySection } from "../src/deploy.ts";
 import { viewTicket } from "../src/view.ts";
@@ -260,7 +260,10 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.equal(r.ok, true, r.message);
   // The agent called ready itself, so the deploy instructions come back in the reply.
   assert.match(r.message, /deploy slot.*CLAUDE\.md/s);
-  assert.match(r.message, /harness deployed <url>/);
+  assert.match(r.message, /harness deployed <url> "<result>"/);
+  assert.match(r.message, /harness no-deploy/);
+  assert.match(r.message, /confirm it landed/);
+  assert.match(r.message, /Don't offer to deploy/);
   let t = h.store.getTicket("TF-1")!;
   assert.equal(t.state, "deploying");
   assert.equal(t.pr_number, 101);
@@ -278,7 +281,13 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
 
   assert.equal((await h.deployed("TF-1", "not a url")).ok, false);
   r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
+  assert.equal(r.ok, false, "the deploy result is required");
+  assert.match(r.message, /result/);
+  assert.equal(h.store.getTicket("TF-1")!.state, "deploying");
+  r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
   assert.equal(r.ok, true, r.message);
+  assert.equal(h.store.getTicket("TF-1")!.deploy_result, "healthz ok, tree matches");
+  assert.ok(linear.comments_.some((c) => /healthz ok, tree matches/.test(c.body)), "the result goes on the ticket");
   assert.match(r.message, /ready to verify at https:\/\/tf-vm\.exe\.xyz\//);
   t = h.store.getTicket("TF-1")!;
   assert.equal(t.state, "verifying");
@@ -300,8 +309,8 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.equal(t.state, "deploying");
   assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
   const told = [...h.store.pendingNudges("TF-1").map((n) => n.text), ...tmuxF.pasted.map((p) => p.text)].join("\n");
-  assert.match(told, /\[harness\] You now hold this repo's deploy slot\. Deploy branch `tf-1-branch`/);
-  r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
+  assert.match(told, /\[harness\] You now hold this repo's deploy slot\. Deploy stage for branch `tf-1-branch`/);
+  r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
   assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
 
   // Ship (agent busy during the call, then Stop triggers merge).
@@ -334,12 +343,12 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
     agentCommit(id, `web/${id}.ts`, id);
   }
   await h.ready("TF-1");
-  await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
   const queued = await h.ready("TF-2");
   assert.match(queued.message, /TF-1 is currently deployed.*queued/s);
   assert.equal(h.store.getTicket("TF-2")!.state, "waiting_deploy");
   assert.equal(h.store.leaseHolder(repo), "TF-1");
-  assert.equal((await h.deployed("TF-2", "https://x/")).ok, false, "only the slot holder can report a deploy");
+  assert.equal((await h.deployed("TF-2", "https://x/ healthz ok, tree matches")).ok, false, "only the slot holder can report a deploy");
 
   await h.ship("TF-1");
   await h.onHook("TF-1", "Stop", {});
@@ -351,17 +360,24 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
   assert.equal(deploys.length, 0, "slot went to TF-2, so main isn't redeployed");
   const all = [...tmuxF.pasted.filter((p) => p.name === "TF-2").map((p) => p.text), ...h.store.pendingNudges("TF-2").map((n) => n.text)];
   assert.ok(all.some((t) => /TF-1 .*merged/.test(t)), JSON.stringify(all));
-  assert.ok(all.some((t) => /deploy slot\. Deploy branch `tf-2-branch`/.test(t)), JSON.stringify(all));
+  assert.ok(all.some((t) => /deploy slot\. Deploy stage for branch `tf-2-branch`/.test(t)), JSON.stringify(all));
 
-  // A failed deploy goes back to review with the reason.
+  // A failed deploy is flagged and stays in the deploy stage: it never passes on to review (ASC-107).
   await h.deployFailed("TF-2", "VM is out of disk");
-  const t2 = h.store.getTicket("TF-2")!;
-  assert.equal(t2.state, "verifying");
+  let t2 = h.store.getTicket("TF-2")!;
+  assert.equal(t2.state, "deploying");
+  assert.equal(t2.alert, "Deploy failed: VM is out of disk");
   assert.equal(t2.note, "deploy failed: VM is out of disk");
+  assert.ok(!linear.states.some((s) => s.id === "uuid-2" && s.key === "inReview"), "not In Review without a deploy");
+  // Once unblocked, the agent deploys and reports; the flag clears.
+  await h.deployed("TF-2", "https://tf-vm.exe.xyz/ healthz ok");
+  t2 = h.store.getTicket("TF-2")!;
+  assert.equal(t2.state, "verifying");
+  assert.equal(t2.alert, null);
 
   // `harness deploy` from inside the agent's pane answers with the instructions directly.
   const r = await runCommand(h, "deploy", "TF-2", [], true);
-  assert.match(r.message, /Deploy branch `tf-2-branch`/);
+  assert.match(r.message, /Deploy stage for branch `tf-2-branch`/);
   assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
 });
 
@@ -387,7 +403,7 @@ test("CI failure returns ticket to verifying and nudges the agent", async () => 
   await h.pollOnce();
   agentCommit("TF-1", "a.ts", "a");
   await h.ready("TF-1");
-  await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
   assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
   checks = { status: "fail", summary: "- test: link" };
   await h.ship("TF-1");
@@ -443,6 +459,56 @@ test("repo without a Deploy section in CLAUDE.md skips deploy; YAML config parse
   assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
   assert.equal(deploys.length, 0);
   assert.equal(h.store.leaseHolder(repo), null);
+  // Not silent: the review post will say nothing was deployed and why.
+  assert.equal(h.store.getTicket("TF-1")!.deploy_result, NO_DEPLOY_SECTION);
+});
+
+test("deploy stage: the agent can say no deploy is needed, and new commits go through the stage again (ASC-107)", async () => {
+  cfg.maxConcurrentAgents = 3;
+  linear.issues.push(issue(1, "one"), issue(2, "two"), issue(3, "three"));
+  await h.pollOnce();
+  for (const id of ["TF-1", "TF-2", "TF-3"]) agentCommit(id, `${id}.md`, id);
+  assert.equal((await h.noDeploy("TF-1", "docs only")).ok, false, "only in the deploy stage");
+
+  await h.ready("TF-1");
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok");
+  await h.ready("TF-2");
+  const queued = await h.ready("TF-3");
+  assert.match(queued.message, /harness no-deploy/, "a queued agent is told it can skip the wait");
+  assert.equal(h.store.getTicket("TF-3")!.state, "waiting_deploy");
+
+  // Queued and needs no deploy: straight to review, out of the queue, with the reason on the ticket.
+  assert.equal((await h.noDeploy("TF-3", "")).ok, false, "the reason is required");
+  const r = await h.noDeploy("TF-3", "CLAUDE.md: docs-only changes need no deploy");
+  assert.equal(r.ok, true, r.message);
+  let t3 = h.store.getTicket("TF-3")!;
+  assert.equal(t3.state, "verifying");
+  assert.equal(t3.deploy_result, "No deploy needed: CLAUDE.md: docs-only changes need no deploy");
+  assert.ok(linear.states.some((s) => s.id === "uuid-3" && s.key === "inReview"));
+  assert.ok(linear.comments_.some((c) => c.id === "uuid-3" && /No deploy needed: CLAUDE\.md: docs-only/.test(c.body)));
+  assert.equal(h.store.leaseHolder(repo), "TF-1");
+
+  // The slot holder ships; TF-2 gets the slot, decides it needs no deploy, and the slot is freed without a main redeploy.
+  await h.ship("TF-1");
+  await h.onHook("TF-1", "Stop", {});
+  await h.processMergeQueue(repo);
+  await settle();
+  assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
+  await h.noDeploy("TF-2", "only tests changed");
+  await settle();
+  assert.equal(h.store.getTicket("TF-2")!.state, "verifying");
+  assert.equal(h.store.leaseHolder(repo), null);
+  assert.equal(deploys.length, 0, "nothing of TF-2 was live, so main needs no redeploy");
+
+  // Feedback on TF-3 brings new commits: they go through the deploy stage again, not straight back to review.
+  await h.onHook("TF-3", "UserPromptSubmit", {});
+  agentCommit("TF-3", "web.ts", "now it runs");
+  await h.onHook("TF-3", "Stop", {});
+  await settle();
+  t3 = h.store.getTicket("TF-3")!;
+  assert.equal(t3.state, "deploying");
+  assert.equal(t3.deploy_result, null, "the old result doesn't carry over");
+  assert.equal(h.store.leaseHolder(repo), "TF-3");
 });
 
 test("grid tiles live agent panes; panes are tracked by id", async () => {
@@ -771,11 +837,12 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     agentCommit("TF-1", "a.txt", "a");
     assert.equal((await h.ready("TF-1")).ok, true);
     await settle();
-    assert.equal((await h.deployed("TF-1", "https://tf-vm.exe.xyz/")).ok, true);
+    assert.equal((await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches")).ok, true);
     await settle();
     await h.eva.flush();
     assert.equal(slackPosts.at(-1)!.thread, thread);
     assert.match(slackPosts.at(-1)!.text, /^<@UEVA> \*TF-1\* ready for Michael to verify — deployed at https:\/\/tf-vm\.exe\.xyz\//);
+    assert.match(slackPosts.at(-1)!.text, /Deploy: healthz ok, tree matches/, "the deploy result is in the review post (ASC-107)");
   } finally {
     delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
   }

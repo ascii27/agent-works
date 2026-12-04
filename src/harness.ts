@@ -56,7 +56,10 @@ export interface Snapshot {
 }
 
 export { AGENT_STOPPED_ALERT };
-export const DEPLOY_UNREPORTED_ALERT = "Stopped without reporting the deploy (harness deployed <url>)";
+export const DEPLOY_UNREPORTED_ALERT = "Stopped without reporting the deploy (harness deployed / no-deploy / deploy-failed)";
+export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
+/** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
+export const NO_DEPLOY_SECTION = "Not deployed: this repo's CLAUDE.md has no Deploy section, so there is nothing to deploy. Verify from the PR or locally.";
 export const SESSION_DOWN_ALERT = "Claude session is not running (r to restart)";
 
 export interface AskQuestion {
@@ -154,6 +157,13 @@ function tail(file: string, lines = 40): string {
   } catch {
     return "";
   }
+}
+
+/** `harness deployed <url> "<result>"`: the URL, then what the deploy checks showed. */
+export function parseDeployed(text: string): { url: string; result: string } | null {
+  const m = text.trim().match(/^(\S+)\s+([\s\S]*\S)$/);
+  const url = m && parseDeployUrl(m[1]);
+  return url ? { url, result: m![2].trim() } : null;
 }
 
 /** A deploy URL the agent reports must be a plain http(s) URL. */
@@ -432,6 +442,7 @@ export class Harness {
       pr_url: null,
       last_deployed_sha: null,
       deploy_url: null,
+      deploy_result: null,
       pane_id: null,
       transcript_path: null,
       ask: null,
@@ -638,6 +649,9 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     // Mid-deploy commits are the agent fixing its own deploy; it reports when that's done.
     if (this.store.leaseHolder(t.repo) === id && t.state !== "deploying" && head !== t.last_deployed_sha) {
       void this.deployTicket(id);
+    } else if (this.store.leaseHolder(t.repo) !== id && t.state === "verifying" && t.ready && hasDeployInstructions(t.worktree)) {
+      // Not holding the slot (no deploy was needed, or it was taken): the new commits go through the deploy stage again.
+      void this.requestDeploy(id);
     }
   }
 
@@ -721,10 +735,11 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
           const msg = await this.requestDeploy(id, true);
           return {
             ok: true,
-            message: `Pushed. Draft PR: ${pr.url}\n${msg}\nDon't tell the user it's ready to review until it's deployed and you've run \`harness deployed <url>\`.`,
+            message: `Pushed. Draft PR: ${pr.url}\n${msg}\nDon't tell the user it's ready to review, or offer to deploy, until \`harness deployed\` or \`harness no-deploy\` has succeeded.`,
           };
         }
-        this.set(id, { state: "verifying" });
+        // Not silent (ASC-102/107): the review post says why nothing was deployed.
+        this.set(id, { state: "verifying", deploy_result: NO_DEPLOY_SECTION });
         return { ok: true, message: `Pushed. Draft PR: ${pr.url}\nThe user will now verify. Stop and wait for feedback.` };
       } catch (e) {
         this.set(id, { state: prevState === "publishing" ? "working" : prevState, note: `publish failed` });
@@ -761,7 +776,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       return "This branch holds the deploy slot. The harness will message you with deploy instructions shortly.";
     }
     this.set(id, { state: "waiting_deploy", queued_at: Date.now(), note: `waiting to deploy (${holder} is deployed)` });
-    return `${holder} is currently deployed for verification; queued. The harness will message you when it's this branch's turn to deploy, or the user takes the slot.`;
+    return `${holder} is currently deployed for verification; queued. The harness will message you when it's this branch's turn to deploy, or the user takes the slot. If this repo's CLAUDE.md says this change needs no deploy, run \`harness no-deploy "<why>"\` now instead of waiting.`;
   }
 
   async takeDeploy(id: string): Promise<CmdResult> {
@@ -788,7 +803,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       if (!hasDeployInstructions(t.worktree)) return { ok: false, message: "This repo's CLAUDE.md has no Deploy section, so there is nothing to deploy." };
       if (this.store.leaseHolder(t.repo) !== id) return { ok: false, message: `${id} does not hold the deploy slot.` };
       const head = await this.git.head(t.worktree);
-      this.set(id, { state: "deploying", queued_at: null, note: `deploying ${head.slice(0, 7)}` });
+      this.set(id, { state: "deploying", queued_at: null, deploy_result: null, note: `deploying ${head.slice(0, 7)}` });
       this.store.log(id, "deploy-requested", head.slice(0, 7));
       const text = deployInstructions(t.branch, head);
       if (opts.reply) return { ok: true, message: text };
@@ -798,21 +813,27 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     });
   }
 
-  /** The agent reports its deploy is live. */
-  async deployed(id: string, urlArg: string): Promise<CmdResult> {
+  /** The agent reports its deploy is live, with what its checks showed (that goes in the review post). */
+  async deployed(id: string, args: string): Promise<CmdResult> {
     const t = this.ticket(id);
     const holder = this.store.leaseHolder(t.repo);
     if (holder !== id) {
       return { ok: false, message: `This branch doesn't hold the deploy slot (${holder ?? "nobody"} does). Stop; the harness will tell you when it's your turn.` };
     }
-    const url = parseDeployUrl(urlArg);
-    if (!url) return { ok: false, message: "Usage: harness deployed <url>, the http(s) URL where the user should try the change." };
+    const parsed = parseDeployed(args);
+    if (!parsed) {
+      return {
+        ok: false,
+        message: `Usage: harness deployed <url> "<result>": the http(s) URL where the user should try the change, then one or two lines on what the deploy checks and the "confirm it landed" steps showed. Run those checks first if you haven't.`,
+      };
+    }
+    const { url, result } = parsed;
     const head = await this.git.head(t.worktree);
     const firstDeploy = !t.last_deployed_sha;
     const state: TicketState = t.state === "deploying" || t.state === "working" ? "verifying" : t.state;
-    this.set(id, { state, last_deployed_sha: head, deploy_url: url, note: `deployed ${head.slice(0, 7)} → ${url}` });
-    this.store.log(id, "deployed", url);
-    await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Deployed \`${head.slice(0, 7)}\` for verification: ${url}`));
+    this.set(id, { state, alert: null, last_deployed_sha: head, deploy_url: url, deploy_result: result, note: `deployed ${head.slice(0, 7)} → ${url}` });
+    this.store.log(id, "deployed", `${url} ${result}`);
+    await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Deployed \`${head.slice(0, 7)}\` for verification: ${url}\n\n${result}`));
     if (firstDeploy) await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
     return {
       ok: true,
@@ -820,18 +841,42 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     };
   }
 
-  /** The agent reports it couldn't deploy. */
+  /**
+   * The agent reports it couldn't deploy. The ticket stays in the deploy stage, flagged, rather than going on to
+   * review as if it were done (ASC-107): a failed deploy must never look like a finished one.
+   */
   async deployFailed(id: string, reason: string): Promise<CmdResult> {
     const t = this.ticket(id);
     const why = reason.trim() || "no reason given";
-    const state: TicketState = t.state === "deploying" ? "verifying" : t.state;
-    this.set(id, { state, note: `deploy failed: ${why}` });
+    this.set(id, { alert: `${DEPLOY_FAILED_PREFIX}${why}`, deploy_result: `Deploy failed: ${why}`, note: `deploy failed: ${why}` });
     this.store.log(id, "deploy-failed", why);
-    return { ok: true, message: "Recorded. Tell the user what went wrong and what they can do about it, then wait." };
+    await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Deploy failed, so this is not ready to review yet: ${why}`));
+    return {
+      ok: true,
+      message: `Recorded and flagged; the ticket stays in the deploy stage. Tell the user in a few lines what blocked the deploy and exactly what's needed to unblock it, then stop. Once it's unblocked, deploy and run \`harness deployed <url> "<result>"\`.`,
+    };
+  }
+
+  /** The agent decided, from the repo's CLAUDE.md, that this change needs no deploy. */
+  async noDeploy(id: string, reason: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    const why = reason.trim();
+    if (!why) return { ok: false, message: 'Usage: harness no-deploy "<why>": which rule in CLAUDE.md says this change needs no deploy.' };
+    if (!["deploying", "waiting_deploy"].includes(t.state)) {
+      return { ok: false, message: `${id} isn't in the deploy stage (it is ${t.state}); nothing to skip.` };
+    }
+    const holds = this.store.leaseHolder(t.repo) === id;
+    this.set(id, { state: "verifying", alert: null, queued_at: null, deploy_result: `No deploy needed: ${why}`, note: "no deploy needed" });
+    this.store.log(id, "no-deploy", why);
+    await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 No deploy needed: ${why}`));
+    if (!t.last_deployed_sha) await this.linearSafe("set In Review", id, () => this.linear.setState(t.linear_id, t.team_id, "inReview"));
+    // Nothing of this branch is live, so the slot goes to whoever is next, and the base branch needs no redeploy.
+    if (holds && !t.last_deployed_sha) await this.releaseDeploy(t.repo, { redeployBase: false });
+    return { ok: true, message: "Recorded: no deploy needed. Now tell the user in one or two lines that it's ready to review, what to check, and why nothing was deployed." };
   }
 
   /** Free the repo's deploy slot: hand it to the next queued ticket, else redeploy the base branch. */
-  async releaseDeploy(repo: string): Promise<void> {
+  async releaseDeploy(repo: string, opts: { redeployBase?: boolean } = {}): Promise<void> {
     this.store.setLease(repo, null);
     const next = this.store
       .activeTickets()
@@ -842,6 +887,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       void this.deployTicket(next.identifier);
       return;
     }
+    if (opts.redeployBase === false) return;
     const project = this.cfg.projects.find((p) => p.repo === repo);
     if (!project) return;
     this.baseDeploys.add(repo);
