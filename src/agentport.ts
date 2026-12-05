@@ -5,6 +5,14 @@ import { readBody, runCommand, send } from "./daemon.ts";
 /** The only `harness` commands an agent may run. Shipping, deploys of other branches, abandon and the rest are Michael's. */
 export const AGENT_COMMANDS = ["ready", "deployed", "deploy-failed", "no-deploy", "note", "progress", "status", "siblings"] as const;
 
+/**
+ * What the agent port accepts. On the dev VM (remote) only AGENT_COMMANDS. In Mac mode agents also keep
+ * `ship` (on the user's "ship it" in the pane) and `deploy` (a redeploy the user asks for), as before the agent port.
+ */
+export function agentCommands(remote: boolean): readonly string[] {
+  return remote ? AGENT_COMMANDS : [...AGENT_COMMANDS, "ship", "deploy"];
+}
+
 /** Agent hook payloads are clipped by bin/harness-hook.mjs; anything near this is not one of ours. */
 const MAX_BODY = 4 * 1024 * 1024;
 
@@ -31,7 +39,7 @@ export function agentHandler(h: Harness): (req: IncomingMessage, res: ServerResp
       if (req.method === "POST" && path === "/cmd") {
         const body = await readBody(req, MAX_BODY);
         const cmd = String(body.cmd ?? "");
-        if (!(AGENT_COMMANDS as readonly string[]).includes(cmd)) return forbidden(res);
+        if (!agentCommands(h.cfg.dev !== null).includes(cmd)) return forbidden(res);
         const ticket = typeof body.ticket === "string" ? body.ticket : "";
         if (!h.store.activeTickets().some((t) => t.identifier === ticket)) return forbidden(res, `not an active ticket: ${ticket || "(none)"}`);
         const args = Array.isArray(body.args) ? body.args.map(String) : [];
@@ -44,17 +52,35 @@ export function agentHandler(h: Harness): (req: IncomingMessage, res: ServerResp
   };
 }
 
+/** One replay at a time per harness, so a flapping tunnel can't replay the same file twice. */
+const replays = new WeakMap<Harness, Promise<void>>();
+
 /**
  * Replays hook events the agent machine spooled while the daemon was unreachable, in order, once.
  * Runs each time the tunnel comes up. Works on any Host (the dev VM over SSH, or this machine).
  */
-export async function replayRemoteSpool(h: Harness): Promise<void> {
+export function replayRemoteSpool(h: Harness): Promise<void> {
+  const next = (replays.get(h) ?? Promise.resolve()).catch(() => {}).then(() => replayOnce(h));
+  replays.set(h, next);
+  return next;
+}
+
+async function replayOnce(h: Harness): Promise<void> {
   const spool = `${h.host.paths.harnessHome}/spool/events.jsonl`;
   const tmp = spool + ".replaying";
-  if (!(await h.host.exists(spool))) return;
-  // mv is atomic: hooks that fire during the replay start a new spool instead of being lost.
-  await h.host.run("mv", ["-f", spool, tmp]);
-  const lines = ((await h.host.readFile(tmp)) ?? "").split("\n").filter(Boolean);
+  // A replay that failed after its mv left this behind; its events come before anything in the spool now.
+  let n = (await h.host.exists(tmp)) ? await replayFile(h, tmp) : 0;
+  if (await h.host.exists(spool)) {
+    // mv is atomic: hooks that fire during the replay start a new spool instead of being lost.
+    await h.host.run("mv", ["-f", spool, tmp]);
+    n += await replayFile(h, tmp);
+  }
+  if (n) h.store.log(null, "spool-replayed", `${n} event(s) from ${h.host.name}`);
+}
+
+/** Replays one file and removes it. If reading fails it stays, for the next replay. */
+async function replayFile(h: Harness, file: string): Promise<number> {
+  const lines = ((await h.host.readFile(file)) ?? "").split("\n").filter(Boolean);
   for (const line of lines) {
     try {
       const ev = JSON.parse(line);
@@ -63,6 +89,6 @@ export async function replayRemoteSpool(h: Harness): Promise<void> {
       /* ignore malformed */
     }
   }
-  await h.host.rm(tmp);
-  if (lines.length) h.store.log(null, "spool-replayed", `${lines.length} event(s) from ${h.host.name}`);
+  await h.host.rm(file);
+  return lines.length;
 }

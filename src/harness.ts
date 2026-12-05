@@ -513,7 +513,7 @@ export class Harness {
       const hasDeploy = mds.some(hasDeploySection);
       this.store.updateTicket(id, { deployable: hasDeploy ? 1 : 0 });
       const comments = await this.linear.comments(issue.id).catch(() => []);
-      await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy }), mds);
+      await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null }), mds);
       await this.launchWindow(t, false);
       this.set(id, { state: "working", note: null });
       await this.linearSafe("set In Progress", id, () => this.linear.setState(issue.id, issue.teamId, "inProgress"));

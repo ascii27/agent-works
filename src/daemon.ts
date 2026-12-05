@@ -215,7 +215,7 @@ function listen(server: Server, port: number, addr: string): Promise<void> {
 }
 
 /** A request from this machine's own tools: over loopback, addressed to the loopback board (not the public host). */
-function fromThisMachine(req: IncomingMessage, port: number): boolean {
+export function fromThisMachine(req: IncomingMessage, port: number): boolean {
   const a = req.socket.remoteAddress ?? "";
   const loopback = a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
   return loopback && sameOrigin(req, port, null);

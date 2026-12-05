@@ -5,16 +5,18 @@ import { createServer, request, type Server } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentHandler, replayRemoteSpool, AGENT_COMMANDS } from "../src/agentport.ts";
+import { agentHandler, agentCommands, replayRemoteSpool, AGENT_COMMANDS } from "../src/agentport.ts";
+import { fromThisMachine } from "../src/daemon.ts";
+import { buildBrief } from "../src/brief.ts";
 import { superviseTunnel } from "../src/tunnel.ts";
 import { sameOrigin, webUrl } from "../src/web.ts";
 import { localHost } from "../src/host.ts";
 
 /** Just enough Harness for the agent port: one active ticket, and a record of what reached it. */
-function fakeHarness() {
+function fakeHarness(dev: object | null = { ssh: "aw-dev.exe.xyz", userHome: "/home/exedev", node: "node" }) {
   const calls: string[] = [];
   const h = {
-    cfg: { agentPort: 0 },
+    cfg: { agentPort: 0, dev },
     host: localHost,
     store: { activeTickets: () => [{ identifier: "TF-1" }], getTicket: () => undefined, log() {} },
     async onHook(ticket: string, event: string) {
@@ -64,6 +66,63 @@ function call(port: number, method: string, path: string, body?: unknown, header
 
 test("agent port serves only the agent commands", () => {
   assert.deepEqual([...AGENT_COMMANDS], ["ready", "deployed", "deploy-failed", "no-deploy", "note", "progress", "status", "siblings"]);
+});
+
+test("Mac mode agents keep ship and deploy; on the dev VM they are refused", async () => {
+  assert.deepEqual(agentCommands(true), AGENT_COMMANDS);
+  assert.deepEqual([...agentCommands(false)].sort(), [...AGENT_COMMANDS, "ship", "deploy"].sort());
+
+  const mac = fakeHarness(null);
+  const m = await listen(mac.h);
+  try {
+    assert.deepEqual((await call(m.port, "POST", "/cmd", { cmd: "ship", ticket: "TF-1", args: [] })).body, { ok: true, message: "shipped" });
+    assert.deepEqual((await call(m.port, "POST", "/cmd", { cmd: "deploy", ticket: "TF-1", args: [] })).body, { ok: true, message: "deployed" });
+    assert.equal((await call(m.port, "POST", "/cmd", { cmd: "abandon", ticket: "TF-1", args: [] })).code, 403);
+    assert.deepEqual(mac.calls, ["ship TF-1", "deploy TF-1"]);
+  } finally {
+    m.server.close();
+  }
+
+  const dev = fakeHarness();
+  const d = await listen(dev.h);
+  try {
+    assert.equal((await call(d.port, "POST", "/cmd", { cmd: "ship", ticket: "TF-1", args: [] })).code, 403);
+    assert.equal((await call(d.port, "POST", "/cmd", { cmd: "deploy", ticket: "TF-1", args: [] })).code, 403);
+    assert.deepEqual(dev.calls, []);
+  } finally {
+    d.server.close();
+  }
+});
+
+test("the brief on the dev VM never tells the agent to ship or ask for a deploy", () => {
+  const a: any = {
+    ticket: { identifier: "TF-1", branch: "b", worktree: "/w" },
+    issue: { identifier: "TF-1", title: "t", url: "u", description: "d" },
+    comments: [],
+    project: { repo: "/r", linearProject: "P", baseBranch: "main" },
+    siblings: [],
+  };
+  for (const hasDeploy of [true, false]) {
+    const remote = buildBrief({ ...a, hasDeploy, remote: true });
+    assert.doesNotMatch(remote, /harness ship|harness deploy`/);
+    assert.match(remote, /Shipping is Michael's alone/);
+    assert.match(remote, /ship button on the Agent Works board/);
+    const mac = buildBrief({ ...a, hasDeploy, remote: false });
+    assert.match(mac, /Run `harness ship` \*\*only\*\* when the user explicitly tells you/);
+    assert.equal(/`harness deploy` — ask for the deploy slot/.test(mac), hasDeploy);
+  }
+  assert.match(buildBrief({ ...a, hasDeploy: true, remote: true }), /To redeploy when the user asks: commit the change/);
+});
+
+test("keyless board routes: only this machine's own tools", () => {
+  const req = (remoteAddress: string, host: string) => ({ socket: { remoteAddress }, headers: { host } }) as any;
+  assert.equal(fromThisMachine(req("203.0.113.9", "127.0.0.1:7878"), 7878), false);
+  assert.equal(fromThisMachine(req("127.0.0.1", "aw-control.exe.xyz"), 7878), false);
+  assert.equal(fromThisMachine(req("127.0.0.1", "127.0.0.1:7878"), 7878), true);
+  assert.equal(fromThisMachine(req("127.0.0.1", "localhost:7878"), 7878), true);
+  assert.equal(fromThisMachine(req("::1", "127.0.0.1:7878"), 7878), true);
+  assert.equal(fromThisMachine(req("::ffff:127.0.0.1", "localhost:7878"), 7878), true);
+  assert.equal(fromThisMachine(req("::ffff:10.0.0.5", "127.0.0.1:7878"), 7878), false);
 });
 
 test("agent port: only agent commands on an active ticket, and hooks", async () => {
@@ -132,6 +191,56 @@ test("replayRemoteSpool replays the agent machine's spool in order, once", async
 
   await replayRemoteSpool(h as any);
   assert.equal(calls.length, 2);
+});
+
+function spoolSetup() {
+  const dir = mkdtempSync(join(tmpdir(), "spool-"));
+  const { h, calls } = fakeHarness();
+  (h as any).host = { ...localHost, paths: { ...localHost.paths, harnessHome: dir } };
+  mkdirSync(join(dir, "spool"));
+  const spool = join(dir, "spool", "events.jsonl");
+  const ev = (event: string) => JSON.stringify({ ticket: "TF-1", event, payload: {} }) + "\n";
+  return { h, calls, spool, ev };
+}
+
+test("replayRemoteSpool: a leftover .replaying goes first, then the current spool", async () => {
+  const { h, calls, spool, ev } = spoolSetup();
+  writeFileSync(spool + ".replaying", ev("A") + ev("B"));
+  writeFileSync(spool, ev("C"));
+  await replayRemoteSpool(h as any);
+  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B", "hook TF-1 C"]);
+  assert.equal(existsSync(spool), false);
+  assert.equal(existsSync(spool + ".replaying"), false);
+});
+
+test("replayRemoteSpool: a failed read keeps the file, and the next run replays it exactly once", async () => {
+  const { h, calls, spool, ev } = spoolSetup();
+  let fail = true;
+  const host = (h as any).host;
+  (h as any).host = {
+    ...host,
+    async readFile(p: string) {
+      if (fail) throw new Error("ssh dropped");
+      return localHost.readFile(p);
+    },
+  };
+  writeFileSync(spool, ev("A") + ev("B"));
+  await assert.rejects(replayRemoteSpool(h as any), /ssh dropped/);
+  assert.deepEqual(calls, []);
+  assert.equal(existsSync(spool + ".replaying"), true);
+
+  fail = false;
+  writeFileSync(spool, ev("C"));
+  await replayRemoteSpool(h as any);
+  await replayRemoteSpool(h as any);
+  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B", "hook TF-1 C"]);
+});
+
+test("replayRemoteSpool: overlapping calls replay each event once", async () => {
+  const { h, calls, spool, ev } = spoolSetup();
+  writeFileSync(spool, ev("A") + ev("B"));
+  await Promise.all([replayRemoteSpool(h as any), replayRemoteSpool(h as any), replayRemoteSpool(h as any)]);
+  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B"]);
 });
 
 class FakeChild extends EventEmitter {
