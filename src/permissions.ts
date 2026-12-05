@@ -1,7 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { CLAUDE_MD_PATHS } from "./deploy.ts";
-
 // Pre-approved commands for a ticket's session (ASC-109). Auto mode's classifier blocked a repo's own
 // documented deploy (`npm run deploy`) as destructive, and the agent stopped and waited for Michael.
 // The repo's CLAUDE.md is Michael's word on how to deploy and check it, so the commands it documents for
@@ -15,7 +11,7 @@ import { CLAUDE_MD_PATHS } from "./deploy.ts";
 // commands that are destructive by any reading (rm -rf, force pushes, hard resets, sudo) never count.
 
 /** harness subcommands an agent runs on its own. `ship` and `deploy` stay out: they need Michael. */
-export const HARNESS_ALLOW = ["ready", "deployed", "deploy-failed", "note", "progress", "status", "siblings"].map((c) => `Bash(harness ${c}:*)`);
+export const HARNESS_ALLOW = ["ready", "deployed", "deploy-failed", "no-deploy", "note", "progress", "status", "siblings"].map((c) => `Bash(harness ${c}:*)`);
 
 const CHECK = /\b(test|tests|typecheck|type-check|tsc|lint|check|pytest|vitest|jest)\b/;
 const NEGATED = /\b(never|don'?t|do not|avoid|must not)\b/i;
@@ -111,14 +107,7 @@ export function allowRules(commands: string[]): string[] {
   return commands.map((c) => `Bash(${c}:*)`);
 }
 
-/** The session's pre-approved commands for the checkout at `dir`: harness's own, plus what CLAUDE.md documents. */
-export function sessionAllowRules(dir: string): string[] {
-  const cmds: string[] = [];
-  for (const p of CLAUDE_MD_PATHS) {
-    const f = join(dir, p);
-    try {
-      if (existsSync(f)) cmds.push(...documentedCommands(readFileSync(f, "utf8")));
-    } catch {}
-  }
-  return [...new Set([...HARNESS_ALLOW, ...allowRules(cmds)])];
+/** The session's pre-approved commands: harness's own, plus what the checkout's CLAUDE.md files (their contents) document. */
+export function sessionAllowRules(claudeMds: string[]): string[] {
+  return [...new Set([...HARNESS_ALLOW, ...allowRules(claudeMds.flatMap(documentedCommands))])];
 }

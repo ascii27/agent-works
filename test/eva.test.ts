@@ -60,6 +60,7 @@ function ticket(patch: Partial<Ticket> = {}): Ticket {
     slack_posted_at: null,
     last_pushed_sha: null,
     touched: "[]",
+    deployable: 0,
     desc_hash: null,
     note: null,
     queued_at: null,

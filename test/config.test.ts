@@ -1,0 +1,39 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { normalizeConfig, HARNESS_HOME } from "../src/config.ts";
+
+const projects = { P: { repo: "~/dev/x" } };
+
+test("no dev block: local mode, agentPort follows port", () => {
+  const c = normalizeConfig({ projects });
+  assert.equal(c.dev, null);
+  assert.equal(c.agentPort, 7879);
+  assert.equal(c.publicHost, null);
+  assert.equal(c.projects[0].repo, join(homedir(), "dev/x"));
+  assert.equal(c.worktreeRoot, join(HARNESS_HOME, "worktrees"));
+  assert.equal(normalizeConfig({ projects, port: 9000 }).agentPort, 9001);
+  assert.equal(normalizeConfig({ projects, agentPort: 9100 }).agentPort, 9100);
+});
+
+test("dev block: paths expand against the VM home", () => {
+  const c = normalizeConfig({ projects, dev: { ssh: "exedev@aw-dev.exe.xyz", userHome: "/home/exedev" } });
+  assert.deepEqual(c.dev, { ssh: "exedev@aw-dev.exe.xyz", userHome: "/home/exedev", node: "node" });
+  assert.equal(c.projects[0].repo, "/home/exedev/dev/x");
+  assert.equal(c.worktreeRoot, "/home/exedev/.agent-works/worktrees");
+  const d = normalizeConfig({ projects, dev: { ssh: "a@b", userHome: "/h", node: "/opt/node" }, worktreeRoot: "~/wt" });
+  assert.equal(d.dev?.node, "/opt/node");
+  assert.equal(d.worktreeRoot, "/h/wt");
+});
+
+test("dev without ssh or userHome throws", () => {
+  assert.throws(() => normalizeConfig({ projects, dev: { ssh: "a@b" } as never }), /harness config: dev needs ssh and userHome/);
+  assert.throws(() => normalizeConfig({ projects, dev: { userHome: "/h" } as never }), /dev needs ssh and userHome/);
+});
+
+test("publicHost is trimmed; empty or missing is null", () => {
+  assert.equal(normalizeConfig({ projects, publicHost: "  aw-control.exe.xyz " }).publicHost, "aw-control.exe.xyz");
+  assert.equal(normalizeConfig({ projects, publicHost: "  " }).publicHost, null);
+  assert.equal(normalizeConfig({ projects }).publicHost, null);
+});

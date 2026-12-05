@@ -35,5 +35,15 @@ projects:
 #   enabled: true
 #   # Tokens go in ~/.agent-works/.env: AGENT_WORKS_SLACK_BOT_TOKEN, AGENT_WORKS_SLACK_APP_TOKEN
 
+# Run the agents on a remote dev VM (exe.dev) instead of this machine. Needs a restart to change.
+# With dev set, `~` in worktreeRoot and projects.*.repo means dev.userHome, and worktreeRoot
+# defaults to <userHome>/.agent-works/worktrees.
+# dev:
+#   ssh: exedev@aw-dev.exe.xyz
+#   userHome: /home/exedev
+#   node: node                # optional, default: node
+# agentPort: 7879             # listener for agent hooks and commands; default: port + 1
+# publicHost: aw-control.exe.xyz   # extra Host the board accepts; default: loopback only
+
 # Deploys are NOT configured here. A repo opts in with a "## Deploy" section in
 # its CLAUDE.md, which the ticket's agent follows — see README.

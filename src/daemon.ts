@@ -1,21 +1,31 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync, readFileSync, renameSync, unlinkSync, watchFile, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { configPath, HARNESS_HOME, loadConfig } from "./config.ts";
 import { Store } from "./store.ts";
 import { Linear } from "./linear.ts";
-import { tmux } from "./tmux.ts";
+import { makeTmux } from "./tmux.ts";
+import { makeGit } from "./git.ts";
+import { localHost, sshHost } from "./host.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
 import { slackEnabled } from "./eva.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
+import { agentHandler, replayRemoteSpool, serveHook } from "./agentport.ts";
+import { superviseTunnel } from "./tunnel.ts";
 
 export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
 export const PID_FILE = join(HARNESS_HOME, "daemon.pid");
 
-function readBody(req: IncomingMessage): Promise<any> {
+export function readBody(req: IncomingMessage, maxBytes = Infinity): Promise<any> {
   return new Promise((resolve, reject) => {
     let data = "";
-    req.on("data", (c) => (data += c));
+    req.on("data", (c) => {
+      data += c;
+      if (data.length > maxBytes) {
+        reject(new Error("request body too large"));
+        req.destroy();
+      }
+    });
     req.on("end", () => {
       try {
         resolve(data ? JSON.parse(data) : {});
@@ -27,7 +37,7 @@ function readBody(req: IncomingMessage): Promise<any> {
   });
 }
 
-function send(res: ServerResponse, code: number, body: unknown) {
+export function send(res: ServerResponse, code: number, body: unknown) {
   res.writeHead(code, { "content-type": typeof body === "string" ? "text/plain" : "application/json" });
   res.end(typeof body === "string" ? body : JSON.stringify(body));
 }
@@ -106,9 +116,13 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   const apiKey = process.env.LINEAR_API_KEY;
   if (!apiKey && !overrides.linear) throw new Error("LINEAR_API_KEY is not set (create a personal API key in Linear → Settings → API)");
   const store = new Store(join(HARNESS_HOME, "state.db"));
+  // With a dev VM, the agents (worktrees, tmux, claude) live there and the daemon reaches it over SSH.
+  const host = cfg.dev ? sshHost({ dest: cfg.dev.ssh, userHome: cfg.dev.userHome, node: cfg.dev.node }) : localHost;
   const h = new Harness(cfg, store, {
     linear: overrides.linear ?? new Linear(apiKey!, cfg.linearStates),
-    tmux,
+    host,
+    git: makeGit(host),
+    tmux: makeTmux(host),
     ...overrides,
   });
 
@@ -116,46 +130,25 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   await replaySpool(h);
   const key = webKey(HARNESS_HOME);
 
-  const server = createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url ?? "/", "http://localhost");
-      // Only this machine's own tools and our own web page may talk to the daemon.
-      if (!sameOrigin(req, cfg.port)) return send(res, 403, { ok: false, message: "forbidden" });
-      if (await handleWeb(h, key, req, res)) return;
-      if (req.method === "GET" && url.pathname === "/state") return send(res, 200, h.snapshot());
-      if (req.method === "GET" && url.pathname === "/alerts") {
-        const n = store.activeTickets().filter((t) => t.alert).length;
-        return send(res, 200, n ? `⚠ ${n} need you` : "");
-      }
-      if (req.method === "POST" && url.pathname === "/hook") {
-        const body = await readBody(req);
-        send(res, 200, { ok: true }); // never block Claude on harness work
-        await h.onHook(body.ticket, body.event, body.payload).catch((e) => store.log(body.ticket, "hook-error", String(e)));
-        return;
-      }
-      if (req.method === "POST" && url.pathname === "/cmd") {
-        const body = await readBody(req);
-        const r = await runCommand(h, body.cmd, body.ticket, body.args ?? [], body.fromAgent === true);
-        return send(res, 200, r);
-      }
-      if (req.method === "POST" && url.pathname === "/shutdown") {
-        send(res, 200, { ok: true });
-        setTimeout(() => process.exit(0), 100);
-        return;
-      }
-      send(res, 404, { ok: false, message: "not found" });
-    } catch (e) {
-      if (!res.headersSent) send(res, 500, { ok: false, message: (e as Error).message });
-    }
-  });
+  const server = createServer(boardHandler(h, key));
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(cfg.port, "127.0.0.1", () => resolve());
-  });
+  // Behind exe.dev's HTTPS proxy the board must be reachable from outside; otherwise it stays on loopback.
+  const boardAddr = cfg.publicHost ? "0.0.0.0" : "127.0.0.1";
+  await listen(server, cfg.port, boardAddr);
+  // The agents' hook and CLI: always loopback. Remote agents reach it through the reverse SSH tunnel.
+  await listen(createServer(agentHandler(h)), cfg.agentPort, "127.0.0.1");
   writeFileSync(PID_FILE, String(process.pid));
-  console.log(`Agent Works daemon listening on 127.0.0.1:${cfg.port}; polling every ${cfg.pollIntervalSec}s`);
-  console.log(`Agent Works: ${webUrl(cfg.port, key)}`);
+  console.log(`Agent Works daemon listening on ${boardAddr}:${cfg.port} (agents on 127.0.0.1:${cfg.agentPort}); polling every ${cfg.pollIntervalSec}s`);
+  console.log(`Agent Works: ${webUrl(cfg.port, key, cfg.publicHost)}`);
+  if (cfg.dev) {
+    const tunnel = superviseTunnel({
+      dest: cfg.dev.ssh,
+      agentPort: cfg.agentPort,
+      onUp: () => replayRemoteSpool(h),
+      log: (s) => store.log(null, "tunnel", s),
+    });
+    process.on("exit", () => tunnel.stop()); // don't leave ssh holding the dev VM's agent port
+  }
   console.log(slackStatus(h));
   if (/^eva:/m.test(readFileSync(configPath(), "utf8")) || process.env.HERMES_API_KEY) {
     console.log("Note: the eva: block and HERMES_API_KEY are no longer used. Agent Works talks to Eva over Slack now (ASC-95); see README.");
@@ -184,6 +177,63 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   });
   setInterval(() => void h.tick().catch((e) => store.log(null, "tick-error", String(e))), 5000);
   return h;
+}
+
+/**
+ * The board: the web page (behind the web key) and this machine's own `harness` CLI. Agents on the dev VM never
+ * come here (see agentport.ts). In Mac mode, sessions started before the agent port existed still post hooks here.
+ */
+export function boardHandler(h: Harness, key: string): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  return async (req, res) => {
+    try {
+      const { cfg, store } = h;
+      const url = new URL(req.url ?? "/", "http://localhost");
+      // Only this machine's own tools and our own web page may talk to the daemon.
+      if (!sameOrigin(req, cfg.port, cfg.publicHost)) return send(res, 403, { ok: false, message: "forbidden" });
+      if (await handleWeb(h, key, req, res)) return;
+      // The routes below have no web key: only this machine's own CLI, never the public host.
+      if (!fromThisMachine(req, cfg.port)) return send(res, 403, { ok: false, message: "forbidden" });
+      if (req.method === "GET" && url.pathname === "/state") return send(res, 200, h.snapshot());
+      if (req.method === "GET" && url.pathname === "/alerts") {
+        const n = store.activeTickets().filter((t) => t.alert).length;
+        return send(res, 200, n ? `⚠ ${n} need you` : "");
+      }
+      if (req.method === "POST" && url.pathname === "/hook" && cfg.dev === null) {
+        // Same rule as the agent port: the hook script never sends Origin; a browser page always does.
+        if (req.headers.origin !== undefined) return send(res, 403, { ok: false, message: "forbidden" });
+        return serveHook(h, req, res);
+      }
+      if (req.method === "POST" && url.pathname === "/cmd") {
+        const body = await readBody(req);
+        const r = await runCommand(h, body.cmd, body.ticket, body.args ?? [], body.fromAgent === true);
+        return send(res, 200, r);
+      }
+      if (req.method === "POST" && url.pathname === "/shutdown") {
+        send(res, 200, { ok: true });
+        setTimeout(() => process.exit(0), 100);
+        return;
+      }
+      send(res, 404, { ok: false, message: "not found" });
+    } catch (e) {
+      if (!res.headersSent) send(res, 500, { ok: false, message: (e as Error).message });
+    }
+  };
+}
+
+function listen(server: Server, port: number, addr: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, addr, () => resolve());
+  });
+}
+
+/** A request from this machine's own tools: over loopback, addressed to the loopback board (not the public host). */
+export function fromThisMachine(req: IncomingMessage, port: number): boolean {
+  const a = req.socket.remoteAddress ?? "";
+  const loopback = a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+  // A proxy on this machine (whatever exe.dev's does) relays someone else's request over loopback.
+  const forwarded = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].some((k) => req.headers[k] !== undefined);
+  return loopback && !forwarded && sameOrigin(req, port, null);
 }
 
 function slackStatus(h: Harness): string {

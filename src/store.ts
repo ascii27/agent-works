@@ -59,6 +59,8 @@ export interface Ticket {
   slack_posted_at: number | null;
   last_pushed_sha: string | null;
   touched: string; // JSON string[]
+  /** 1 when the worktree's CLAUDE.md has a Deploy section; refreshed at start and on each stop, so reads skip the agent machine. */
+  deployable: number;
   desc_hash: string | null;
   note: string | null;
   queued_at: number | null;
@@ -120,6 +122,7 @@ export class Store {
         slack_posted_at INTEGER,
         last_pushed_sha TEXT,
         touched TEXT NOT NULL DEFAULT '[]',
+        deployable INTEGER NOT NULL DEFAULT 0,
         desc_hash TEXT,
         note TEXT,
         queued_at INTEGER,
@@ -159,6 +162,7 @@ export class Store {
     if (!cols("tickets").includes("deploy_result")) this.db.exec("ALTER TABLE tickets ADD COLUMN deploy_result TEXT");
     if (!cols("tickets").includes("pane_id")) this.db.exec("ALTER TABLE tickets ADD COLUMN pane_id TEXT");
     if (!cols("tickets").includes("transcript_path")) this.db.exec("ALTER TABLE tickets ADD COLUMN transcript_path TEXT");
+    if (!cols("tickets").includes("deployable")) this.db.exec("ALTER TABLE tickets ADD COLUMN deployable INTEGER NOT NULL DEFAULT 0");
     if (!cols("tickets").includes("ask")) this.db.exec("ALTER TABLE tickets ADD COLUMN ask TEXT");
     if (!cols("tickets").includes("denied")) this.db.exec("ALTER TABLE tickets ADD COLUMN denied TEXT");
     if (!cols("tickets").includes("slack_ts")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ts TEXT");

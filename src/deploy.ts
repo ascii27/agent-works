@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Host } from "./host.ts";
 
 /**
  * Deploys are defined by each repo, in prose, for Claude: a repo opts in by giving its CLAUDE.md a
@@ -14,16 +14,14 @@ export function hasDeploySection(markdown: string): boolean {
   return DEPLOY_HEADING.test(markdown);
 }
 
-/** Whether the checkout at `dir` has deploy instructions in its CLAUDE.md. */
-export function hasDeployInstructions(dir: string): boolean {
-  return CLAUDE_MD_PATHS.some((p) => {
-    const f = join(dir, p);
-    try {
-      return existsSync(f) && hasDeploySection(readFileSync(f, "utf8"));
-    } catch {
-      return false;
-    }
-  });
+/** The contents of the checkout's CLAUDE.md files (CLAUDE_MD_PATHS) that exist, read on the host that holds it. */
+export async function readClaudeMds(host: Host, dir: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const p of CLAUDE_MD_PATHS) {
+    const md = await host.readFile(join(dir, p));
+    if (md !== null) out.push(md);
+  }
+  return out;
 }
 
 /**

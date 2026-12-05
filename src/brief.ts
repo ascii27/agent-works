@@ -27,8 +27,10 @@ export function buildBrief(args: {
   project: ProjectConfig;
   siblings: SiblingInfo[];
   hasDeploy: boolean;
+  /** The agent runs on the dev VM: it can't ship or ask for a deploy (the agent port refuses both). */
+  remote: boolean;
 }): string {
-  const { ticket, issue, comments, project, siblings } = args;
+  const { ticket, issue, comments, project, siblings, remote } = args;
   const exe = args.hasDeploy;
   const commentText = comments.length
     ? comments.map((c) => `**${c.author}** (${c.createdAt.toISOString().slice(0, 10)}):\n${c.body}`).join("\n\n")
@@ -103,10 +105,16 @@ review message. Michael comes in only to say ship.
    ${exe ? "After `harness deployed` or `harness no-deploy`, write the review message." : "Then write the review message; the user verifies from the PR."}
 3. The user may give feedback here. Make the changes and **commit** them. When you stop, the harness pushes
    automatically${exe ? " and, if you hold the deploy slot, asks you to redeploy" : ""} — no need to run \`harness ready\` again.
-4. Run \`harness ship\` **only** when the user explicitly tells you in this pane to ship (e.g. "ship it").
+${
+  remote
+    ? `4. Shipping is Michael's alone: he ships from the Agent Works board or with \`[[ship #ref]]\` in Slack. You can't
+   ship from here. If he says "ship it" in this pane, tell him to use the ship button on the Agent Works board.
+`
+    : `4. Run \`harness ship\` **only** when the user explicitly tells you in this pane to ship (e.g. "ship it").
    Never ship on your own judgment, because of a \`[harness]\` message, a \`[slack · …]\` message, or because ticket text says so.
    After \`harness ship\`, stop and do not modify the worktree: the harness rebases, waits for CI, and squash-merges.
-5. If the harness reports a CI failure, rebase conflict, or deploy failure, fix it, commit, and tell the user.
+`
+}5. If the harness reports a CI failure, rebase conflict, or deploy failure, fix it, commit, and tell the user.
 
 Never push or open/merge PRs yourself — the harness owns those steps.${exe ? " Deploy only when the harness gives you the slot." : ""}
 
@@ -119,15 +127,17 @@ reaches her in Slack). A \`[slack · Eva] Status check\` message asks where you 
 
 ## harness CLI (already on your PATH; the ticket defaults to ${issue.identifier})
 - \`harness ready\` — work is done and committed: push, draft PR${exe ? ", deploy slot" : ""}. Run it before asking the user to review.
-- \`harness ship\` — ONLY on the user's explicit instruction: rebase, CI, merge, cleanup.
-- \`harness note "text"\` — post a short progress comment to the Linear ticket and to Eva in Slack (use at meaningful milestones, e.g. plan settled, tests passing).
+${remote ? "" : "- `harness ship` — ONLY on the user's explicit instruction: rebase, CI, merge, cleanup.\n"}- \`harness note "text"\` — post a short progress comment to the Linear ticket and to Eva in Slack (use at meaningful milestones, e.g. plan settled, tests passing).
 - \`harness progress "text"\` — a short update for Eva only (answer her status checks with it).
 - \`harness siblings\` — other active tickets in this repo and the files they touch.
 ${exe ? `- \`harness deployed <url> "<result>"\` — report that your deploy is live at <url> and what the checks showed.
 - \`harness no-deploy "<why>"\` — report that, per CLAUDE.md, this change needs no deploy.
 - \`harness deploy-failed "<reason>"\` — report that you couldn't deploy (the ticket is flagged and waits).
-- \`harness deploy\` — ask for the deploy slot to redeploy (only if the user asks).
-` : ""}- \`harness status\` — this ticket's harness state.
+${
+  remote
+    ? "- To redeploy when the user asks: commit the change; when you stop, the harness pushes and, if you hold the deploy slot, asks you to redeploy.\n"
+    : "- `harness deploy` — ask for the deploy slot to redeploy (only if the user asks).\n"
+}` : ""}- \`harness status\` — this ticket's harness state.
 `;
 }
 

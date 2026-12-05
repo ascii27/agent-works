@@ -52,16 +52,20 @@ export function webKey(home: string): string {
   return k;
 }
 
-export function webUrl(port: number, key: string) {
-  return `http://127.0.0.1:${port}/?key=${key}`;
+export function webUrl(port: number, key: string, publicHost: string | null = null) {
+  return publicHost ? `https://${publicHost}/?key=${key}` : `http://127.0.0.1:${port}/?key=${key}`;
 }
 
-/** Rejects requests that didn't come from our own origin (DNS rebinding, cross-site POSTs). Applies to every route. */
-export function sameOrigin(req: IncomingMessage, port: number): boolean {
+/**
+ * Rejects requests that didn't come from our own origin (DNS rebinding, cross-site POSTs). Applies to every route.
+ * With a public host (the board behind exe.dev's HTTPS proxy), that host and its https origin count as ours too.
+ */
+export function sameOrigin(req: IncomingMessage, port: number, publicHost: string | null = null): boolean {
   const ok = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-  if (!ok.has(String(req.headers.host ?? ""))) return false;
+  const host = String(req.headers.host ?? "");
+  if (!ok.has(host) && !(publicHost && host === publicHost)) return false;
   const origin = req.headers.origin;
-  if (origin && !ok.has(origin.replace(/^https?:\/\//, ""))) return false;
+  if (origin && !ok.has(origin.replace(/^https?:\/\//, "")) && !(publicHost && origin === `https://${publicHost}`)) return false;
   return true;
 }
 
@@ -118,7 +122,7 @@ export async function webState(h: Harness) {
   const active = h.store.activeTickets();
   const tickets = [];
   for (const t of active) {
-    const events = readTimeline(t.transcript_path);
+    const events = readTimeline(h.transcriptFile(t));
     const ask = t.ask ? JSON.parse(t.ask) : null;
     tickets.push(
       viewTicket(t, {
@@ -172,6 +176,10 @@ async function act(h: Harness, body: any) {
 }
 
 /** The settings form's data: the config file's values, plus what the form needs to explain them. */
+/** The repo check runs where the agents work; an unreachable dev VM reads as a missing repo, not an error. */
+const repoCheck = (h: Harness, repo: string, baseBranch: string) =>
+  checkRepo(h.host, repo, baseBranch, h.cfg.dev?.userHome ?? null).catch(() => ({ exists: false, git: false, branch: false, deploy: false }));
+
 export async function readSettings(h: Harness, file = configPath()) {
   const form = readForm(file);
   const onFile = await loadConfig().catch(() => null);
@@ -187,7 +195,7 @@ export async function readSettings(h: Harness, file = configPath()) {
     // Saved, but the running daemon still uses the old value until it restarts.
     restartNeeded: onFile ? RESTART_FIELDS.filter((k) => onFile[k] !== h.cfg[k]) : [],
     running: Object.fromEntries(RESTART_FIELDS.map((k) => [k, k === "worktreeRoot" ? tildify(h.cfg[k]) : h.cfg[k]])),
-    checks: form.projects.map((p) => checkRepo(p.repo, p.baseBranch)),
+    checks: await Promise.all(form.projects.map((p) => repoCheck(h, p.repo, p.baseBranch))),
     busyProjects: [...new Set(active.map((t) => t.project))],
   };
 }
@@ -231,13 +239,24 @@ export async function saveSettings(h: Harness, body: any, file = configPath()) {
   h.store.log(null, "settings-saved", restart.length ? `restart needed for ${restart.join(", ")}` : "applied");
   // A new project or key: look for its tickets now instead of at the next poll.
   if (apiKey || config.projects.some((p) => !before.has(p.linearProject))) void h.pollOnce().catch(() => {});
-  const message = restart.length
-    ? `Saved. ${restart.map((k) => FIELD_NAMES[k]).join(" and ")} ${restart.length === 1 ? "changes" : "change"} the next time you run harness start.`
-    : "Saved. The harness is using the new settings.";
-  return { ok: true, message, restart };
+  return { ok: true, message: savedMessage(restart), restart };
 }
 
-const FIELD_NAMES: Record<string, string> = { port: "The port", tmuxSession: "The tmux session name", worktreeRoot: "The worktree folder" };
+const FIELD_NAMES: Record<string, string> = {
+  port: "The port",
+  agentPort: "The agent port",
+  publicHost: "The public host",
+  dev: "The dev VM",
+  projects: "The project repos",
+  tmuxSession: "The tmux session name",
+  worktreeRoot: "The worktree folder",
+};
+
+export function savedMessage(restart: string[]): string {
+  return restart.length
+    ? `Saved. ${restart.map((k) => FIELD_NAMES[k] ?? `The ${k} setting`).join(" and ")} ${restart.length === 1 ? "changes" : "change"} the next time you run harness start.`
+    : "Saved. The harness is using the new settings.";
+}
 
 /**
  * Handles "/", static assets and /api/*. Returns false for paths it doesn't own.
@@ -287,7 +306,7 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     if (req.method === "GET" && m) {
       const t = h.store.getTicket(m[1]);
       if (!t) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
-      const events = readTimeline(t.transcript_path);
+      const events = readTimeline(h.transcriptFile(t));
       return json(res, 200, { events: events.slice(-400), total: events.length }), true;
     }
     m = path.match(/^\/api\/screen\/([A-Z][A-Z0-9]*-\d+)$/);
@@ -299,7 +318,7 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;
     if (req.method === "POST" && path === "/api/settings/check") {
       const b = await readJson(req);
-      return json(res, 200, checkRepo(String(b?.repo ?? ""), String(b?.baseBranch ?? "main"))), true;
+      return json(res, 200, await repoCheck(h, String(b?.repo ?? ""), String(b?.baseBranch ?? "main"))), true;
     }
     if (req.method === "POST" && path === "/api/settings/slack") {
       // Uses what's typed in the form if anything, else the saved values, so it works before saving.

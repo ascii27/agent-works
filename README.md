@@ -229,6 +229,16 @@ State is kept in `~/.agent-works/`:
 | `spool/` | hook events received while the daemon was down |
 | `web-key` | key for the web board (delete it and restart the daemon to sign every browser out) |
 
+## Running on exe.dev
+
+To run the daemon on an exe.dev control VM with agents on a dev VM, follow `docs/cloud-runbook.md` (scripts in `deploy/vm/`).
+
+Known limits:
+
+- The daemon now also listens on an agent port (`agentPort`, default `port + 1`, loopback only), even in Mac mode. That port must be free, or the daemon won't start.
+- `gh` is called with `-R owner/name`, which means github.com. For a repo whose `origin` is not a plain github.com remote (another host, an SSH alias), set the project's `github:` key in config.yaml.
+- On the dev VM, `AW_WORKTREE_ROOT` (given to `dev-setup.sh`, which pre-trusts that folder for Claude) must match config's `worktreeRoot`.
+
 ## Development
 
 ```bash

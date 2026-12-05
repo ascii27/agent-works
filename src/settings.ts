@@ -3,10 +3,10 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
 import { parse as parseYaml, parseDocument, isMap } from "yaml";
-import { CLAUDE_MD_PATHS, hasDeployInstructions, hasDeploySection } from "./deploy.ts";
-import { expandHome, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type SlackConfig, type UserConfig } from "./config.ts";
+import { CLAUDE_MD_PATHS, hasDeploySection, readClaudeMds } from "./deploy.ts";
+import type { Host } from "./host.ts";
+import { expandPath, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type SlackConfig, type UserConfig } from "./config.ts";
 
 /** What the settings form edits. Paths are kept as the user wrote them (e.g. with ~). */
 export interface SettingsForm {
@@ -215,24 +215,35 @@ export interface RepoCheck {
   deploy: boolean;
 }
 
-/** Quick health check of a project's repo folder, shown next to it in the form. */
-export function checkRepo(repo: string, baseBranch: string): RepoCheck {
-  const dir = expandHome(repo.trim());
-  const exists = !!repo.trim() && existsSync(dir);
-  const git = exists && existsSync(join(dir, ".git"));
+/**
+ * Quick health check of a project's repo folder, shown next to it in the form. The repo lives on the agents'
+ * machine (`host`); with a dev VM, `~` means its home (`userHome`), as in the config.
+ */
+export async function checkRepo(host: Host, repo: string, baseBranch: string, userHome: string | null = null): Promise<RepoCheck> {
+  const dir = expandPath(repo.trim(), userHome);
+  const exists = !!repo.trim() && (await host.exists(dir));
+  const git = exists && (await host.exists(join(dir, ".git")));
   const base = baseBranch || "main";
-  const git_ = (...args: string[]) => {
-    try {
-      return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    } catch {
-      return null;
-    }
+  const git_ = async (...args: string[]) => {
+    const r = await host.exec("git", ["-C", dir, ...args]);
+    return r.code === 0 ? r.stdout : null;
   };
   // Worktrees branch from the base, so that's where the deploy instructions have to be.
-  const ref = git ? [`refs/remotes/origin/${base}`, `refs/heads/${base}`].find((r) => git_("rev-parse", "--verify", "--quiet", r) !== null) : undefined;
-  const deploy = ref
-    ? CLAUDE_MD_PATHS.some((p) => hasDeploySection(git_("show", `${ref}:${p}`) ?? ""))
-    : exists && hasDeployInstructions(dir);
+  let ref: string | undefined;
+  if (git) {
+    for (const r of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
+      if ((await git_("rev-parse", "--verify", "--quiet", r)) !== null) {
+        ref = r;
+        break;
+      }
+    }
+  }
+  let deploy = false;
+  if (ref) {
+    for (const p of CLAUDE_MD_PATHS) if (hasDeploySection((await git_("show", `${ref}:${p}`)) ?? "")) deploy = true;
+  } else if (exists) {
+    deploy = (await readClaudeMds(host, dir)).some(hasDeploySection);
+  }
   return { exists, git, branch: !!ref, deploy };
 }
 

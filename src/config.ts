@@ -15,6 +15,8 @@ export interface ProjectConfig {
   linearProject: string;
   repo: string;
   baseBranch: string;
+  /** "owner/name" on GitHub; overrides detecting it from the repo's origin. */
+  github?: string;
 }
 
 export interface LinearStateNames {
@@ -56,17 +58,31 @@ export interface HarnessConfig {
   linearStates: LinearStateNames;
   ciTimeoutMin: number;
   slack: SlackConfig;
+  /** Remote dev VM the agents run on; null = agents run locally. */
+  dev: { ssh: string; userHome: string; node: string } | null;
+  /** Port of the agent-facing listener (hooks and agent commands). Default port + 1. */
+  agentPort: number;
+  /** Extra Host the board accepts (e.g. "aw-control.exe.xyz"); null = loopback only. */
+  publicHost: string | null;
   projects: ProjectConfig[];
 }
 
 type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] };
 /** Shape of config.yaml: `projects` maps Linear project name → { repo, baseBranch? }. */
-export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects">> & {
-  projects: Record<string, { repo: string; baseBranch?: string }>;
+export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "publicHost">> & {
+  dev?: { ssh?: string; userHome?: string; node?: string } | null;
+  publicHost?: string | null;
+  projects: Record<string, { repo: string; baseBranch?: string; github?: string }>;
 };
 
 export function expandHome(p: string): string {
   return p.startsWith("~") ? join(homedir(), p.slice(1)) : p;
+}
+
+/** `~` against the dev VM's home (POSIX, no local resolve) or, locally, against this machine's. */
+export function expandPath(p: string, userHome: string | null): string {
+  if (userHome === null) return resolve(expandHome(p));
+  return p === "~" ? userHome : p.startsWith("~/") ? `${userHome.replace(/\/$/, "")}/${p.slice(2)}` : p;
 }
 
 export function normalizeConfig(user: UserConfig): HarnessConfig {
@@ -75,13 +91,29 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
   for (const [name, p] of entries) {
     if (!p?.repo) throw new Error(`harness config: project "${name}" needs a \`repo:\` path`);
   }
+  let dev: HarnessConfig["dev"] = null;
+  if (user.dev) {
+    const ssh = user.dev.ssh?.trim();
+    const userHome = user.dev.userHome?.trim();
+    if (!ssh || !userHome) throw new Error("harness config: dev needs ssh and userHome");
+    dev = { ssh, userHome, node: user.dev.node?.trim() || "node" };
+  }
+  const home = dev ? dev.userHome : null;
+  const port = user.port ?? 7878;
   return {
-    port: user.port ?? 7878,
+    port,
+    agentPort: user.agentPort ?? port + 1,
+    publicHost: user.publicHost?.trim() || null,
+    dev,
     pollIntervalSec: user.pollIntervalSec ?? 30,
     maxConcurrentAgents: user.maxConcurrentAgents ?? 3,
     maxLiveSessions: user.maxLiveSessions ?? 8,
     nudgeQuietSec: user.nudgeQuietSec ?? 15,
-    worktreeRoot: resolve(expandHome(user.worktreeRoot ?? join(HARNESS_HOME, "worktrees"))),
+    worktreeRoot: user.worktreeRoot
+      ? expandPath(user.worktreeRoot, home)
+      : dev
+        ? `${dev.userHome.replace(/\/$/, "")}/.agent-works/worktrees`
+        : resolve(join(HARNESS_HOME, "worktrees")),
     tmuxSession: user.tmuxSession ?? "harness",
     claude: {
       permissionMode: user.claude?.permissionMode ?? "auto",
@@ -104,8 +136,9 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     },
     projects: entries.map(([linearProject, p]) => ({
       linearProject,
-      repo: resolve(expandHome(p.repo)),
+      repo: expandPath(p.repo, home),
       baseBranch: p.baseBranch ?? "main",
+      github: p.github?.trim() || undefined,
     })),
   };
 }
