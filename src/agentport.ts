@@ -30,12 +30,7 @@ export function agentHandler(h: Harness): (req: IncomingMessage, res: ServerResp
       const host = String(req.headers.host ?? "");
       if ((host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) || req.headers.origin !== undefined) return forbidden(res, "forbidden");
       const path = new URL(req.url ?? "/", "http://localhost").pathname;
-      if (req.method === "POST" && path === "/hook") {
-        const body = await readBody(req, MAX_BODY);
-        send(res, 200, { ok: true }); // never block Claude on harness work
-        await h.onHook(body.ticket, body.event, body.payload).catch((e) => h.store.log(body.ticket ?? null, "hook-error", String(e)));
-        return;
-      }
+      if (req.method === "POST" && path === "/hook") return serveHook(h, req, res);
       if (req.method === "POST" && path === "/cmd") {
         const body = await readBody(req, MAX_BODY);
         const cmd = String(body.cmd ?? "");
@@ -50,6 +45,13 @@ export function agentHandler(h: Harness): (req: IncomingMessage, res: ServerResp
       if (!res.headersSent) send(res, 500, { ok: false, message: (e as Error).message });
     }
   };
+}
+
+/** POST /hook from bin/harness-hook.mjs: answer at once, then hand the event to the harness. */
+export async function serveHook(h: Harness, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = await readBody(req, MAX_BODY);
+  send(res, 200, { ok: true }); // never block Claude on harness work
+  await h.onHook(body.ticket, body.event, body.payload).catch((e) => h.store.log(body.ticket ?? null, "hook-error", String(e)));
 }
 
 /** One replay at a time per harness, so a flapping tunnel can't replay the same file twice. */

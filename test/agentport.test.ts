@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentHandler, agentCommands, replayRemoteSpool, AGENT_COMMANDS } from "../src/agentport.ts";
-import { fromThisMachine } from "../src/daemon.ts";
+import { boardHandler, fromThisMachine } from "../src/daemon.ts";
 import { buildBrief } from "../src/brief.ts";
 import { superviseTunnel } from "../src/tunnel.ts";
 import { sameOrigin, webUrl } from "../src/web.ts";
@@ -123,6 +123,41 @@ test("keyless board routes: only this machine's own tools", () => {
   assert.equal(fromThisMachine(req("::1", "127.0.0.1:7878"), 7878), true);
   assert.equal(fromThisMachine(req("::ffff:127.0.0.1", "localhost:7878"), 7878), true);
   assert.equal(fromThisMachine(req("::ffff:10.0.0.5", "127.0.0.1:7878"), 7878), false);
+  // A proxy on this machine forwarding someone else's request is not this machine's own tools.
+  for (const hdr of ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]) {
+    const r = { socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:7878", [hdr]: "x" } } as any;
+    assert.equal(fromThisMachine(r, 7878), false, hdr);
+  }
+});
+
+test("Mac mode: the board port still takes hooks from sessions started before the agent port", async () => {
+  for (const dev of [null, { ssh: "aw-dev.exe.xyz", userHome: "/home/exedev", node: "node" }]) {
+    const { h, calls } = fakeHarness(dev);
+    (h.cfg as any).publicHost = null;
+    const server = createServer(boardHandler(h as any, "k"));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as any).port;
+    (h.cfg as any).port = port;
+    try {
+      const hook = await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop", payload: {} });
+      await new Promise((r) => setTimeout(r, 10));
+      if (dev) {
+        // With a dev VM, hooks come only through the agent port.
+        assert.equal(hook.code, 404);
+        assert.deepEqual(calls, []);
+        continue;
+      }
+      assert.equal(hook.code, 200);
+      assert.deepEqual(calls, ["hook TF-1 Stop"]);
+      // Same checks as the agent port: no browser page (Origin), no rebound name, nothing forwarded.
+      assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop" }, { origin: `http://127.0.0.1:${port}` })).code, 403);
+      assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop" }, { host: `evil.example:${port}` })).code, 403);
+      assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop" }, { "x-forwarded-for": "203.0.113.9" })).code, 403);
+      assert.deepEqual(calls, ["hook TF-1 Stop"]);
+    } finally {
+      server.close();
+    }
+  }
 });
 
 test("agent port: only agent commands on an active ticket, and hooks", async () => {

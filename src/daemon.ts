@@ -10,7 +10,7 @@ import { localHost, sshHost } from "./host.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
 import { slackEnabled } from "./eva.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
-import { agentHandler, replayRemoteSpool } from "./agentport.ts";
+import { agentHandler, replayRemoteSpool, serveHook } from "./agentport.ts";
 import { superviseTunnel } from "./tunnel.ts";
 
 export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
@@ -130,35 +130,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   await replaySpool(h);
   const key = webKey(HARNESS_HOME);
 
-  // The board: the web page (behind the web key) and this machine's own `harness` CLI. Agents never come here (see agentport.ts).
-  const server = createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url ?? "/", "http://localhost");
-      // Only this machine's own tools and our own web page may talk to the daemon.
-      if (!sameOrigin(req, cfg.port, cfg.publicHost)) return send(res, 403, { ok: false, message: "forbidden" });
-      if (await handleWeb(h, key, req, res)) return;
-      // The routes below have no web key: only this machine's own CLI, never the public host.
-      if (!fromThisMachine(req, cfg.port)) return send(res, 403, { ok: false, message: "forbidden" });
-      if (req.method === "GET" && url.pathname === "/state") return send(res, 200, h.snapshot());
-      if (req.method === "GET" && url.pathname === "/alerts") {
-        const n = store.activeTickets().filter((t) => t.alert).length;
-        return send(res, 200, n ? `⚠ ${n} need you` : "");
-      }
-      if (req.method === "POST" && url.pathname === "/cmd") {
-        const body = await readBody(req);
-        const r = await runCommand(h, body.cmd, body.ticket, body.args ?? [], body.fromAgent === true);
-        return send(res, 200, r);
-      }
-      if (req.method === "POST" && url.pathname === "/shutdown") {
-        send(res, 200, { ok: true });
-        setTimeout(() => process.exit(0), 100);
-        return;
-      }
-      send(res, 404, { ok: false, message: "not found" });
-    } catch (e) {
-      if (!res.headersSent) send(res, 500, { ok: false, message: (e as Error).message });
-    }
-  });
+  const server = createServer(boardHandler(h, key));
 
   // Behind exe.dev's HTTPS proxy the board must be reachable from outside; otherwise it stays on loopback.
   const boardAddr = cfg.publicHost ? "0.0.0.0" : "127.0.0.1";
@@ -207,6 +179,47 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   return h;
 }
 
+/**
+ * The board: the web page (behind the web key) and this machine's own `harness` CLI. Agents on the dev VM never
+ * come here (see agentport.ts). In Mac mode, sessions started before the agent port existed still post hooks here.
+ */
+export function boardHandler(h: Harness, key: string): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  return async (req, res) => {
+    try {
+      const { cfg, store } = h;
+      const url = new URL(req.url ?? "/", "http://localhost");
+      // Only this machine's own tools and our own web page may talk to the daemon.
+      if (!sameOrigin(req, cfg.port, cfg.publicHost)) return send(res, 403, { ok: false, message: "forbidden" });
+      if (await handleWeb(h, key, req, res)) return;
+      // The routes below have no web key: only this machine's own CLI, never the public host.
+      if (!fromThisMachine(req, cfg.port)) return send(res, 403, { ok: false, message: "forbidden" });
+      if (req.method === "GET" && url.pathname === "/state") return send(res, 200, h.snapshot());
+      if (req.method === "GET" && url.pathname === "/alerts") {
+        const n = store.activeTickets().filter((t) => t.alert).length;
+        return send(res, 200, n ? `⚠ ${n} need you` : "");
+      }
+      if (req.method === "POST" && url.pathname === "/hook" && cfg.dev === null) {
+        // Same rule as the agent port: the hook script never sends Origin; a browser page always does.
+        if (req.headers.origin !== undefined) return send(res, 403, { ok: false, message: "forbidden" });
+        return serveHook(h, req, res);
+      }
+      if (req.method === "POST" && url.pathname === "/cmd") {
+        const body = await readBody(req);
+        const r = await runCommand(h, body.cmd, body.ticket, body.args ?? [], body.fromAgent === true);
+        return send(res, 200, r);
+      }
+      if (req.method === "POST" && url.pathname === "/shutdown") {
+        send(res, 200, { ok: true });
+        setTimeout(() => process.exit(0), 100);
+        return;
+      }
+      send(res, 404, { ok: false, message: "not found" });
+    } catch (e) {
+      if (!res.headersSent) send(res, 500, { ok: false, message: (e as Error).message });
+    }
+  };
+}
+
 function listen(server: Server, port: number, addr: string): Promise<void> {
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -218,7 +231,9 @@ function listen(server: Server, port: number, addr: string): Promise<void> {
 export function fromThisMachine(req: IncomingMessage, port: number): boolean {
   const a = req.socket.remoteAddress ?? "";
   const loopback = a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
-  return loopback && sameOrigin(req, port, null);
+  // A proxy on this machine (whatever exe.dev's does) relays someone else's request over loopback.
+  const forwarded = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].some((k) => req.headers[k] !== undefined);
+  return loopback && !forwarded && sameOrigin(req, port, null);
 }
 
 function slackStatus(h: Harness): string {
