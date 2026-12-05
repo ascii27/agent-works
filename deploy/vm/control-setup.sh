@@ -36,7 +36,12 @@ chmod 700 "$STATE"
 
 echo "== systemd user unit"
 mkdir -p "$HOME/.config/systemd/user"
-install -m 644 "$AW_DIR/deploy/vm/agent-works.service" "$HOME/.config/systemd/user/agent-works.service"
+NODE="$(command -v node)"
+[ -n "$NODE" ] || { echo "node not found on PATH" >&2; exit 1; }
+NODE="$(readlink -f "$NODE")"
+sed -e "s|@NODEDIR@|$(dirname "$NODE")|g" -e "s|@NODE@|$NODE|g" \
+  "$AW_DIR/deploy/vm/agent-works.service" > "$HOME/.config/systemd/user/agent-works.service"
+chmod 644 "$HOME/.config/systemd/user/agent-works.service"
 sudo loginctl enable-linger "$USER"
 systemctl --user daemon-reload
 systemctl --user enable agent-works.service

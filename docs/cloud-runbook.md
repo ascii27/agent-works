@@ -25,9 +25,13 @@ Control reaches dev:
 ```bash
 ssh aw-control.exe.xyz 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/aw-dev && cat ~/.ssh/aw-dev.pub'
 ssh exe.dev ssh-key add --vm=aw-dev '<paste that public key>'
+ssh aw-control.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/config && chmod 600 ~/.ssh/config' <<'CFG'
+Host aw-dev.exe.xyz
+  IdentityFile ~/.ssh/aw-dev
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new
+CFG
 ```
-
-Check: `ssh aw-control.exe.xyz 'ssh -i ~/.ssh/aw-dev -o BatchMode=yes exedev@aw-dev.exe.xyz true'` exits 0.
 
 Dev gets a deploy key for the project VMs:
 
@@ -39,20 +43,42 @@ ssh exe.dev tag cadence-fitness deploy
 ssh exe.dev tag trove-app deploy
 ssh exe.dev tag spruce-cedar deploy
 # NOT eva-board: no agent deploys it until hermes moves.
+ssh aw-dev.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/config && chmod 600 ~/.ssh/config' <<'CFG'
+Host *.exe.xyz
+  IdentityFile ~/.ssh/deploy
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new
+CFG
 ```
 
-Check: `ssh aw-dev.exe.xyz 'ssh -i ~/.ssh/deploy -o BatchMode=yes tenant-fit.exe.xyz true'` exits 0, and the same for `eva-board.exe.xyz` fails.
+The config only selects the key. What the deploy key can reach is enforced by its exe.dev tag scoping, so it must not reach control or eva-board (checked below).
+
+Checks (each uses BatchMode, IdentitiesOnly, accept-new and an explicit -i key). Run the positive ones and confirm they exit 0; the negative ones are expected to FAIL (non-zero exit, permission denied). A negative check that succeeds is a scoping bug.
+
+```bash
+# positive: control -> dev with the aw-dev key
+ssh aw-control.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/aw-dev exedev@aw-dev.exe.xyz true'
+# positive: dev -> a deploy VM with the deploy key
+ssh aw-dev.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/deploy tenant-fit.exe.xyz true'
+# negative (must fail): deploy key -> eva-board
+ssh aw-dev.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/deploy eva-board.exe.xyz true'
+# negative (must fail): deploy key -> control
+ssh aw-dev.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/deploy aw-control.exe.xyz true'
+# negative (must fail): aw-dev key (on control) -> a deploy VM
+ssh aw-control.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/aw-dev tenant-fit.exe.xyz true'
+```
 
 ## 3. GitHub
 
-- Dev: attach exe.dev's GitHub integration for the project repos (push access, not admin). Check: on dev, push a scratch branch to a project repo and delete it. If the integration cannot push, use a fine-grained PAT (contents + pull requests, project repos only) and store it with `gh auth login --with-token < tokenfile` on dev.
-- Control: `gh auth login --with-token` with a token that can create and merge PRs. Pipe it from a local file over ssh, do not type it into a command line.
+- Dev: attach exe.dev's GitHub integration for the project repos (push access, not admin). Check: on dev, push a scratch branch to a project repo and delete it. If the integration cannot push, use a fine-grained PAT (contents + pull requests, project repos only) and store it the same way: `ssh aw-dev.exe.xyz 'gh auth login --with-token' < <path-to-pat-file>`.
+- Control: a token that can create and merge PRs, in a file on the Mac:
+  `ssh aw-control.exe.xyz 'gh auth login --with-token' < <path-to-token-file>`
 
 Check: `ssh aw-control.exe.xyz 'gh auth status'`.
 
 ## 4. Run the setup scripts and clone project repos
 
-On each VM, the first run needs the repo; clone it, then run the script (re-running is safe):
+The agent-works repo is public, so cloning it needs no credentials. On each VM, the first run needs the repo; clone it, then run the script (re-running is safe):
 
 ```bash
 ssh aw-control.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-works; bash ~/agent-works/deploy/vm/control-setup.sh'
@@ -87,7 +113,7 @@ Write `~/.agent-works/config.yaml` on control (same shape as the Mac's, with rep
 
 ```yaml
 dev:
-  ssh: exedev@aw-dev.exe.xyz     # uses ~/.ssh/aw-dev on control (add an ~/.ssh/config Host entry with IdentityFile)
+  ssh: exedev@aw-dev.exe.xyz
   userHome: /home/exedev
 publicHost: aw-control.exe.xyz
 maxConcurrentAgents: 1
@@ -124,7 +150,7 @@ Check: only one daemon is running (`ssh aw-control.exe.xyz 'systemctl --user is-
 ## Known limits
 
 - Any process on dev can act as any active ticket for the agent commands (red-team in ASC-119).
-- The tunnel ssh may be orphaned if the daemon is killed by signal; kill it before restarting (`pkill -f 'ssh.*aw-dev'` on control).
+- The tunnel ssh may be orphaned if the daemon is killed by signal; stop the service, then kill it before restarting: `ssh aw-control.exe.xyz "systemctl --user stop agent-works; pkill -f '[s]sh .*-R 127.0.0.1'"` (the bracket keeps pkill from matching its own command line).
 - Spool replay is at-most-once if a replayed hook throws.
 
 ## Phase 1 results

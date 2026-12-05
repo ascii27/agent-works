@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/agent-works
 EnvironmentFile=%h/.agent-works/.env
-ExecStart=/usr/bin/env node bin/harness.mjs daemon
+Environment=PATH=@NODEDIR@:/usr/local/bin:/usr/bin:/bin
+ExecStart=@NODE@ bin/harness.mjs daemon
 Restart=always
 RestartSec=5
 # The daemon holds a reverse SSH tunnel to dev; stop the whole group so no ssh is orphaned.
