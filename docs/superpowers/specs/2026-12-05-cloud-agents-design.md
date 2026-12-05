@@ -286,7 +286,14 @@ format go to both repos together, as today.
    with the terminal view still available on dev. Measure CPU, memory and session responsiveness
    with 1, 2 and 3 coding agents to set `maxConcurrentAgents` and decide on a capacity upgrade.
    The Mac daemon stops.
-2. Board activity view replaces the terminal view; remove the Ink dashboard.
+2. Board activity view replaces the terminal view; remove the Ink dashboard. Structured sessions
+   (Michael, Dec 5): since the board is the only interface, coding agents move off the interactive
+   TUI in tmux to Claude's structured mode (stream-json in and out, or the Agent SDK). The harness
+   then exchanges messages and permission decisions with the agent instead of typing keystrokes
+   and reading `capture-pane`, which removes the dependence on Claude's prompt UI and feeds the
+   activity view directly. It replaces prompt answering, carry-on, messages, the screen view and
+   the session-down check. Verify first that the setup-token subscription works in that mode.
+   tmux stays on dev only if something still needs a terminal.
 3. Review VM, tooling baseline, reviewers and the gate.
 4. Red-team the isolation (ASC-119): from dev, try to reach control (other than the agent port),
    review, untagged VMs, the findings, and the Mac.
