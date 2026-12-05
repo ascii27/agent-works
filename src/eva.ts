@@ -147,7 +147,8 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
   if (moved && after.state === "verifying" && before?.state === "merging") {
     return ev("ship_halted", `shipping stopped: ${after.note ?? "unknown reason"}`);
   }
-  if (moved && after.state === "verifying" && ["publishing", "waiting_deploy", "deploying"].includes(before?.state ?? "")) {
+  // A deploy that failed lands in verifying too, with an alert: that is a failure to flag, not a review (ASC-109).
+  if (moved && after.state === "verifying" && !after.alert && ["publishing", "waiting_deploy", "deploying"].includes(before?.state ?? "")) {
     const where = [after.deploy_url && `deployed at ${after.deploy_url}`, after.pr_url && `PR ${after.pr_url}`].filter(Boolean).join(", ");
     // The deploy stage's outcome goes in the review post (ASC-107): what landed and how it was checked, or why nothing was deployed.
     return ev("review", `ready for Michael to verify${where ? ` — ${where}` : ""}`, after.deploy_result ? [`Deploy: ${clip(after.deploy_result, 500)}`] : []);
@@ -184,6 +185,7 @@ export function stillTrue(e: EvaEvent, now: Ticket | undefined): boolean {
   // A milestone that's already behind it (deployed, merged) is covered by the newer event.
   if (e.kind === "deploy_started") return now.state === "deploying";
   if (e.kind === "shipping") return now.state === "merge_queued" || now.state === "merging";
+  if (e.kind === "review") return now.state === "verifying";
   return true;
 }
 
@@ -482,9 +484,18 @@ export class EvaNotifier {
   onChange(before: Ticket | undefined, after: Ticket): void {
     if (!slackEnabled(this.d.cfg(), this.d.botToken())) return;
     const e = classify(before, after, this.d.now());
-    if (!e) return;
-    this.pending = addEvent(this.pending, e);
+    if (e) this.pending = addEvent(this.pending, e);
+    // Also when nothing new happened: an agent that just stopped releases its held review post.
     this.arm();
+  }
+
+  /**
+   * A review post waits until the agent has stopped (ASC-109): it goes into review from inside a
+   * `harness deployed`/`ready` call, and the post must carry the agent's review message and the ship ref,
+   * which only exist once it's done talking.
+   */
+  private held(e: EvaEvent): boolean {
+    return e.kind === "review" && !!this.d.ticket(e.ticket)?.busy;
   }
 
   /** An update from the agent itself (`harness note`, `harness progress`). False if Slack is off. */
@@ -514,7 +525,7 @@ export class EvaNotifier {
   }
 
   private arm(): void {
-    if (this.timer !== null || this.inFlight || !this.pending.length) return;
+    if (this.timer !== null || this.inFlight || this.pending.every((e) => this.held(e))) return;
     this.timer = this.d.setTimer(() => {
       this.timer = null;
       void this.flush();
@@ -528,9 +539,11 @@ export class EvaNotifier {
       this.timer = null;
     }
     if (this.inFlight) return this.inFlight;
-    const events = this.pending.filter((e) => stillTrue(e, this.d.ticket(e.ticket)));
-    const dropped = this.pending.length - events.length;
-    this.pending = [];
+    const held = this.pending.filter((e) => this.held(e));
+    const due = this.pending.filter((e) => !held.includes(e));
+    const events = due.filter((e) => stillTrue(e, this.d.ticket(e.ticket)));
+    const dropped = due.length - events.length;
+    this.pending = held;
     if (dropped) this.d.log(null, "eva-skipped", `${dropped} event(s) no longer true`);
     if (!events.length || !slackEnabled(this.d.cfg(), this.d.botToken())) return;
 

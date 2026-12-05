@@ -230,6 +230,14 @@ test("picks up Todo tickets, creates worktree + session, respects concurrency", 
   const dir = h.sessionDir("TF-1");
   const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
   assert.ok(settings.hooks.Stop[0].hooks[0].command.includes("HARNESS_TICKET=TF-1"));
+  // The repo's documented deploy command is pre-approved, so auto mode never stops the deploy (ASC-109).
+  assert.ok(settings.permissions.allow.includes("Bash(./scripts/sandbox-deploy.sh:*)"), JSON.stringify(settings.permissions));
+  assert.ok(settings.permissions.allow.includes("Bash(harness ready:*)"));
+  assert.ok(!settings.permissions.allow.some((r: string) => r.startsWith("Bash(harness ship")));
+  const brief = readFileSync(join(dir, "brief.md"), "utf8");
+  assert.match(brief, /Michael is needed only at ship/);
+  assert.match(brief, /Decide, don't ask/);
+  assert.doesNotMatch(readFileSync(join(dir, "kickoff.txt"), "utf8"), /Ask me here if anything is unclear/);
   assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /You are running inside Agent Works/);
   assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /TF-1 — one/);
   assert.match(readFileSync(join(dir, "launch.sh"), "utf8"), /--session-id/);
@@ -241,6 +249,16 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   await h.pollOnce();
 
   await h.onHook("TF-1", "UserPromptSubmit", {});
+  // A stop mid-work is first answered by the harness: decide and carry on (ASC-109).
+  await h.onHook("TF-1", "Stop", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+  assert.match(tmuxF.pasted.at(-1)!.text, /^\[harness\] You stopped before the work reached review\. Michael is needed only at ship/);
+  // It did some work and stopped again: told once more.
+  await h.onHook("TF-1", "PostToolUse", {});
+  await h.onHook("TF-1", "Stop", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+  assert.equal(tmuxF.pasted.filter((p) => /You stopped before/.test(p.text)).length, 2);
+  // Stopping again without doing anything is a real stop: flagged for Michael.
   await h.onHook("TF-1", "Stop", {});
   assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
   await h.onHook("TF-1", "UserPromptSubmit", {});
@@ -274,7 +292,10 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.match(readFileSync(join(h.home, "sessions/TF-1/brief.md"), "utf8"), /CLAUDE\.md has deploy instructions/);
   assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
 
-  // Stopping without reporting the deploy is flagged.
+  // Stopping without reporting the deploy: told to deploy (no asking first); stopping again is flagged.
+  await h.onHook("TF-1", "Stop", {});
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+  assert.match(tmuxF.pasted.at(-1)!.text, /^\[harness\] You stopped without reporting the deploy\. Deploy now/);
   await h.onHook("TF-1", "Stop", {});
   assert.equal(h.store.getTicket("TF-1")!.alert, DEPLOY_UNREPORTED_ALERT);
   await h.onHook("TF-1", "UserPromptSubmit", {});
@@ -288,7 +309,7 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.equal(r.ok, true, r.message);
   assert.equal(h.store.getTicket("TF-1")!.deploy_result, "healthz ok, tree matches");
   assert.ok(linear.comments_.some((c) => /healthz ok, tree matches/.test(c.body)), "the result goes on the ticket");
-  assert.match(r.message, /ready to verify at https:\/\/tf-vm\.exe\.xyz\//);
+  assert.match(r.message, /review message.*what is live \(it's live at https:\/\/tf-vm\.exe\.xyz\/\), what to look at.*assumptions/s);
   t = h.store.getTicket("TF-1")!;
   assert.equal(t.state, "verifying");
   assert.equal(t.deploy_url, "https://tf-vm.exe.xyz/");
@@ -384,11 +405,15 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
 test("overlapping files nudge both agents once", async () => {
   linear.issues.push(issue(1, "one"), issue(2, "two"));
   await h.pollOnce();
+  // Agents that already used up their carry-on (stopped twice while working) are alerted, so nudges stay queued.
+  for (const id of ["TF-1", "TF-2"]) {
+    await h.onHook(id, "Stop", {});
+    await h.onHook(id, "Stop", {});
+  }
   agentCommit("TF-1", "shared.ts", "a");
   await h.onHook("TF-1", "Stop", {});
   agentCommit("TF-2", "shared.ts", "b");
   await h.onHook("TF-2", "Stop", {});
-  // Agents are alerted (stopped while working), so nudges stay queued.
   assert.equal(h.store.pendingNudges("TF-1").length, 1);
   assert.equal(h.store.pendingNudges("TF-2").length, 1);
   assert.match(h.store.pendingNudges("TF-2")[0].text, /shared\.ts/);
@@ -837,12 +862,19 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     agentCommit("TF-1", "a.txt", "a");
     assert.equal((await h.ready("TF-1")).ok, true);
     await settle();
+    await h.onHook("TF-1", "UserPromptSubmit", {});
     assert.equal((await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches")).ok, true);
     await settle();
+    // The agent is still writing its review message: the review post waits for it (ASC-109).
+    const posted = slackPosts.length;
+    await h.eva.flush();
+    assert.equal(slackPosts.length, posted);
+    await h.onHook("TF-1", "Stop", {});
     await h.eva.flush();
     assert.equal(slackPosts.at(-1)!.thread, thread);
     assert.match(slackPosts.at(-1)!.text, /^<@UEVA> \*TF-1\* ready for Michael to verify — deployed at https:\/\/tf-vm\.exe\.xyz\//);
     assert.match(slackPosts.at(-1)!.text, /Deploy: healthz ok, tree matches/, "the deploy result is in the review post (ASC-107)");
+    assert.match(slackPosts.at(-1)!.text, /\[\[ship #s[0-9a-f]+\]\]/);
   } finally {
     delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
   }

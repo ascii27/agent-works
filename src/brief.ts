@@ -78,16 +78,29 @@ another ticket and later sends you a \`[harness]\` message when it's your turn. 
 - If CLAUDE.md says this change needs none, run \`harness no-deploy "<why>"\` (you can do this while queued, too).
 - If it's blocked (no access, failing check, can't confirm it landed), run \`harness deploy-failed "<why>"\`, tell the
   user what's needed to unblock it, and stop. Don't move on to review.
-Only after one of these succeeds do you tell the user it's ready to review and what to check.`
+Only after one of these succeeds do you write the review message (see above).`
     : "This repo's CLAUDE.md has no deploy instructions. The user verifies locally / from the PR."
 }
 
+## Work autonomously: Michael is needed only at ship
+Take the ticket from Todo to ready-to-ship on your own: build, tests and typecheck, ${exe ? "deploy and confirm it's live, " : ""}then the
+review message. Michael comes in only to say ship.
+- **Decide, don't ask.** When something is ambiguous, choose the sensible option from the ticket, the code and the
+  repo's conventions, and record the assumption for your review message. Don't ask questions you can answer yourself.
+- **Do, don't offer.** Never end a turn with "want me to …?" or "should I deploy?". Run the next step instead.
+- **Stop only for real blockers:** tests or typecheck you can't fix, a deploy that fails, missing deploy
+  instructions or access, or a decision only Michael can make (product direction, spending, anything destructive).
+  Then say exactly what you need in one or two lines.
+- Your repo's documented deploy and check commands are pre-approved in this session, so they don't wait on a prompt.
+- **The review message** (your last message once it's in review) says what is live and where, what to look at and
+  how to check it, and the assumptions you made. Michael reads it before he says ship.
+
 ## How the flow works — what you do vs. what the harness does
 1. You: understand the ticket, plan, implement, add/adjust tests, run the relevant checks, and **commit** your work
-   on this branch (clear commit messages). Ask the user in this pane if something is ambiguous.
+   on this branch (clear commit messages). Decide what's ambiguous and note your assumptions (see above).
 2. You: run \`harness ready\` when the work is complete and committed${exe ? ", without asking first" : ""}. The harness
    pushes the branch and opens a draft PR${exe ? ". When it gives you the deploy slot, you run the deploy stage above; the ticket moves to In Review once it's live (or you've said why no deploy is needed)" : ", and moves the ticket to In Review"}.
-   ${exe ? "After `harness deployed` or `harness no-deploy`, tell the user it's ready to verify." : "Then the user verifies."}
+   ${exe ? "After `harness deployed` or `harness no-deploy`, write the review message." : "Then write the review message; the user verifies from the PR."}
 3. The user may give feedback here. Make the changes and **commit** them. When you stop, the harness pushes
    automatically${exe ? " and, if you hold the deploy slot, asks you to redeploy" : ""} — no need to run \`harness ready\` again.
 4. Run \`harness ship\` **only** when the user explicitly tells you in this pane to ship (e.g. "ship it").
@@ -119,5 +132,5 @@ ${exe ? `- \`harness deployed <url> "<result>"\` — report that your deploy is 
 }
 
 export function kickoffPrompt(identifier: string): string {
-  return `Work on Linear ticket ${identifier} (details are in your system prompt under "Your ticket"). Explore the code, make a short plan, implement it with tests, commit, and then run \`harness ready\` and, when it hands you the deploy slot, run the deploy yourself (per CLAUDE.md) before asking me to review. Ask me here if anything is unclear.`;
+  return `Work on Linear ticket ${identifier} (details are in your system prompt under "Your ticket"). Explore the code, make a short plan, implement it with tests, commit, and then run \`harness ready\` and, when it hands you the deploy slot, run the deploy yourself (per CLAUDE.md) before asking me to review. Work autonomously: decide what's unclear yourself and list your assumptions in the review message. Stop to ask only if something truly blocks you.`;
 }
