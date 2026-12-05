@@ -946,7 +946,7 @@ test("settings message names every restart-only key readably", () => {
   for (const k of ["port", "agentPort", "publicHost", "dev", "projects", "tmuxSession", "worktreeRoot"]) {
     const m = savedMessage([k]);
     assert.doesNotMatch(m, /undefined|Saved\.\s+(and|changes)/, `${k}: ${m}`);
-    assert.match(m, /^Saved\. The [a-z ]+ changes the next time/, `${k}: ${m}`);
+    assert.match(m, /^Saved\. The [A-Za-z ]+ changes the next time/, `${k}: ${m}`);
   }
   assert.match(savedMessage(["dev", "projects"]), /The dev VM and The project repos change /);
 });
