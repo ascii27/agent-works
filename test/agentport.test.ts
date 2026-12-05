@@ -236,6 +236,23 @@ test("replayRemoteSpool: a failed read keeps the file, and the next run replays 
   assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B", "hook TF-1 C"]);
 });
 
+test("replayRemoteSpool: a read that returns null keeps the file, and the next run replays it exactly once", async () => {
+  const { h, calls, spool, ev } = spoolSetup();
+  let fail = true;
+  const host = (h as any).host;
+  (h as any).host = { ...host, readFile: async (p: string) => (fail ? null : localHost.readFile(p)) };
+  writeFileSync(spool, ev("A") + ev("B"));
+  await assert.rejects(replayRemoteSpool(h as any), /could not read/);
+  assert.deepEqual(calls, []);
+  assert.equal(existsSync(spool + ".replaying"), true);
+
+  fail = false;
+  await replayRemoteSpool(h as any);
+  await replayRemoteSpool(h as any);
+  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B"]);
+  assert.equal(existsSync(spool + ".replaying"), false);
+});
+
 test("replayRemoteSpool: overlapping calls replay each event once", async () => {
   const { h, calls, spool, ev } = spoolSetup();
   writeFileSync(spool, ev("A") + ev("B"));

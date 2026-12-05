@@ -78,9 +78,12 @@ async function replayOnce(h: Harness): Promise<void> {
   if (n) h.store.log(null, "spool-replayed", `${n} event(s) from ${h.host.name}`);
 }
 
-/** Replays one file and removes it. If reading fails it stays, for the next replay. */
+/** Replays one file (known to exist) and removes it. If reading fails it stays, for the next replay. */
 async function replayFile(h: Harness, file: string): Promise<number> {
-  const lines = ((await h.host.readFile(file)) ?? "").split("\n").filter(Boolean);
+  // Over SSH a failed `cat` reads as null too: never treat that as empty, or the rm below would lose the events.
+  const text = await h.host.readFile(file);
+  if (text === null) throw new Error(`could not read ${file} on ${h.host.name}`);
+  const lines = text.split("\n").filter(Boolean);
   for (const line of lines) {
     try {
       const ev = JSON.parse(line);
