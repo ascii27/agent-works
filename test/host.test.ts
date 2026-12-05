@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { exec } from "../src/exec.ts";
 import type { ExecOpts, ExecResult } from "../src/exec.ts";
 import { localHost, sshHost, remoteCommand } from "../src/host.ts";
+import type { Host } from "../src/host.ts";
+import { makeGit } from "../src/git.ts";
+import { makeTmux } from "../src/tmux.ts";
 
 type Call = { cmd: string; args: string[]; opts?: ExecOpts };
 function recorder(result: ExecResult = { code: 0, stdout: "", stderr: "" }) {
@@ -72,4 +75,36 @@ test("localHost readFile/writeFile/size/readFrom/exists/rm round-trip", async ()
   await localHost.rm(f);
   assert.equal(await localHost.exists(f), false);
   assert.equal(await localHost.run("echo", ["hi"]), "hi");
+});
+
+function fakeHost(): { host: Host; calls: Call[] } {
+  const calls: Call[] = [];
+  const ok = { code: 0, stdout: "", stderr: "" };
+  const host = {
+    name: "fake",
+    exec: async (cmd: string, args: string[], opts?: ExecOpts) => (calls.push({ cmd, args, opts }), ok),
+    run: async (cmd: string, args: string[], opts?: ExecOpts) => (calls.push({ cmd, args, opts }), ""),
+  } as unknown as Host;
+  return { host, calls };
+}
+
+test("makeGit issues git through the host", async () => {
+  const { host, calls } = fakeHost();
+  await makeGit(host).pushBranch("/w", "b");
+  assert.deepEqual(calls, [
+    { cmd: "git", args: ["push", "--force-with-lease", "-u", "origin", "HEAD:refs/heads/b"], opts: { cwd: "/w" } },
+  ]);
+});
+
+test("makeTmux paste loads a buffer, pastes it, then presses Enter, all through the host", async () => {
+  const { host, calls } = fakeHost();
+  await makeTmux(host).paste("%1", "hi\nthere");
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0].args.slice(0, 2), ["load-buffer", "-b"]);
+  assert.equal(calls[0].args[3], "-");
+  assert.equal(calls[0].opts?.input, "hi\nthere");
+  assert.deepEqual(calls[1].args.slice(0, 3), ["paste-buffer", "-p", "-d"]);
+  assert.equal(calls[1].args[4], calls[0].args[2]);
+  assert.deepEqual(calls[2].args, ["send-keys", "-t", "%1", "Enter"]);
+  assert.ok(calls.every((c) => c.cmd === "tmux"));
 });

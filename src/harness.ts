@@ -8,6 +8,7 @@ import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts"
 import type { LinearApi, LinearIssue } from "./linear.ts";
 import type { Tmux } from "./tmux.ts";
 import { git as realGit } from "./git.ts";
+import type { Git } from "./git.ts";
 import { gh as realGh } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
 import { KeyedMutex } from "./mutex.ts";
@@ -195,7 +196,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0
 export class Harness {
   readonly linear: LinearApi;
   readonly tmux: Tmux;
-  readonly git: typeof realGit;
+  readonly git: Git;
   readonly gh: typeof realGh;
   readonly shell: NonNullable<Deps["shell"]>;
   readonly home: string;
