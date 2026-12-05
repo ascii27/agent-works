@@ -277,7 +277,9 @@ test("session files land on the agent host", async () => {
   assert.equal(h.sessionDir("TF-1"), dir);
   const launch = readFileSync(join(dir, "launch.sh"), "utf8");
   assert.match(launch, /--permission-mode auto/);
-  assert.match(launch, /export CLAUDE_CODE_OAUTH_TOKEN="\$\(cat ~\/\.agent-works\/claude-oauth-token\)"/);
+  // Mac mode keeps Michael's own login, even if the token file exists here.
+  assert.doesNotMatch(launch, /CLAUDE_CODE_OAUTH_TOKEN/);
+  assert.ok(launch.includes(`export PATH='${localHost.paths.agentWorks}/bin':"$PATH"`), launch);
   assert.ok(hostWrites.includes(join(dir, "launch.sh")) && hostWrites.includes(join(dir, "settings.json")), hostWrites.join("\n"));
   const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
   for (const ev of ["Stop", "PreToolUse", "PermissionDenied"]) {
@@ -288,6 +290,17 @@ test("session files land on the agent host", async () => {
   const pane = [...tmuxF.panes.values()][0] as any;
   assert.equal(pane.env.HARNESS_PORT, String(cfg.agentPort));
   assert.ok(pane.env.PATH.startsWith(`${localHost.paths.agentWorks}/bin:`));
+});
+
+test("on the dev VM, launch.sh signs Claude in with the copied token", async () => {
+  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node" };
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const launch = readFileSync(join(root, "devhome", "sessions", "TF-1", "launch.sh"), "utf8");
+  assert.match(launch, /export CLAUDE_CODE_OAUTH_TOKEN="\$\(cat ~\/\.agent-works\/claude-oauth-token\)"/);
+  assert.match(launch, /^if \[ -f ~\/\.agent-works\/claude-oauth-token \]; then$/m);
+  // tmux doesn't expand $PATH, so the harness CLI goes on PATH in launch.sh only.
+  assert.equal(([...tmuxF.panes.values()][0] as any).env.PATH, undefined);
 });
 
 test("deployable is cached on the ticket", async () => {
