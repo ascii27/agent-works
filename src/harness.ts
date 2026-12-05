@@ -16,6 +16,7 @@ import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
 import { sessionAllowRules } from "./permissions.ts";
 import { baseDeployPrompt, deployInstructions, hasDeployInstructions } from "./deploy.ts";
+import { shq } from "./host.ts";
 
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
 
@@ -188,8 +189,6 @@ export function parseDeployUrl(text: string): string | null {
   const s = text.trim();
   return /^https?:\/\/[^\s'"<>]+$/.test(s) ? s : null;
 }
-
-const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
