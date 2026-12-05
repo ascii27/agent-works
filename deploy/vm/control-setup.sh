@@ -36,7 +36,7 @@ chmod 700 "$STATE"
 
 echo "== systemd user unit"
 mkdir -p "$HOME/.config/systemd/user"
-NODE="$(command -v node)"
+NODE="$(command -v node || true)"
 [ -n "$NODE" ] || { echo "node not found on PATH" >&2; exit 1; }
 NODE="$(readlink -f "$NODE")"
 sed -e "s|@NODEDIR@|$(dirname "$NODE")|g" -e "s|@NODE@|$NODE|g" \

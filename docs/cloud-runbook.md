@@ -25,7 +25,7 @@ Control reaches dev:
 ```bash
 ssh aw-control.exe.xyz 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/aw-dev && cat ~/.ssh/aw-dev.pub'
 ssh exe.dev ssh-key add --vm=aw-dev '<paste that public key>'
-ssh aw-control.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/config && chmod 600 ~/.ssh/config' <<'CFG'
+ssh aw-control.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -q "^Host aw-dev.exe.xyz$" ~/.ssh/config 2>/dev/null || cat >> ~/.ssh/config; } && chmod 600 ~/.ssh/config' <<'CFG'
 Host aw-dev.exe.xyz
   IdentityFile ~/.ssh/aw-dev
   IdentitiesOnly yes
@@ -43,7 +43,7 @@ ssh exe.dev tag cadence-fitness deploy
 ssh exe.dev tag trove-app deploy
 ssh exe.dev tag spruce-cedar deploy
 # NOT eva-board: no agent deploys it until hermes moves.
-ssh aw-dev.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/config && chmod 600 ~/.ssh/config' <<'CFG'
+ssh aw-dev.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -q "^Host \*.exe.xyz$" ~/.ssh/config 2>/dev/null || cat >> ~/.ssh/config; } && chmod 600 ~/.ssh/config' <<'CFG'
 Host *.exe.xyz
   IdentityFile ~/.ssh/deploy
   IdentitiesOnly yes
@@ -53,7 +53,7 @@ CFG
 
 The config only selects the key. What the deploy key can reach is enforced by its exe.dev tag scoping, so it must not reach control or eva-board (checked below).
 
-Checks (each uses BatchMode, IdentitiesOnly, accept-new and an explicit -i key). Run the positive ones and confirm they exit 0; the negative ones are expected to FAIL (non-zero exit, permission denied). A negative check that succeeds is a scoping bug.
+Checks (each uses BatchMode, IdentitiesOnly, accept-new and an explicit -i key). Run the positive ones and confirm they exit 0; the negative ones are expected to FAIL with a non-zero exit AND output containing "Permission denied" (a timeout or DNS error is not a pass). A negative check that succeeds is a scoping bug. The config blocks are guarded, so re-running this step does not duplicate them.
 
 ```bash
 # positive: control -> dev with the aw-dev key
@@ -135,7 +135,7 @@ Check: `ssh aw-control.exe.xyz 'systemctl --user is-active agent-works; journalc
 ## 8. Updating Agent Works itself (never by an agent)
 
 ```bash
-ssh aw-control.exe.xyz 'cd ~/agent-works && git pull --ff-only && npm ci && systemctl --user restart agent-works'
+ssh aw-control.exe.xyz 'cd ~/agent-works && git pull --ff-only && bash deploy/vm/control-setup.sh'   # re-renders the unit (picks up a new node path), npm ci, restarts
 ssh aw-dev.exe.xyz 'cd ~/agent-works && git pull --ff-only && npm ci'    # hook and CLI
 ```
 
