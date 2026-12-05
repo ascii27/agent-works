@@ -108,3 +108,92 @@ test("makeTmux paste loads a buffer, pastes it, then presses Enter, all through 
   assert.deepEqual(calls[2].args, ["send-keys", "-t", "%1", "Enter"]);
   assert.ok(calls.every((c) => c.cmd === "tmux"));
 });
+
+/** A host whose answers depend on the command; records every call. */
+function scriptedHost(answer: (cmd: string, args: string[]) => ExecResult): { host: Host; calls: Call[] } {
+  const calls: Call[] = [];
+  const host = {
+    name: "fake",
+    exec: async (cmd: string, args: string[], opts?: ExecOpts) => (calls.push({ cmd, args, opts }), answer(cmd, args)),
+    run: async (cmd: string, args: string[], opts?: ExecOpts) => {
+      calls.push({ cmd, args, opts });
+      const r = answer(cmd, args);
+      if (r.code !== 0) throw new Error(`${cmd} failed (${r.code})`);
+      return r.stdout.trim();
+    },
+  } as unknown as Host;
+  return { host, calls };
+}
+
+test("makeTmux newAgentPane creates the tmux session first when it is missing (fresh dev VM, reboot)", async () => {
+  for (const exists of [false, true]) {
+    const { host, calls } = scriptedHost((_c, args) => {
+      if (args[0] === "has-session") return { code: exists ? 0 : 1, stdout: "", stderr: "" };
+      if (args[0] === "new-window") return { code: 0, stdout: "%7\n", stderr: "" };
+      if (args[0] === "list-windows") return { code: 0, stdout: "TF-1\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    const pane = await makeTmux(host).newAgentPane({ session: "aw", name: "TF-1", cwd: "/w", command: "launch.sh" });
+    assert.equal(pane, "%7");
+    const verbs = calls.map((c) => c.args[0]);
+    const created = verbs.indexOf("new-session");
+    if (exists) assert.equal(created, -1, verbs.join());
+    else {
+      assert.deepEqual(calls[created].args, ["new-session", "-d", "-s", "aw"]);
+      assert.ok(created < verbs.indexOf("new-window"), verbs.join());
+    }
+  }
+});
+
+test("makeTmux paneStatus throws when the host is unreachable instead of calling the pane missing", async () => {
+  const { host } = scriptedHost(() => ({ code: 255, stdout: "", stderr: "aw-dev unreachable: Connection timed out" }));
+  await assert.rejects(makeTmux(host).paneStatus("%1"), /unreachable/);
+  // No tmux server at all (exit 1) still means the pane is gone.
+  const none = scriptedHost(() => ({ code: 1, stdout: "", stderr: "no server running" }));
+  assert.equal(await makeTmux(none.host).paneStatus("%1"), "missing");
+});
+
+test("git rebase and touchedFiles throw when the host is unreachable", async () => {
+  const { host, calls } = scriptedHost(() => ({ code: 255, stdout: "", stderr: "aw-dev unreachable: Connection timed out" }));
+  const g = makeGit(host);
+  await assert.rejects(g.rebase("/w", "main"), /unreachable/);
+  assert.ok(!calls.some((c) => c.args.includes("--abort")), "no abort on a rebase that never ran");
+  await assert.rejects(g.touchedFiles("/w", "main"), /unreachable/);
+  // A real conflict is still reported as one.
+  const conflict = scriptedHost(() => ({ code: 1, stdout: "CONFLICT", stderr: "" }));
+  assert.deepEqual(await makeGit(conflict.host).rebase("/w", "main"), { ok: false, output: "CONFLICT" });
+});
+
+test("sshHost sets a ConnectTimeout so a dead VM fails fast", async () => {
+  const rec = recorder();
+  await sshHost({ dest: "dev.example", userHome: "/home/u", exec: rec.fn }).exec("true", []);
+  const args = rec.calls[0].args;
+  assert.ok(args.some((a, i) => a === "-o" && args[i + 1] === "ConnectTimeout=10"), args.join(" "));
+});
+
+test("exec decodes a multi-byte character split across output chunks", async () => {
+  // The child writes the first two bytes of 😀, pauses, then the rest: two separate chunks.
+  const script = `const b=Buffer.from("a😀b\\n");process.stdout.write(b.subarray(0,3));setTimeout(()=>process.stdout.write(b.subarray(3)),100);`;
+  const r = await exec(process.execPath, ["-e", script]);
+  assert.equal(r.stdout, "a😀b\n");
+});
+
+test("mirror over ssh keeps multi-byte text intact and offsets in bytes", async () => {
+  const { TranscriptMirror } = await import("../src/mirror.ts");
+  const { readFileSync, writeFileSync, appendFileSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "mirror-ssh-"));
+  const remote = join(dir, "remote.jsonl");
+  // "ssh" runs the remote shell line here, with output arriving in pipe-sized chunks.
+  const ssh = sshHost({ dest: "dev.example", userHome: dir, exec: (_c, args, opts) => exec("/bin/sh", ["-c", args.at(-1)!], opts) });
+  // (GNU `stat -c` is not on macOS; the size check is not what this test is about.)
+  const host: Host = { ...ssh, size: (p) => localHost.size(p) };
+  const m = new TranscriptMirror(host, join(dir, "t"));
+  // Emojis start 2 bytes off a 4-byte boundary, so every pipe-sized chunk boundary lands mid-character.
+  const line = (n: number) => JSON.stringify({ t: "😀".repeat(50_000), n }) + "\n";
+  const full = [1, 2, 3, 4].map(line).join("");
+  writeFileSync(remote, line(1) + line(2));
+  await m.sync("A-1", remote);
+  appendFileSync(remote, line(3) + line(4));
+  await m.sync("A-1", remote);
+  assert.equal(readFileSync(m.localPath("A-1"), "utf8"), full);
+});

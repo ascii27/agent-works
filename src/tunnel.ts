@@ -20,6 +20,7 @@ export function superviseTunnel(o: {
     "-N",
     "-o", "ExitOnForwardFailure=yes",
     "-o", "ServerAliveInterval=15",
+    "-o", "ConnectTimeout=10",
     "-o", "BatchMode=yes",
     "-R", `127.0.0.1:${o.agentPort}:127.0.0.1:${o.agentPort}`,
     o.dest,

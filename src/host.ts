@@ -91,6 +91,7 @@ export function sshHost(o: { dest: string; userHome: string; node?: string; exec
     "-o", "ControlPath=~/.ssh/aw-%C",
     "-o", "ControlPersist=600",
     "-o", "ServerAliveInterval=15",
+    "-o", "ConnectTimeout=10",
     o.dest,
     "--",
   ];

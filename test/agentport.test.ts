@@ -288,6 +288,7 @@ test("superviseTunnel restarts ssh after it exits and replays once the tunnel ho
       "-N",
       "-o", "ExitOnForwardFailure=yes",
       "-o", "ServerAliveInterval=15",
+      "-o", "ConnectTimeout=10",
       "-o", "BatchMode=yes",
       "-R", "127.0.0.1:7879:127.0.0.1:7879",
       "aw-dev.exe.xyz",

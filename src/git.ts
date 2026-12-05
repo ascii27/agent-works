@@ -1,6 +1,12 @@
 import { localHost } from "./host.ts";
 import type { Host } from "./host.ts";
 
+/** Exit 255 is ssh failing to reach the host (git itself never exits 255): an error, not an answer. */
+function reached<T extends { code: number; stderr: string }>(host: Host, r: T): T {
+  if (r.code === 255) throw new Error(r.stderr.trim() || `${host.name} unreachable`);
+  return r;
+}
+
 export function makeGit(host: Host) {
   const git = {
     run: (cwd: string, ...args: string[]) => host.run("git", args, { cwd }),
@@ -48,8 +54,8 @@ export function makeGit(host: Host) {
     /** Files changed on this branch vs base, plus uncommitted/untracked changes. */
     async touchedFiles(cwd: string, base: string): Promise<string[]> {
       const files = new Set<string>();
-      const committed = await host.exec("git", ["diff", "--name-only", `origin/${base}...HEAD`], { cwd });
-      const status = await host.exec("git", ["status", "--porcelain"], { cwd });
+      const committed = reached(host, await host.exec("git", ["diff", "--name-only", `origin/${base}...HEAD`], { cwd }));
+      const status = reached(host, await host.exec("git", ["status", "--porcelain"], { cwd }));
       committed.stdout.split("\n").filter(Boolean).forEach((f) => files.add(f));
       status.stdout
         .split("\n")
@@ -68,7 +74,7 @@ export function makeGit(host: Host) {
 
     /** Rebase onto origin/base. Returns false (and aborts) on conflict. */
     async rebase(cwd: string, base: string): Promise<{ ok: boolean; output: string }> {
-      const r = await host.exec("git", ["rebase", `origin/${base}`], { cwd });
+      const r = reached(host, await host.exec("git", ["rebase", `origin/${base}`], { cwd }));
       if (r.code === 0) return { ok: true, output: r.stdout };
       await host.exec("git", ["rebase", "--abort"], { cwd });
       return { ok: false, output: (r.stdout + r.stderr).trim() };

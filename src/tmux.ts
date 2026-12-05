@@ -75,6 +75,8 @@ export function makeTmux(host: Host): Tmux {
     },
 
     async newAgentPane({ session, name, cwd, command, env = {} }) {
+      // On the dev VM nothing else creates the session (a fresh VM, or after a reboot).
+      if (!(await t.hasSession(session))) await host.run("tmux", ["new-session", "-d", "-s", session]);
       const args = ["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", `${session}:`, "-n", name, "-c", cwd];
       for (const [k, v] of Object.entries(env)) args.push("-e", `${k}=${v}`);
       args.push(command);
@@ -92,6 +94,8 @@ export function makeTmux(host: Host): Tmux {
     async paneStatus(pane) {
       // display-message falls back to the current pane for unknown targets, so look it up explicitly.
       const r = await host.exec("tmux", ["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"]);
+      // 255 is ssh failing, not tmux: we can't tell whether the pane is there, so don't say it's missing.
+      if (r.code === 255) throw new Error(r.stderr.trim() || `${host.name} unreachable`);
       const line = r.stdout.split("\n").find((l) => l.split(" ")[0] === pane);
       if (!line) return "missing";
       return line.endsWith(" 1") ? "dead" : "alive";
