@@ -292,13 +292,17 @@ export class Harness {
     );
     // agentPort defaults to port + 1; when it only follows a port change, `port` already says restart.
     if (next.agentPort !== this.cfg.agentPort && !restart.includes("port")) restart.push("agentPort");
-    if (JSON.stringify(next.dev) !== JSON.stringify(this.cfg.dev)) restart.push("dev");
+    // Project repos are expanded against dev.userHome, so they stay with the running dev until restart.
+    const devChanged = JSON.stringify(next.dev) !== JSON.stringify(this.cfg.dev);
+    if (devChanged) restart.push("dev", "projects");
+    const runningProjects = this.cfg.projects;
     const { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot } = this.cfg;
     Object.assign(this.cfg.claude, next.claude);
     Object.assign(this.cfg.linearStates, next.linearStates);
     Object.assign(this.cfg.slack, next.slack);
     const { claude: _c, linearStates: _l, slack: _s, ...rest } = next;
     Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot });
+    if (devChanged) this.cfg.projects = runningProjects;
     return restart;
   }
 

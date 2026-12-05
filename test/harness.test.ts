@@ -910,3 +910,34 @@ test("eva over Slack: a new ticket's start post, the agent's progress, and [[sta
     delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
   }
 });
+
+function nextCfg(over: Record<string, unknown> = {}): HarnessConfig {
+  return normalizeConfig({ projects: { "Tenant Fit": { repo: "~/dev/x" } }, ...over } as never);
+}
+
+test("applyConfig: changing dev reports it and keeps the running dev and projects", () => {
+  const before = JSON.stringify({ dev: h.cfg.dev, projects: h.cfg.projects });
+  const restart = h.applyConfig(nextCfg({ dev: { ssh: "a@b", userHome: "/home/a" } }));
+  assert.ok(restart.includes("dev"));
+  assert.ok(restart.includes("projects"));
+  assert.equal(JSON.stringify({ dev: h.cfg.dev, projects: h.cfg.projects }), before);
+});
+
+test("applyConfig: explicit agentPort change is reported and not applied", () => {
+  const port = h.cfg.agentPort;
+  const restart = h.applyConfig({ ...structuredClone(h.cfg), agentPort: port + 5 });
+  assert.deepEqual(restart, ["agentPort"]);
+  assert.equal(h.cfg.agentPort, port);
+});
+
+test("applyConfig: publicHost change is reported and not applied", () => {
+  const restart = h.applyConfig({ ...structuredClone(h.cfg), publicHost: "aw.exe.xyz" });
+  assert.deepEqual(restart, ["publicHost"]);
+  assert.equal(h.cfg.publicHost, null);
+});
+
+test("applyConfig: a port-only change reports port, not agentPort", () => {
+  const restart = h.applyConfig({ ...structuredClone(h.cfg), port: h.cfg.port + 10, agentPort: h.cfg.port + 11 });
+  assert.ok(restart.includes("port"));
+  assert.ok(!restart.includes("agentPort"));
+});
