@@ -231,13 +231,24 @@ export async function saveSettings(h: Harness, body: any, file = configPath()) {
   h.store.log(null, "settings-saved", restart.length ? `restart needed for ${restart.join(", ")}` : "applied");
   // A new project or key: look for its tickets now instead of at the next poll.
   if (apiKey || config.projects.some((p) => !before.has(p.linearProject))) void h.pollOnce().catch(() => {});
-  const message = restart.length
-    ? `Saved. ${restart.map((k) => FIELD_NAMES[k]).join(" and ")} ${restart.length === 1 ? "changes" : "change"} the next time you run harness start.`
-    : "Saved. The harness is using the new settings.";
-  return { ok: true, message, restart };
+  return { ok: true, message: savedMessage(restart), restart };
 }
 
-const FIELD_NAMES: Record<string, string> = { port: "The port", tmuxSession: "The tmux session name", worktreeRoot: "The worktree folder" };
+const FIELD_NAMES: Record<string, string> = {
+  port: "The port",
+  agentPort: "The agent port",
+  publicHost: "The public host",
+  dev: "The dev VM",
+  projects: "The project repos",
+  tmuxSession: "The tmux session name",
+  worktreeRoot: "The worktree folder",
+};
+
+export function savedMessage(restart: string[]): string {
+  return restart.length
+    ? `Saved. ${restart.map((k) => FIELD_NAMES[k] ?? `The ${k} setting`).join(" and ")} ${restart.length === 1 ? "changes" : "change"} the next time you run harness start.`
+    : "Saved. The harness is using the new settings.";
+}
 
 /**
  * Handles "/", static assets and /api/*. Returns false for paths it doesn't own.

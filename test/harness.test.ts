@@ -11,7 +11,7 @@ import { runCommand } from "../src/daemon.ts";
 import { hasDeploySection } from "../src/deploy.ts";
 import { viewTicket } from "../src/view.ts";
 import { parseTranscript, lastAssistantText, type TimelineEvent } from "../src/transcript.ts";
-import { webState, sameOrigin, readSettings, saveSettings } from "../src/web.ts";
+import { webState, sameOrigin, readSettings, saveSettings, savedMessage } from "../src/web.ts";
 import { readForm } from "../src/settings.ts";
 import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
 import type { Tmux } from "../src/tmux.ts";
@@ -940,4 +940,13 @@ test("applyConfig: a port-only change reports port, not agentPort", () => {
   const restart = h.applyConfig({ ...structuredClone(h.cfg), port: h.cfg.port + 10, agentPort: h.cfg.port + 11 });
   assert.ok(restart.includes("port"));
   assert.ok(!restart.includes("agentPort"));
+});
+
+test("settings message names every restart-only key readably", () => {
+  for (const k of ["port", "agentPort", "publicHost", "dev", "projects", "tmuxSession", "worktreeRoot"]) {
+    const m = savedMessage([k]);
+    assert.doesNotMatch(m, /undefined|Saved\.\s+(and|changes)/, `${k}: ${m}`);
+    assert.match(m, /^Saved\. The [a-z ]+ changes the next time/, `${k}: ${m}`);
+  }
+  assert.match(savedMessage(["dev", "projects"]), /The dev VM and The project repos change /);
 });
