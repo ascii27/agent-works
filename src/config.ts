@@ -15,6 +15,8 @@ export interface ProjectConfig {
   linearProject: string;
   repo: string;
   baseBranch: string;
+  /** "owner/name" on GitHub; overrides detecting it from the repo's origin. */
+  github?: string;
 }
 
 export interface LinearStateNames {
@@ -70,7 +72,7 @@ type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]>
 export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "publicHost">> & {
   dev?: { ssh?: string; userHome?: string; node?: string } | null;
   publicHost?: string | null;
-  projects: Record<string, { repo: string; baseBranch?: string }>;
+  projects: Record<string, { repo: string; baseBranch?: string; github?: string }>;
 };
 
 export function expandHome(p: string): string {
@@ -136,6 +138,7 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
       linearProject,
       repo: expandPath(p.repo, home),
       baseBranch: p.baseBranch ?? "main",
+      github: p.github?.trim() || undefined,
     })),
   };
 }

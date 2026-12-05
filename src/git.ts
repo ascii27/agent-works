@@ -62,6 +62,10 @@ export function makeGit(host: Host) {
       await host.run("git", ["push", "--force-with-lease", "-u", "origin", `HEAD:refs/heads/${branch}`], { cwd });
     },
 
+    async deleteRemoteBranch(repo: string, branch: string) {
+      await host.exec("git", ["push", "origin", "--delete", branch], { cwd: repo });
+    },
+
     /** Rebase onto origin/base. Returns false (and aborts) on conflict. */
     async rebase(cwd: string, base: string): Promise<{ ok: boolean; output: string }> {
       const r = await host.exec("git", ["rebase", `origin/${base}`], { cwd });

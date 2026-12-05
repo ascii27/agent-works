@@ -7,7 +7,7 @@ import type { LinearApi, LinearIssue } from "./linear.ts";
 import type { Tmux } from "./tmux.ts";
 import { makeGit } from "./git.ts";
 import type { Git } from "./git.ts";
-import { gh as realGh } from "./gh.ts";
+import { gh as realGh, parseSlug } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
 import { KeyedMutex } from "./mutex.ts";
 import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
@@ -301,6 +301,20 @@ export class Harness {
     Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot });
     if (devChanged) this.cfg.projects = runningProjects;
     return restart;
+  }
+
+  private slugs = new Map<string, string>();
+
+  /** The project's GitHub "owner/name": configured, else parsed once from the repo's origin. */
+  async slug(project: ProjectConfig): Promise<string> {
+    if (project.github) return project.github;
+    const cached = this.slugs.get(project.repo);
+    if (cached) return cached;
+    const url = (await this.git.run(project.repo, "remote", "get-url", "origin")).trim();
+    const slug = parseSlug(url);
+    if (!slug) throw new Error(`Can't tell the GitHub repo from origin ${url}`);
+    this.slugs.set(project.repo, slug);
+    return slug;
   }
 
   project(t: Ticket): ProjectConfig {
@@ -769,7 +783,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         await this.git.pushBranch(t.worktree, t.branch);
         const head = await this.git.head(t.worktree);
         const pr = await this.gh.ensureDraftPr(
-          t.worktree,
+          await this.slug(project),
           t.branch,
           project.baseBranch,
           `[${id}] ${t.title}`,
@@ -1070,16 +1084,17 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       await this.git.pushBranch(t.worktree, t.branch);
       const head = await this.git.head(t.worktree);
       this.set(id, { last_pushed_sha: head, note: "waiting for CI" });
-      await this.gh.markReady(t.worktree, t.pr_number!);
+      const slug = await this.slug(project);
+      await this.gh.markReady(slug, t.pr_number!);
 
       const deadline = Date.now() + this.cfg.ciTimeoutMin * 60_000;
       const graceUntil = Date.now() + 60_000; // checks can take a moment to register
       await this.sleep(10_000);
       for (;;) {
-        const c = await this.gh.checks(t.worktree, t.pr_number!);
+        const c = await this.gh.checks(slug, t.pr_number!);
         if (c.status === "pass" || (c.status === "none" && Date.now() > graceUntil)) break;
         if (c.status === "fail") {
-          const logTail = await this.gh.failedLogTail(t.worktree, t.branch).catch(() => "");
+          const logTail = await this.gh.failedLogTail(slug, t.branch).catch(() => "");
           await fail(
             "CI failed",
             `CI failed on PR ${t.pr_url}:\n${c.summary}\n${logTail ? "Failed log tail:\n" + logTail : ""}\nFix it, commit, and tell the user. They will ask you to ship again.`,
@@ -1095,7 +1110,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       }
 
       this.set(id, { note: "merging" });
-      const sha = await this.gh.squashMerge(project.repo, t.pr_number!);
+      const sha = await this.gh.squashMerge(slug, t.pr_number!);
       this.store.log(id, "merged", sha);
       await this.linearSafe("comment", id, () =>
         this.linear.comment(t.linear_id, `🤖 Merged ${t.pr_url}${sha ? ` as \`${sha.slice(0, 7)}\`` : ""}.`),
@@ -1121,7 +1136,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     await this.killAgentPane(t);
     if (state === "done") {
       await this.git.removeWorktree(t.repo, t.worktree, t.branch).catch(() => {});
-      await this.gh.deleteRemoteBranch(t.repo, t.branch).catch(() => {});
+      await this.git.deleteRemoteBranch(t.repo, t.branch).catch(() => {});
     } else {
       // Keep the branch so abandoned work is recoverable.
       await this.git.exec(t.repo, "worktree", "remove", "--force", t.worktree).catch(() => {});

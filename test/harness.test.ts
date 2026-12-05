@@ -15,7 +15,7 @@ import { webState, sameOrigin, readSettings, saveSettings, savedMessage } from "
 import { readForm } from "../src/settings.ts";
 import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
 import type { Tmux } from "../src/tmux.ts";
-import { gh as realGh, type ChecksResult } from "../src/gh.ts";
+import { gh as realGh, parseSlug, type ChecksResult } from "../src/gh.ts";
 import { localHost, type Host } from "../src/host.ts";
 
 const sh = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -183,12 +183,13 @@ beforeEach(() => {
   cfg = normalizeConfig({
     worktreeRoot: join(root, "wt"),
     maxConcurrentAgents: 2,
-    projects: { "Tenant Fit": { repo } },
+    projects: { "Tenant Fit": { repo, github: "o/tf" } },
   });
   linear = new FakeLinear();
   tmuxF = new FakeTmux();
   checks = { status: "pass" };
   merged = [];
+  ghSlugs = [];
   deploys = [];
   slackPosts = [];
   sockets = [];
@@ -197,17 +198,24 @@ beforeEach(() => {
   hostF = recordingHost();
   const fakeGh: typeof realGh = {
     ...realGh,
-    async ensureDraftPr(_cwd, branch) {
+    async ensureDraftPr(slug, branch) {
+      ghSlugs.push(slug);
       return { number: 100 + Number(branch.match(/\d+/)![0]), url: `https://github.com/x/y/pull/${branch}` };
     },
-    async markReady() {},
-    async checks() {
+    async markReady(slug) {
+      ghSlugs.push(slug);
+    },
+    async checks(slug) {
+      ghSlugs.push(slug);
       return checks;
     },
-    async failedLogTail() {
+    async failedLogTail(slug) {
+      ghSlugs.push(slug);
       return "boom";
     },
-    async squashMerge(repoDir, pr) {
+    async squashMerge(slug, pr) {
+      ghSlugs.push(slug);
+      const repoDir = repo;
       // Emulate GitHub squash-merging the branch into main on the remote.
       const id = `TF-${pr - 100}`;
       const t = h.store.getTicket(id)!;
@@ -222,7 +230,6 @@ beforeEach(() => {
       merged.push(pr);
       return sh(tmp, "rev-parse", "HEAD");
     },
-    async deleteRemoteBranch() {},
   };
   const store = new Store(":memory:");
   h = new Harness(cfg, store, {
@@ -239,6 +246,20 @@ beforeEach(() => {
       return { start: () => void (s.started = true), stop: () => void (s.stopped = true), connected: false, lastError: null };
     },
   });
+});
+
+let ghSlugs: string[] = [];
+test("ready fails when origin is not a GitHub remote and no github is configured", async () => {
+  cfg.projects[0].github = undefined;
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const wt = h.store.getTicket("TF-1")!.worktree;
+  writeFileSync(join(wt, "a.txt"), "x");
+  sh(wt, "add", ".");
+  sh(wt, "commit", "-qm", "work");
+  const r = await h.ready("TF-1");
+  assert.equal(r.ok, false);
+  assert.match(r.message, /Can't tell the GitHub repo from origin /);
 });
 
 const settle = () => new Promise((r) => setTimeout(r, 50));
@@ -425,6 +446,7 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   t = h.store.getTicket("TF-1")!;
   assert.equal(t.state, "done", t.note ?? "");
   assert.deepEqual(merged, [101]);
+  assert.ok(ghSlugs.length >= 4 && ghSlugs.every((g) => g === "o/tf"), ghSlugs.join());
   assert.ok(!tmuxF.windows.has("TF-1"));
   assert.ok(!existsSync(t.worktree));
   assert.equal(h.store.leaseHolder(repo), null);
@@ -1031,4 +1053,17 @@ test("settings message names every restart-only key readably", () => {
     assert.match(m, /^Saved\. The [A-Za-z ]+ changes the next time/, `${k}: ${m}`);
   }
   assert.match(savedMessage(["dev", "projects"]), /The dev VM and The project repos change /);
+});
+
+test("parseSlug reads owner/name from remote URLs", () => {
+  for (const u of [
+    "git@github.com:o/n.git",
+    "https://github.com/o/n",
+    "https://github.com/o/n.git",
+    "ssh://git@github.com/o/n",
+    "https://git.int.exe.xyz/o/n",
+  ])
+    assert.equal(parseSlug(u), "o/n", u);
+  assert.equal(parseSlug("/tmp/x/remote.git"), null);
+  assert.equal(parseSlug("garbage"), null);
 });
