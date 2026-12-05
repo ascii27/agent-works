@@ -52,16 +52,20 @@ export function webKey(home: string): string {
   return k;
 }
 
-export function webUrl(port: number, key: string) {
-  return `http://127.0.0.1:${port}/?key=${key}`;
+export function webUrl(port: number, key: string, publicHost: string | null = null) {
+  return publicHost ? `https://${publicHost}/?key=${key}` : `http://127.0.0.1:${port}/?key=${key}`;
 }
 
-/** Rejects requests that didn't come from our own origin (DNS rebinding, cross-site POSTs). Applies to every route. */
-export function sameOrigin(req: IncomingMessage, port: number): boolean {
+/**
+ * Rejects requests that didn't come from our own origin (DNS rebinding, cross-site POSTs). Applies to every route.
+ * With a public host (the board behind exe.dev's HTTPS proxy), that host and its https origin count as ours too.
+ */
+export function sameOrigin(req: IncomingMessage, port: number, publicHost: string | null = null): boolean {
   const ok = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-  if (!ok.has(String(req.headers.host ?? ""))) return false;
+  const host = String(req.headers.host ?? "");
+  if (!ok.has(host) && !(publicHost && host === publicHost)) return false;
   const origin = req.headers.origin;
-  if (origin && !ok.has(origin.replace(/^https?:\/\//, ""))) return false;
+  if (origin && !ok.has(origin.replace(/^https?:\/\//, "")) && !(publicHost && origin === `https://${publicHost}`)) return false;
   return true;
 }
 

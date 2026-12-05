@@ -72,7 +72,7 @@ async function start() {
   await exec("tmux", ["set-option", "-t", s, "status-right-length", "80"]);
   // Click a pane to focus it / drag borders to resize (session-scoped).
   await exec("tmux", ["set-option", "-t", s, "mouse", "on"]);
-  console.log(`Agent Works (web): ${webUrl(cfg.port, webKey(HARNESS_HOME))}  (or run \`harness web\`)`);
+  console.log(`Agent Works (web): ${webUrl(cfg.port, webKey(HARNESS_HOME), cfg.publicHost)}  (or run \`harness web\`)`);
 
   if (process.env.TMUX) spawnSync("tmux", ["switch-client", "-t", `${s}:dashboard`], { stdio: "inherit" });
   else spawnSync("tmux", ["attach-session", "-t", `${s}:dashboard`], { stdio: "inherit" });
@@ -135,7 +135,7 @@ async function main() {
     case "stop":
       return stop();
     case "web": {
-      const url = webUrl(await port(), webKey(HARNESS_HOME));
+      const url = webUrl(await port(), webKey(HARNESS_HOME), (await loadConfig()).publicHost);
       if (!(await daemonUp())) console.error("The daemon isn't running yet. Run `harness start` first.");
       console.log(url);
       spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore" });
