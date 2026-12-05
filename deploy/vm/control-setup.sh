@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Set up the Agent Works "control" VM (where the daemon and board run). Run on control as exedev. Idempotent.
+#   bash control-setup.sh
+set -euo pipefail
+
+REPO_URL="${AW_REPO_URL:-https://github.com/ascii27/agent-works}"
+AW_DIR="${AW_DIR:-$HOME/agent-works}"
+STATE="$HOME/.agent-works"
+
+echo "== packages"
+for c in node npm git; do
+  command -v "$c" >/dev/null 2>&1 || { echo "missing on PATH: $c" >&2; exit 1; }
+done
+if ! command -v gh >/dev/null 2>&1; then
+  sudo mkdir -p -m 755 /etc/apt/keyrings
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
+  sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+    | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+  sudo apt-get update -y
+  sudo apt-get install -y gh
+fi
+
+echo "== agent-works checkout"
+if [ -d "$AW_DIR/.git" ]; then
+  git -C "$AW_DIR" pull --ff-only
+else
+  git clone "$REPO_URL" "$AW_DIR"
+fi
+(cd "$AW_DIR" && npm ci)
+
+echo "== state directory"
+mkdir -p "$STATE"
+chmod 700 "$STATE"
+
+echo "== systemd user unit"
+mkdir -p "$HOME/.config/systemd/user"
+install -m 644 "$AW_DIR/deploy/vm/agent-works.service" "$HOME/.config/systemd/user/agent-works.service"
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable agent-works.service
+
+if [ ! -s "$STATE/.env" ] || [ ! -s "$STATE/config.yaml" ]; then
+  echo "NOTE: $STATE/.env and $STATE/config.yaml are not in place yet; the service is enabled but not started."
+  echo "      Finish docs/cloud-runbook.md steps 3-6, then: systemctl --user start agent-works"
+else
+  systemctl --user restart agent-works.service
+  echo "service restarted"
+fi
+echo "control setup done"

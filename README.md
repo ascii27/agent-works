@@ -229,6 +229,10 @@ State is kept in `~/.agent-works/`:
 | `spool/` | hook events received while the daemon was down |
 | `web-key` | key for the web board (delete it and restart the daemon to sign every browser out) |
 
+## Running on exe.dev
+
+To run the daemon on an exe.dev control VM with agents on a dev VM, follow `docs/cloud-runbook.md` (scripts in `deploy/vm/`).
+
 ## Development
 
 ```bash
