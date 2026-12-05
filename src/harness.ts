@@ -10,6 +10,7 @@ import type { Git } from "./git.ts";
 import { gh as realGh, parseSlug } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
 import { KeyedMutex } from "./mutex.ts";
+import { TranscriptMirror } from "./mirror.ts";
 import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
 import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
@@ -198,6 +199,8 @@ export class Harness {
   readonly home: string;
   readonly sleep: (ms: number) => Promise<void>;
   private locks = new KeyedMutex();
+  /** Local copy of dev-VM transcripts (unused in Mac mode). */
+  readonly mirror: TranscriptMirror;
   nextPollAt = 0;
   lastPollError: string | null = null;
   readonly eva: EvaNotifier;
@@ -218,6 +221,7 @@ export class Harness {
     this.gh = deps.gh ?? realGh;
     this.shell = deps.shell ?? ((cmd, cwd, logFile, env) => hostShell(this.host, cmd, cwd, logFile, env));
     this.home = deps.home ?? HARNESS_HOME;
+    this.mirror = new TranscriptMirror(this.host, join(this.home, "transcripts"));
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     const botToken = () => process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
     const evaDeps: EvaDeps = {
@@ -229,7 +233,7 @@ export class Harness {
       ticket: (id) => this.store.getTicket(id),
       tickets: () => this.store.allTickets(),
       save: (id, patch) => void this.store.updateTicket(id, patch),
-      lastWords: (t) => lastAssistantText(readTimeline(t.transcript_path)),
+      lastWords: (t) => lastAssistantText(readTimeline(this.transcriptFile(t))),
       post: deps.slackPost ?? ((text, thread) => postMessage(botToken()!, this.cfg.slack.channel!, text, thread)),
       log: (ticket, kind, detail) => this.store.log(ticket, kind, detail),
     };
@@ -604,12 +608,29 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
 
   // ------------------------------------------------------------------ hooks
 
+  /** The file readTimeline should read: Claude's own transcript on this Mac, else the local mirror of the dev VM's. */
+  transcriptFile(t: Ticket): string | null {
+    if (!this.cfg.dev) return t.transcript_path;
+    return t.transcript_path ? this.mirror.localPath(t.identifier) : null;
+  }
+
+  /** Copy new transcript lines from the dev VM; failures are logged, never thrown. */
+  private async syncTranscript(id: string): Promise<void> {
+    if (!this.cfg.dev) return;
+    try {
+      await this.mirror.sync(id, this.store.getTicket(id)?.transcript_path ?? null);
+    } catch (e) {
+      this.store.log(id, "mirror-error", e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async onHook(id: string, event: string, payload: any): Promise<void> {
     const t = this.store.getTicket(id);
     if (!t) return;
     if (payload?.transcript_path && payload.transcript_path !== t.transcript_path) {
       this.store.updateTicket(id, { transcript_path: payload.transcript_path });
     }
+    void this.syncTranscript(id);
     switch (event) {
       case "PreToolUse":
       case "PermissionRequest": {
@@ -1224,6 +1245,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         }
       }
       await this.deliverNudges(t.identifier).catch(() => {});
+      if (CODING_STATES.includes(t.state) || t.state === "verifying" || t.state === "deploying") void this.syncTranscript(t.identifier);
       if (t.state === "merge_queued") repos.add(t.repo);
     }
     this.eva.heartbeats();

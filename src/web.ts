@@ -118,7 +118,7 @@ export async function webState(h: Harness) {
   const active = h.store.activeTickets();
   const tickets = [];
   for (const t of active) {
-    const events = readTimeline(t.transcript_path);
+    const events = readTimeline(h.transcriptFile(t));
     const ask = t.ask ? JSON.parse(t.ask) : null;
     tickets.push(
       viewTicket(t, {
@@ -302,7 +302,7 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     if (req.method === "GET" && m) {
       const t = h.store.getTicket(m[1]);
       if (!t) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
-      const events = readTimeline(t.transcript_path);
+      const events = readTimeline(h.transcriptFile(t));
       return json(res, 200, { events: events.slice(-400), total: events.length }), true;
     }
     m = path.match(/^\/api\/screen\/([A-Z][A-Z0-9]*-\d+)$/);

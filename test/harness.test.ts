@@ -1,6 +1,6 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -1066,4 +1066,29 @@ test("parseSlug reads owner/name from remote URLs", () => {
     assert.equal(parseSlug(u), "o/n", u);
   assert.equal(parseSlug("/tmp/x/remote.git"), null);
   assert.equal(parseSlug("garbage"), null);
+});
+
+test("transcriptFile: Mac mode reads Claude's own file, dev mode reads the mirror", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const own = join(root, "own.jsonl");
+  h.store.updateTicket("TF-1", { transcript_path: own });
+  assert.equal(h.transcriptFile(h.store.getTicket("TF-1")!), own);
+  h.cfg.dev = { ssh: "a@b", userHome: "/home/a" } as never;
+  assert.equal(h.transcriptFile(h.store.getTicket("TF-1")!), join(root, "home", "transcripts", "TF-1.jsonl"));
+});
+
+test("dev mode: a hook mirrors the transcript and a mirror failure never throws out of onHook", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.cfg.dev = { ssh: "a@b", userHome: "/home/a" } as never;
+  const own = join(root, "own.jsonl");
+  writeFileSync(own, JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "héllo" }] } }) + "\n");
+  await h.onHook("TF-1", "Stop", { transcript_path: own });
+  await settle();
+  assert.match(readFileSync(h.mirror.localPath("TF-1"), "utf8"), /héllo/);
+  const bad = join(root, "bad");
+  mkdirSync(bad);
+  await h.onHook("TF-1", "Stop", { transcript_path: bad }); // a directory: reading fails
+  await settle();
 });
