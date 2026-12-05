@@ -34,6 +34,14 @@ Runs at **https://app.exe.xyz** (private; never \`share set-public\`). Deploy = 
   assert.deepEqual(documentedCommands(md), ["docker compose up -d --build", "ssh exe.dev share port app 8000", "harness deployed"]);
 });
 
+test("a warning in bold or italics is still a warning", () => {
+  const md = `## Deploy
+
+Do **not** run \`ssh exe.dev share port app 8001\` to expose the second app. _Never_ run \`npm run nuke\`. Then run \`./scripts/deploy.sh\`.
+`;
+  assert.deepEqual(documentedCommands(md), ["./scripts/deploy.sh"]);
+});
+
 test("a deploy mentioned in a paragraph elsewhere counts; checks count anywhere; other commands don't", () => {
   const md = `# Repo
 

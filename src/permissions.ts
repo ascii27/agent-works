@@ -94,7 +94,8 @@ export function documentedCommands(markdown: string): string[] {
       continue;
     }
     for (const sentence of b.text.split(/(?<=[.!?])\s+(?=[A-Z(])/)) {
-      if (NEGATED.test(sentence)) continue;
+      // Emphasis markers go first: "Do **not** run" is as much a warning as "Do not run".
+      if (NEGATED.test(sentence.replace(/[*_]+/g, ""))) continue;
       const deployHere = b.deploySection || /\bdeploy/i.test(sentence);
       for (const m of sentence.matchAll(/`([^`\n]+)`/g)) {
         const c = asCommand(m[1]);
