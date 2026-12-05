@@ -111,6 +111,8 @@ let checks: ChecksResult;
 let merged: number[];
 /** Headless base-branch deploys the harness ran (branch deploys are done by the agent). */
 let deploys: { cmd: string; mode: string; cwd: string }[];
+/** What the headless base-branch deploy writes to stderr. */
+let deployStderr: string;
 let slackPosts: { text: string; thread: string | null }[];
 let sockets: { appToken: string; started: boolean; stopped: boolean }[];
 /** The agent machine: this one, with its harness home under the test root. Counts file reads and writes. */
@@ -134,7 +136,7 @@ function recordingHost(): Host {
       // The headless base-branch deploy: recorded, not run.
       if (cmd === "bash" && args[0] === "-lc") {
         deploys.push({ cmd: args[1], mode: String(opts?.env?.HARNESS_MODE), cwd: String(opts?.cwd) });
-        return { code: 0, stdout: "ok\nDEPLOYED https://tf-vm.exe.xyz/\n", stderr: "" };
+        return { code: 0, stdout: "ok\nDEPLOYED https://tf-vm.exe.xyz/\n", stderr: deployStderr };
       }
       return localHost.exec(cmd, args, opts);
     },
@@ -191,6 +193,7 @@ beforeEach(() => {
   merged = [];
   ghSlugs = [];
   deploys = [];
+  deployStderr = "";
   slackPosts = [];
   sockets = [];
   hostReads = 0;
@@ -322,6 +325,48 @@ test("on the dev VM, launch.sh signs Claude in with the copied token", async () 
   assert.match(launch, /^if \[ -f ~\/\.agent-works\/claude-oauth-token \]; then$/m);
   // tmux doesn't expand $PATH, so the harness CLI goes on PATH in launch.sh only.
   assert.equal(([...tmuxF.panes.values()][0] as any).env.PATH, undefined);
+});
+
+test("on the dev VM, the base redeploy signs claude in from the token file, never with the token in argv", async () => {
+  await h.releaseDeploy(repo);
+  assert.match(deploys[0].cmd, /^claude -p /, "Mac mode keeps Michael's own login");
+  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node" };
+  await h.releaseDeploy(repo);
+  const cmd = deploys[1].cmd;
+  assert.ok(
+    cmd.startsWith(`if [ -f ~/.agent-works/claude-oauth-token ]; then export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"; fi; claude -p `),
+    cmd,
+  );
+});
+
+test("base redeploy success comes from claude's stdout, however much it wrote to stderr", async () => {
+  deployStderr = Array.from({ length: 30 }, (_, i) => `warning ${i}`).join("\n") + "\n";
+  await h.releaseDeploy(repo);
+  const kinds = h.store.recentEvents(20).map((e) => e.kind);
+  assert.ok(kinds.includes("deploy-main") && !kinds.includes("deploy-main-failed"), kinds.join());
+});
+
+test("an unreachable dev VM is one daemon-level log, not a session-down alert on every ticket", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  h.store.updateTicket("TF-1", { busy: 1 });
+  const real = tmuxF.paneStatus.bind(tmuxF);
+  tmuxF.paneStatus = async () => {
+    throw new Error("aw-dev unreachable: Connection timed out");
+  };
+  await h.tick();
+  await h.tick();
+  for (const id of ["TF-1", "TF-2"]) assert.equal(h.store.getTicket(id)!.alert, null, id);
+  assert.equal(h.store.getTicket("TF-1")!.busy, 1);
+  const down = h.store.recentEvents(50).filter((e) => e.kind === "host-unreachable");
+  assert.equal(down.length, 1);
+  assert.match(down[0].detail ?? "", /unreachable/);
+  assert.equal(h.hostError, "aw-dev unreachable: Connection timed out");
+  // Back: logged once, and the ticks go on as before.
+  tmuxF.paneStatus = real;
+  await h.tick();
+  assert.equal(h.hostError, null);
+  assert.equal(h.store.recentEvents(50).filter((e) => e.kind === "host-reachable").length, 1);
 });
 
 test("deployable is cached on the ticket", async () => {

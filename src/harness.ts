@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { HARNESS_HOME, projectFor, type HarnessConfig, type ProjectConfig } from "./config.ts";
 import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts";
 import type { LinearApi, LinearIssue } from "./linear.ts";
-import type { Tmux } from "./tmux.ts";
+import type { PaneStatus, Tmux } from "./tmux.ts";
 import { makeGit } from "./git.ts";
 import type { Git } from "./git.ts";
 import { gh as realGh, parseSlug } from "./gh.ts";
@@ -156,12 +156,16 @@ const DEV_TOKEN = `if [ -f ~/.agent-works/claude-oauth-token ]; then
 fi
 `;
 
+/** The same sign-in on one line, for the headless base redeploy on the dev VM. The token is read there, never sent. */
+const DEV_TOKEN_LINE = `if [ -f ~/.agent-works/claude-oauth-token ]; then export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"; fi; `;
+
 /** Runs `bash -lc cmd` on the host; the command, its output and exit code go to the (local) log file. */
 async function hostShell(host: Host, cmd: string, cwd: string, logFile: string, env: Record<string, string>): Promise<number> {
   mkdirSync(dirname(logFile), { recursive: true });
   appendFileSync(logFile, `$ ${cmd}\n# cwd: ${cwd} on ${host.name}\n# ${new Date().toISOString()}\n`);
   const r = await host.exec("bash", ["-lc", cmd], { cwd, env, timeoutMs: 30 * 60_000 });
-  appendFileSync(logFile, `${r.stdout}${r.stderr}\n# exit ${r.code}\n`);
+  // stdout last, so the log's tail is claude's final message (the DEPLOYED / DEPLOY FAILED line), not stderr noise.
+  appendFileSync(logFile, `${r.stderr}${r.stdout}\n# exit ${r.code}\n`);
   return r.code;
 }
 
@@ -203,6 +207,8 @@ export class Harness {
   readonly mirror: TranscriptMirror;
   nextPollAt = 0;
   lastPollError: string | null = null;
+  /** Set while the agents' machine can't be reached (last tick's error); null when it can. */
+  hostError: string | null = null;
   readonly eva: EvaNotifier;
   /** Michael's and Eva's replies in the tickets' Slack threads. */
   readonly evaInbox: EvaInbox;
@@ -1001,7 +1007,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         try {
           if (!(await readClaudeMds(this.host, dir)).some(hasDeploySection)) return;
           const log = this.logFile("_main", basename(repo));
-          const cmd = ["claude", "-p", shq(baseDeployPrompt(project.baseBranch)), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
+          const cmd = (this.cfg.dev ? DEV_TOKEN_LINE : "") + ["claude", "-p", shq(baseDeployPrompt(project.baseBranch)), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
           const code = await this.shell(cmd, dir, log, { HARNESS_BRANCH: project.baseBranch, HARNESS_BASE_BRANCH: project.baseBranch, HARNESS_MODE: "main" });
           const out = tail(log, 20);
           const ok = code === 0 && /^DEPLOYED\b/m.test(out) && !/DEPLOY FAILED/.test(out);
@@ -1230,7 +1236,21 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     for (const t of this.store.activeTickets()) {
       if (t.state === "failed") continue;
       const pane = t.pane_id;
-      if (!pane || (await this.tmux.paneStatus(pane)) !== "alive") {
+      let status: PaneStatus | null = null;
+      try {
+        status = pane ? await this.tmux.paneStatus(pane) : null;
+      } catch (e) {
+        // The agents' machine is out of reach (SSH): say so once, and leave every ticket as it is until it's back.
+        const msg = (e as Error).message;
+        if (this.hostError === null) this.store.log(null, "host-unreachable", msg);
+        this.hostError = msg;
+        return;
+      }
+      if (pane && this.hostError !== null) {
+        this.store.log(null, "host-reachable", this.host.name);
+        this.hostError = null;
+      }
+      if (!pane || status !== "alive") {
         const msg = SESSION_DOWN_ALERT;
         if (t.alert !== msg && t.state !== "merging") this.set(t.identifier, { alert: msg, busy: 0 });
         continue;
