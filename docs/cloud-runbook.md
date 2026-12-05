@@ -96,7 +96,7 @@ ssh aw-control.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent
 ssh aw-dev.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-works; GIT_NAME="Your Name" GIT_EMAIL=you@example.com bash ~/agent-works/deploy/vm/dev-setup.sh'
 ```
 
-(`AW_REPO_URL` overrides the repo URL.) `dev-setup.sh` fails loudly if `ANTHROPIC_API_KEY` or `apiKeyHelper` is present; fix that, never work around it. Control's service is enabled but not started until step 6.
+(`AW_REPO_URL` overrides the repo URL.) `dev-setup.sh` checks auth before it changes anything, and fails loudly (naming what it found, never its value) if a login shell sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`, or `~/.claude/settings.json` / `settings.local.json` has `apiKeyHelper` or an `env` block setting any `ANTHROPIC_*`; fix that, never work around it. It also installs an sshd drop-in (`/etc/ssh/sshd_config.d/agent-works.conf`: `ClientAliveInterval 15`, `ClientAliveCountMax 3`) so a dead control connection, and its reverse forward of the agent port, is dropped within about 45 s. Control's service is enabled but not started until step 6.
 
 Then clone each project repo on dev at the path the config will name (`projects.*.repo`), for example `ssh aw-dev.exe.xyz 'git clone git@github.com:<owner>/tenant-fit.git ~/tenant-fit'`.
 
@@ -158,11 +158,23 @@ Once control is live: `harness stop` (or quit the tmux session) on the Mac. Remo
 
 Check: only one daemon is running (`ssh aw-control.exe.xyz 'systemctl --user is-active agent-works'`; none on the Mac).
 
+## Before cutover (Task 9) checks
+
+Check these on the real VMs before retiring the Mac daemon:
+
+- [ ] The exe.dev HTTPS proxy as the board sees it: log a request's `Host`, remote address and any `X-Forwarded-*` headers. `fromThisMachine` must be false for every request that came through the proxy (`curl https://aw-control.exe.xyz/state` returns 403), while `harness status` on control itself still works.
+- [ ] The token and model on a real base redeploy: after a merge, the headless `claude -p` on dev signs in with `CLAUDE_CODE_OAUTH_TOKEN` from `~/.agent-works/claude-oauth-token`, uses the configured `--model`, and its log on control ends with `DEPLOYED <url>`.
+- [ ] Dev reboot recovery: reboot dev with a ticket active. The next agent start (or `r` restart) recreates the tmux session; the tunnel re-binds the agent port on dev (`ssh aw-dev.exe.xyz 'ss -ltn | grep <agentPort>'`); hooks spooled meanwhile are replayed; the board showed one "host-unreachable" event, not a session-down alert per ticket, while dev was down.
+- [ ] Folder trust: whether the worktree-root trust from `dev-setup.sh` covers each per-ticket worktree (no trust prompt on the first ticket). See step 4.
+- [ ] sshd keepalive on dev: `ssh aw-dev.exe.xyz 'sudo sshd -T | grep -i clientalive'` shows `clientaliveinterval 15` and `clientalivecountmax 3`.
+
 ## Known limits
 
 - Any process on dev can act as any active ticket for the agent commands (red-team in ASC-119).
 - The tunnel ssh may be orphaned if the daemon is killed by signal; stop the service, then kill it before restarting: `ssh aw-control.exe.xyz "systemctl --user stop agent-works; pkill -f '[s]sh .*-R 127.0.0.1'"` (the bracket keeps pkill from matching its own command line).
 - Spool replay is at-most-once if a replayed hook throws.
+- Spool replay can replay a stale `PermissionRequest` while the agent is already working again (the prompt it asked about is gone).
+- Spool replay removes the file only after replaying it: if the daemon dies between the two, the next replay repeats those events (a small duplicate window).
 
 ## Phase 1 results
 
