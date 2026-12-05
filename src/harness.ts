@@ -287,13 +287,18 @@ export class Harness {
    * updated in place because the poll loop and the Linear client hold references to them.
    */
   applyConfig(next: HarnessConfig): string[] {
-    const restart = (["port", "tmuxSession", "worktreeRoot"] as const).filter((k) => next[k] !== this.cfg[k]);
-    const { port, tmuxSession, worktreeRoot } = this.cfg;
+    const restart: string[] = (["port", "publicHost", "tmuxSession", "worktreeRoot"] as const).filter(
+      (k) => next[k] !== this.cfg[k],
+    );
+    // agentPort defaults to port + 1; when it only follows a port change, `port` already says restart.
+    if (next.agentPort !== this.cfg.agentPort && !restart.includes("port")) restart.push("agentPort");
+    if (JSON.stringify(next.dev) !== JSON.stringify(this.cfg.dev)) restart.push("dev");
+    const { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot } = this.cfg;
     Object.assign(this.cfg.claude, next.claude);
     Object.assign(this.cfg.linearStates, next.linearStates);
     Object.assign(this.cfg.slack, next.slack);
     const { claude: _c, linearStates: _l, slack: _s, ...rest } = next;
-    Object.assign(this.cfg, rest, { port, tmuxSession, worktreeRoot });
+    Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot });
     return restart;
   }
 
