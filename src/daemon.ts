@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { configPath, HARNESS_HOME, loadConfig } from "./config.ts";
 import { Store } from "./store.ts";
 import { Linear } from "./linear.ts";
-import { tmux } from "./tmux.ts";
+import { makeTmux } from "./tmux.ts";
+import { makeGit } from "./git.ts";
+import { localHost, sshHost } from "./host.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
 import { slackEnabled } from "./eva.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
@@ -106,9 +108,13 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   const apiKey = process.env.LINEAR_API_KEY;
   if (!apiKey && !overrides.linear) throw new Error("LINEAR_API_KEY is not set (create a personal API key in Linear → Settings → API)");
   const store = new Store(join(HARNESS_HOME, "state.db"));
+  // With a dev VM, the agents (worktrees, tmux, claude) live there and the daemon reaches it over SSH.
+  const host = cfg.dev ? sshHost({ dest: cfg.dev.ssh, userHome: cfg.dev.userHome, node: cfg.dev.node }) : localHost;
   const h = new Harness(cfg, store, {
     linear: overrides.linear ?? new Linear(apiKey!, cfg.linearStates),
-    tmux,
+    host,
+    git: makeGit(host),
+    tmux: makeTmux(host),
     ...overrides,
   });
 

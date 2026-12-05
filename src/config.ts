@@ -78,7 +78,7 @@ export function expandHome(p: string): string {
 }
 
 /** `~` against the dev VM's home (POSIX, no local resolve) or, locally, against this machine's. */
-function expandPath(p: string, userHome: string | null): string {
+export function expandPath(p: string, userHome: string | null): string {
   if (userHome === null) return resolve(expandHome(p));
   return p === "~" ? userHome : p.startsWith("~/") ? `${userHome.replace(/\/$/, "")}/${p.slice(2)}` : p;
 }

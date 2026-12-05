@@ -172,6 +172,10 @@ async function act(h: Harness, body: any) {
 }
 
 /** The settings form's data: the config file's values, plus what the form needs to explain them. */
+/** The repo check runs where the agents work; an unreachable dev VM reads as a missing repo, not an error. */
+const repoCheck = (h: Harness, repo: string, baseBranch: string) =>
+  checkRepo(h.host, repo, baseBranch, h.cfg.dev?.userHome ?? null).catch(() => ({ exists: false, git: false, branch: false, deploy: false }));
+
 export async function readSettings(h: Harness, file = configPath()) {
   const form = readForm(file);
   const onFile = await loadConfig().catch(() => null);
@@ -187,7 +191,7 @@ export async function readSettings(h: Harness, file = configPath()) {
     // Saved, but the running daemon still uses the old value until it restarts.
     restartNeeded: onFile ? RESTART_FIELDS.filter((k) => onFile[k] !== h.cfg[k]) : [],
     running: Object.fromEntries(RESTART_FIELDS.map((k) => [k, k === "worktreeRoot" ? tildify(h.cfg[k]) : h.cfg[k]])),
-    checks: form.projects.map((p) => checkRepo(p.repo, p.baseBranch)),
+    checks: await Promise.all(form.projects.map((p) => repoCheck(h, p.repo, p.baseBranch))),
     busyProjects: [...new Set(active.map((t) => t.project))],
   };
 }
@@ -310,7 +314,7 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;
     if (req.method === "POST" && path === "/api/settings/check") {
       const b = await readJson(req);
-      return json(res, 200, checkRepo(String(b?.repo ?? ""), String(b?.baseBranch ?? "main"))), true;
+      return json(res, 200, await repoCheck(h, String(b?.repo ?? ""), String(b?.baseBranch ?? "main"))), true;
     }
     if (req.method === "POST" && path === "/api/settings/slack") {
       // Uses what's typed in the form if anything, else the saved values, so it works before saving.

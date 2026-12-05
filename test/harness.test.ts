@@ -16,6 +16,7 @@ import { readForm } from "../src/settings.ts";
 import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
 import type { Tmux } from "../src/tmux.ts";
 import { gh as realGh, type ChecksResult } from "../src/gh.ts";
+import { localHost, type Host } from "../src/host.ts";
 
 const sh = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
@@ -112,6 +113,33 @@ let merged: number[];
 let deploys: { cmd: string; mode: string; cwd: string }[];
 let slackPosts: { text: string; thread: string | null }[];
 let sockets: { appToken: string; started: boolean; stopped: boolean }[];
+/** The agent machine: this one, with its harness home under the test root. Counts file reads and writes. */
+let hostF: Host;
+let hostReads: number;
+let hostWrites: string[];
+
+function recordingHost(): Host {
+  return {
+    ...localHost,
+    paths: { ...localHost.paths, harnessHome: join(root, "devhome") },
+    async readFile(p) {
+      hostReads++;
+      return localHost.readFile(p);
+    },
+    async writeFile(p, content, mode) {
+      hostWrites.push(p);
+      return localHost.writeFile(p, content, mode);
+    },
+    async exec(cmd, args, opts) {
+      // The headless base-branch deploy: recorded, not run.
+      if (cmd === "bash" && args[0] === "-lc") {
+        deploys.push({ cmd: args[1], mode: String(opts?.env?.HARNESS_MODE), cwd: String(opts?.cwd) });
+        return { code: 0, stdout: "ok\nDEPLOYED https://tf-vm.exe.xyz/\n", stderr: "" };
+      }
+      return localHost.exec(cmd, args, opts);
+    },
+  };
+}
 
 function issue(n: number, title: string): LinearIssue {
   return {
@@ -164,6 +192,9 @@ beforeEach(() => {
   deploys = [];
   slackPosts = [];
   sockets = [];
+  hostReads = 0;
+  hostWrites = [];
+  hostF = recordingHost();
   const fakeGh: typeof realGh = {
     ...realGh,
     async ensureDraftPr(_cwd, branch) {
@@ -198,6 +229,7 @@ beforeEach(() => {
     linear,
     tmux: tmuxF,
     gh: fakeGh,
+    host: hostF,
     home: join(root, "home"),
     sleep: async () => {},
     slackPost: async (text, thread) => (slackPosts.push({ text, thread }), `${1000 + slackPosts.length}`),
@@ -205,12 +237,6 @@ beforeEach(() => {
       const s = { appToken: d.appToken, started: false, stopped: false };
       sockets.push(s);
       return { start: () => void (s.started = true), stop: () => void (s.stopped = true), connected: false, lastError: null };
-    },
-    shell: async (cmd, cwd, logFile, env) => {
-      deploys.push({ cmd, mode: env.HARNESS_MODE, cwd });
-      execFileSync("mkdir", ["-p", join(logFile, "..")]);
-      writeFileSync(logFile, `ok\nDEPLOYED https://tf-vm.exe.xyz/\n`);
-      return 0;
     },
   });
 });
@@ -242,6 +268,47 @@ test("picks up Todo tickets, creates worktree + session, respects concurrency", 
   assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /TF-1 — one/);
   assert.match(readFileSync(join(dir, "launch.sh"), "utf8"), /--session-id/);
   assert.ok(linear.states.some((s) => s.id === "uuid-1" && s.key === "inProgress"));
+});
+
+test("session files land on the agent host", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const dir = join(root, "devhome", "sessions", "TF-1");
+  assert.equal(h.sessionDir("TF-1"), dir);
+  const launch = readFileSync(join(dir, "launch.sh"), "utf8");
+  assert.match(launch, /--permission-mode auto/);
+  assert.match(launch, /export CLAUDE_CODE_OAUTH_TOKEN="\$\(cat ~\/\.agent-works\/claude-oauth-token\)"/);
+  assert.ok(hostWrites.includes(join(dir, "launch.sh")) && hostWrites.includes(join(dir, "settings.json")), hostWrites.join("\n"));
+  const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+  for (const ev of ["Stop", "PreToolUse", "PermissionDenied"]) {
+    const cmd: string = settings.hooks[ev][0].hooks[0].command;
+    assert.ok(cmd.includes(`HARNESS_PORT=${cfg.agentPort} `), cmd);
+    assert.ok(cmd.includes(`${localHost.paths.agentWorks}/bin/harness-hook.mjs`), cmd);
+  }
+  const pane = [...tmuxF.panes.values()][0] as any;
+  assert.equal(pane.env.HARNESS_PORT, String(cfg.agentPort));
+  assert.ok(pane.env.PATH.startsWith(`${localHost.paths.agentWorks}/bin:`));
+});
+
+test("deployable is cached on the ticket", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  assert.equal(h.store.getTicket("TF-1")!.deployable, 1);
+  const reads = hostReads;
+  const snap = h.snapshot();
+  assert.equal(snap.tickets.find((t) => t.identifier === "TF-1")!.deployable, true);
+  assert.equal(hostReads, reads, "snapshot reads no files");
+});
+
+test("start fails cleanly when the agent host is unreachable", async () => {
+  hostF.exists = async () => {
+    throw new Error("aw-dev unreachable: ssh: connect to host aw-dev port 22: Connection refused");
+  };
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "failed");
+  assert.match(t.alert!, /unreachable/);
 });
 
 test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → ship → merge flow", async () => {
@@ -288,8 +355,8 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.equal(h.store.leaseHolder(repo), "TF-1");
   assert.equal(deploys.length, 0, "the harness runs no deploy itself");
   assert.ok(!linear.states.some((s) => s.key === "inReview"), "In Review waits for the deploy");
-  assert.match(readFileSync(join(h.home, "sessions/TF-1/launch.sh"), "utf8"), /--permission-mode auto/);
-  assert.match(readFileSync(join(h.home, "sessions/TF-1/brief.md"), "utf8"), /CLAUDE\.md has deploy instructions/);
+  assert.match(readFileSync(join(root, "devhome", "sessions/TF-1/launch.sh"), "utf8"), /--permission-mode auto/);
+  assert.match(readFileSync(join(root, "devhome", "sessions/TF-1/brief.md"), "utf8"), /CLAUDE\.md has deploy instructions/);
   assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
 
   // Stopping without reporting the deploy: told to deploy (no asking first); stopping again is flagged.
@@ -352,7 +419,9 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.equal(deploys.length, 1);
   assert.equal(deploys[0].mode, "main");
   assert.match(deploys[0].cmd, /^claude -p '.*CLAUDE\.md.*' --permission-mode auto$/s);
-  assert.match(deploys[0].cwd, /deploy-main/);
+  // ...on the agent machine, in a scratch checkout under its harness home.
+  assert.ok(deploys[0].cwd.startsWith(join(root, "devhome", "deploy-main") + "/"), deploys[0].cwd);
+  assert.ok(existsSync(join(h.home, "logs", "_main")), "the deploy log stays on the control machine");
   assert.ok(linear.states.some((s) => s.key === "done"));
 });
 

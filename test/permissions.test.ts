@@ -4,6 +4,8 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { documentedCommands, sessionAllowRules, HARNESS_ALLOW } from "../src/permissions.ts";
+import { readClaudeMds } from "../src/deploy.ts";
+import { localHost } from "../src/host.ts";
 
 test("deploy commands come from a Deploy section's code block, without comments", () => {
   const md = `# App
@@ -60,13 +62,15 @@ test("destructive or compound commands are never pre-approved, even in a deploy 
   assert.deepEqual(documentedCommands(md), ["./deploy.sh"]);
 });
 
-test("session rules: harness's own commands (never ship) plus the repo's documented ones", () => {
+test("session rules: harness's own commands (never ship) plus the repo's documented ones", async () => {
   const dir = mkdtempSync(join(tmpdir(), "perm-"));
   mkdirSync(join(dir, ".claude"));
   writeFileSync(join(dir, "CLAUDE.md"), "# X\n\nRun `npm test` before committing.\n");
   writeFileSync(join(dir, ".claude", "CLAUDE.md"), "## Deploy\n\nRun `npm run deploy`.\n");
-  const rules = sessionAllowRules(dir);
+  const rules = sessionAllowRules(await readClaudeMds(localHost, dir));
   assert.deepEqual(rules, [...HARNESS_ALLOW, "Bash(npm test:*)", "Bash(npm run deploy:*)"]);
   assert.ok(!rules.some((r) => /harness (ship|deploy:)/.test(r)), "shipping and taking the deploy slot need Michael");
-  assert.deepEqual(sessionAllowRules(join(dir, "missing")), HARNESS_ALLOW);
+  assert.deepEqual(await readClaudeMds(localHost, join(dir, "missing")), []);
+  assert.deepEqual(sessionAllowRules([]), HARNESS_ALLOW);
+  assert.ok(HARNESS_ALLOW.includes("Bash(harness no-deploy:*)"));
 });

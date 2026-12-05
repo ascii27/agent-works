@@ -1,13 +1,11 @@
 import { randomUUID, createHash } from "node:crypto";
-import { mkdirSync, writeFileSync, createWriteStream, readFileSync, existsSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { HARNESS_HOME, projectFor, type HarnessConfig, type ProjectConfig } from "./config.ts";
 import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts";
 import type { LinearApi, LinearIssue } from "./linear.ts";
 import type { Tmux } from "./tmux.ts";
-import { git as realGit } from "./git.ts";
+import { makeGit } from "./git.ts";
 import type { Git } from "./git.ts";
 import { gh as realGh } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
@@ -16,17 +14,17 @@ import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.
 import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
 import { sessionAllowRules } from "./permissions.ts";
-import { baseDeployPrompt, deployInstructions, hasDeployInstructions } from "./deploy.ts";
-import { shq } from "./host.ts";
-
-const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
+import { baseDeployPrompt, deployInstructions, hasDeploySection, readClaudeMds } from "./deploy.ts";
+import { localHost, shq, type Host } from "./host.ts";
 
 export interface Deps {
   linear: LinearApi;
   tmux: Tmux;
-  git?: typeof realGit;
+  /** The machine the agents run on: worktrees, sessions, tmux. Defaults to this one. */
+  host?: Host;
+  git?: Git;
   gh?: typeof realGh;
-  /** Runs a shell command, streaming output to logFile. Resolves with exit code. */
+  /** Runs a shell command on the agent host, writing its output to logFile (on this machine). Resolves with exit code. */
   shell?: (cmd: string, cwd: string, logFile: string, env: Record<string, string>) => Promise<number>;
   home?: string;
   sleep?: (ms: number) => Promise<void>;
@@ -49,7 +47,7 @@ export interface CmdResult {
 }
 
 export interface Snapshot {
-  tickets: (Ticket & { pendingNudges: number; deployable: boolean; holdsDeploy: boolean; deployQueuePos: number | null; deployUrl: string | null })[];
+  tickets: (Omit<Ticket, "deployable"> & { pendingNudges: number; deployable: boolean; holdsDeploy: boolean; deployQueuePos: number | null; deployUrl: string | null })[];
   leases: { repo: string; holder: string | null }[];
   nextPollAt: number;
   lastPollError: string | null;
@@ -148,26 +146,13 @@ export const TRUST_PROMPT_ALERT = "Claude is asking whether to trust the worktre
 /** Blocking prompts Claude can show before any hook fires. */
 const BLOCKING_PROMPTS: [RegExp, string][] = [[/trust this folder/i, TRUST_PROMPT_ALERT]];
 
-function defaultShell(cmd: string, cwd: string, logFile: string, env: Record<string, string>): Promise<number> {
+/** Runs `bash -lc cmd` on the host; the command, its output and exit code go to the (local) log file. */
+async function hostShell(host: Host, cmd: string, cwd: string, logFile: string, env: Record<string, string>): Promise<number> {
   mkdirSync(dirname(logFile), { recursive: true });
-  const out = createWriteStream(logFile, { flags: "a" });
-  out.write(`$ ${cmd}\n# cwd: ${cwd}\n# ${new Date().toISOString()}\n`);
-  return new Promise((resolve) => {
-    const child = spawn("/bin/bash", ["-lc", cmd], { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
-    child.stdout.pipe(out, { end: false });
-    child.stderr.pipe(out, { end: false });
-    const timer = setTimeout(() => child.kill("SIGTERM"), 30 * 60_000);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      out.end(`\n# exit ${code}\n`);
-      resolve(code ?? 1);
-    });
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      out.end(`\n# spawn error ${e}\n`);
-      resolve(127);
-    });
-  });
+  appendFileSync(logFile, `$ ${cmd}\n# cwd: ${cwd} on ${host.name}\n# ${new Date().toISOString()}\n`);
+  const r = await host.exec("bash", ["-lc", cmd], { cwd, env, timeoutMs: 30 * 60_000 });
+  appendFileSync(logFile, `${r.stdout}${r.stderr}\n# exit ${r.code}\n`);
+  return r.code;
 }
 
 function tail(file: string, lines = 40): string {
@@ -196,6 +181,8 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0
 export class Harness {
   readonly linear: LinearApi;
   readonly tmux: Tmux;
+  /** The agents' machine: every worktree, session file and agent command goes through it. */
+  readonly host: Host;
   readonly git: Git;
   readonly gh: typeof realGh;
   readonly shell: NonNullable<Deps["shell"]>;
@@ -217,9 +204,10 @@ export class Harness {
   ) {
     this.linear = deps.linear;
     this.tmux = deps.tmux;
-    this.git = deps.git ?? realGit;
+    this.host = deps.host ?? localHost;
+    this.git = deps.git ?? makeGit(this.host);
     this.gh = deps.gh ?? realGh;
-    this.shell = deps.shell ?? defaultShell;
+    this.shell = deps.shell ?? ((cmd, cwd, logFile, env) => hostShell(this.host, cmd, cwd, logFile, env));
     this.home = deps.home ?? HARNESS_HOME;
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     const botToken = () => process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
@@ -326,8 +314,9 @@ export class Harness {
     return t;
   }
 
+  /** Where a ticket's session files live, on the agent host. */
   sessionDir(id: string) {
-    return join(this.home, "sessions", id);
+    return join(this.host.paths.harnessHome, "sessions", id);
   }
 
   logFile(id: string, kind: string) {
@@ -478,6 +467,7 @@ export class Harness {
       slack_posted_at: null,
       last_pushed_sha: null,
       touched: "[]",
+      deployable: 0,
       desc_hash: hash(issue.title + "\n" + issue.description),
       note: "starting session",
       queued_at: null,
@@ -486,14 +476,17 @@ export class Harness {
     this.store.log(id, "pickup", issue.title);
     try {
       // Node reports a missing cwd as "spawn git ENOENT", which looks like git isn't installed.
-      if (!existsSync(join(project.repo, ".git"))) {
+      if (!(await this.host.exists(join(project.repo, ".git")))) {
         throw new Error(`${project.repo} is not a git repo (check repo for "${project.linearProject}" in config.yaml, then restart the harness)`);
       }
       await this.git.fetch(project.repo);
-      mkdirSync(dirname(worktree), { recursive: true });
+      await this.host.run("mkdir", ["-p", dirname(worktree)]);
       await this.git.addWorktree(project.repo, worktree, t.branch, project.baseBranch);
+      const mds = await readClaudeMds(this.host, worktree);
+      const hasDeploy = mds.some(hasDeploySection);
+      this.store.updateTicket(id, { deployable: hasDeploy ? 1 : 0 });
       const comments = await this.linear.comments(issue.id).catch(() => []);
-      this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy: hasDeployInstructions(worktree) }));
+      await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy }), mds);
       await this.launchWindow(t, false);
       this.set(id, { state: "working", note: null });
       await this.linearSafe("set In Progress", id, () => this.linear.setState(issue.id, issue.teamId, "inProgress"));
@@ -507,12 +500,12 @@ export class Harness {
   }
 
   /** Claude Code hook settings for a session. Rewritten on every launch so resumed sessions get new hooks too. */
-  private writeHookSettings(t: Ticket) {
+  private async writeHookSettings(t: Ticket, claudeMds?: string[]) {
     const dir = this.sessionDir(t.identifier);
-    mkdirSync(dir, { recursive: true });
+    const { node, agentWorks } = this.host.paths;
     const hook = (event: string) => ({
       type: "command",
-      command: `HARNESS_TICKET=${t.identifier} HARNESS_PORT=${this.cfg.port} ${JSON.stringify(process.execPath)} ${JSON.stringify(join(BIN_DIR, "harness-hook.mjs"))} ${event}`,
+      command: `HARNESS_TICKET=${t.identifier} HARNESS_PORT=${this.cfg.agentPort} ${JSON.stringify(node)} ${JSON.stringify(join(agentWorks, "bin", "harness-hook.mjs"))} ${event}`,
       timeout: 10,
     });
     const all = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PermissionRequest", "PermissionDenied"];
@@ -520,24 +513,29 @@ export class Harness {
     // Questions also show up here, even in modes that skip the permission dialog.
     hooks.PreToolUse = [{ matcher: "AskUserQuestion", hooks: [hook("PreToolUse")] }];
     // The repo's documented deploy and check commands are pre-approved, so auto mode never stops the agent on them (ASC-109).
-    const permissions = { allow: sessionAllowRules(t.worktree) };
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ permissions, hooks }, null, 2));
+    const permissions = { allow: sessionAllowRules(claudeMds ?? (await readClaudeMds(this.host, t.worktree))) };
+    await this.host.writeFile(join(dir, "settings.json"), JSON.stringify({ permissions, hooks }, null, 2));
   }
 
-  private writeSessionFiles(t: Ticket, brief: string) {
+  private async writeSessionFiles(t: Ticket, brief: string, claudeMds: string[]) {
     const dir = this.sessionDir(t.identifier);
-    this.writeHookSettings(t);
-    writeFileSync(join(dir, "brief.md"), brief);
-    writeFileSync(join(dir, "kickoff.txt"), kickoffPrompt(t.identifier));
+    await this.writeHookSettings(t, claudeMds);
+    await this.host.writeFile(join(dir, "brief.md"), brief);
+    await this.host.writeFile(join(dir, "kickoff.txt"), kickoffPrompt(t.identifier));
     const common = [
       `--settings ${JSON.stringify(join(dir, "settings.json"))}`,
       `--permission-mode ${this.cfg.claude.permissionMode}`,
       ...this.cfg.claude.extraArgs,
     ].join(" ");
-    writeFileSync(
+    await this.host.writeFile(
       join(dir, "launch.sh"),
       `#!/bin/bash
 # Generated by Agent Works for ${t.identifier}
+# On the dev VM Claude signs in with the token Agent Works copied there; on the Mac the file isn't there.
+if [ -f ~/.agent-works/claude-oauth-token ]; then
+  export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"
+fi
+export PATH=${JSON.stringify(join(this.host.paths.agentWorks, "bin"))}:"$PATH"
 cd ${JSON.stringify(t.worktree)} || exit 1
 DIR=${JSON.stringify(dir)}
 if [ "$1" = "resume" ]; then
@@ -546,13 +544,13 @@ fi
 exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   --append-system-prompt "$(cat "$DIR/brief.md")" "$(cat "$DIR/kickoff.txt")"
 `,
-      { mode: 0o755 },
+      0o755,
     );
   }
 
   private async launchWindow(t: Ticket, resume: boolean) {
     await this.killAgentPane(t);
-    if (resume) this.writeHookSettings(t);
+    if (resume) await this.writeHookSettings(t);
     const script = join(this.sessionDir(t.identifier), "launch.sh");
     const pane = await this.tmux.newAgentPane({
       session: this.cfg.tmuxSession,
@@ -561,8 +559,9 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       command: `${JSON.stringify(script)}${resume ? " resume" : ""}`,
       env: {
         HARNESS_TICKET: t.identifier,
-        HARNESS_PORT: String(this.cfg.port),
-        PATH: `${BIN_DIR}:${process.env.PATH ?? ""}`,
+        HARNESS_PORT: String(this.cfg.agentPort),
+        // tmux doesn't expand $PATH, so on the dev VM launch.sh puts the harness CLI on it instead.
+        ...(this.cfg.dev ? {} : { PATH: `${join(this.host.paths.agentWorks, "bin")}:${process.env.PATH ?? ""}` }),
       },
     });
     this.store.updateTicket(t.identifier, { pane_id: pane });
@@ -697,7 +696,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     // Mid-deploy commits are the agent fixing its own deploy; it reports when that's done.
     if (this.store.leaseHolder(t.repo) === id && t.state !== "deploying" && head !== t.last_deployed_sha) {
       void this.deployTicket(id);
-    } else if (this.store.leaseHolder(t.repo) !== id && t.state === "verifying" && t.ready && hasDeployInstructions(t.worktree)) {
+    } else if (this.store.leaseHolder(t.repo) !== id && t.state === "verifying" && t.ready && t.deployable) {
       // Not holding the slot (no deploy was needed, or it was taken): the new commits go through the deploy stage again.
       void this.requestDeploy(id);
     }
@@ -720,6 +719,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       }
       if (overlap.length !== known.size || fresh.length) this.store.setOverlap(t.identifier, s.identifier, overlap);
     }
+    await this.refreshDeployable(t);
   }
 
   // ------------------------------------------------------------------ nudges
@@ -797,7 +797,14 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   }
 
   private async needsDeploy(t: Ticket): Promise<boolean> {
-    return hasDeployInstructions(t.worktree);
+    return this.refreshDeployable(t);
+  }
+
+  /** Re-reads whether the worktree's CLAUDE.md has a Deploy section (on the agent host) and caches it on the ticket. */
+  private async refreshDeployable(t: Ticket): Promise<boolean> {
+    const deployable = (await readClaudeMds(this.host, t.worktree)).some(hasDeploySection);
+    if (deployable !== !!t.deployable) this.store.updateTicket(t.identifier, { deployable: deployable ? 1 : 0 });
+    return deployable;
   }
 
   // ------------------------------------------------------------------ deploy slot (one deployed branch per repo) + deploy
@@ -832,7 +839,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
 
   async takeDeploy(id: string): Promise<CmdResult> {
     const t = this.ticket(id);
-    if (!hasDeployInstructions(t.worktree)) return { ok: false, message: `${id}'s repo has no Deploy section in CLAUDE.md.` };
+    if (!(await this.refreshDeployable(t))) return { ok: false, message: `${id}'s repo has no Deploy section in CLAUDE.md.` };
     if (!t.ready) return { ok: false, message: `${id} hasn't been published yet (agent must run harness ready).` };
     const holder = this.store.leaseHolder(t.repo);
     if (holder && holder !== id) {
@@ -851,7 +858,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     const t0 = this.ticket(id);
     return this.locks.run(`deploy:${t0.repo}`, async () => {
       const t = this.ticket(id);
-      if (!hasDeployInstructions(t.worktree)) return { ok: false, message: "This repo's CLAUDE.md has no Deploy section, so there is nothing to deploy." };
+      if (!(await this.refreshDeployable(t))) return { ok: false, message: "This repo's CLAUDE.md has no Deploy section, so there is nothing to deploy." };
       if (this.store.leaseHolder(t.repo) !== id) return { ok: false, message: `${id} does not hold the deploy slot.` };
       const head = await this.git.head(t.worktree);
       this.set(id, { state: "deploying", queued_at: null, deploy_result: null, note: `deploying ${head.slice(0, 7)}` });
@@ -947,12 +954,12 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         // No agent is left to do this, so a headless claude follows the base branch's own deploy instructions,
         // from a scratch worktree so the user's main checkout is untouched.
         await this.git.fetch(repo).catch(() => {});
-        const dir = join(this.home, "deploy-main", basename(repo));
+        const dir = join(this.host.paths.harnessHome, "deploy-main", basename(repo));
         await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
         const add = await this.git.exec(repo, "worktree", "add", "--detach", dir, `origin/${project.baseBranch}`);
         if (add.code !== 0) return;
         try {
-          if (!hasDeployInstructions(dir)) return;
+          if (!(await readClaudeMds(this.host, dir)).some(hasDeploySection)) return;
           const log = this.logFile("_main", basename(repo));
           const cmd = ["claude", "-p", shq(baseDeployPrompt(project.baseBranch)), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
           const code = await this.shell(cmd, dir, log, { HARNESS_BRANCH: project.baseBranch, HARNESS_BASE_BRANCH: project.baseBranch, HARNESS_MODE: "main" });
@@ -1153,7 +1160,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       message: [
         `${id}: ${t.state}${t.note ? ` (${t.note})` : ""}`,
         t.pr_url ? `PR: ${t.pr_url}` : "PR: none yet",
-        hasDeployInstructions(t.worktree)
+        t.deployable
           ? `Deploy: ${holder === id ? `this branch holds the deploy slot${t.deploy_url ? " (live at " + t.deploy_url + ")" : ""}` : `slot held by ${holder ?? "nobody"}`}`
           : "Deploy: none (CLAUDE.md has no Deploy section)",
       ].join("\n"),
@@ -1172,6 +1179,8 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       if (t.state === "merging") this.set(t.identifier, { state: "merge_queued", busy: 0 });
       if (t.state === "publishing") this.set(t.identifier, { state: "working", alert: "Publish was interrupted; ask the agent to run `harness ready` again" });
       // "deploying" is left alone: the agent runs the deploy in its own session, which outlives the daemon.
+      // Tickets from before the deployable column existed (or whose CLAUDE.md changed meanwhile) catch up here.
+      if (t.state !== "failed") await this.refreshDeployable(t).catch(() => {});
     }
   }
 
@@ -1320,7 +1329,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
         return {
           ...t,
           pendingNudges: this.store.pendingNudges(t.identifier).length,
-          deployable: t.state !== "done" && t.state !== "abandoned" && hasDeployInstructions(t.worktree),
+          deployable: t.state !== "done" && t.state !== "abandoned" && !!t.deployable,
           holdsDeploy: this.store.leaseHolder(t.repo) === t.identifier,
           deployQueuePos: pos >= 0 ? pos + 1 : null,
           deployUrl: t.deploy_url,
