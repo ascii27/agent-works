@@ -53,7 +53,7 @@ CFG
 
 The config only selects the key. What the deploy key can reach is enforced by its exe.dev tag scoping, so it must not reach control or eva-board (checked below).
 
-Checks (each uses BatchMode, IdentitiesOnly, accept-new and an explicit -i key). Run the positive ones and confirm they exit 0; each negative check prints a verdict and must print `PASS: refused` (the ssh must fail with "Permission denied"; a timeout or DNS error prints FAIL, not PASS). A FAIL that says it reached the VM is a scoping bug. The config blocks are guarded, so re-running this step does not duplicate them.
+Checks (each uses BatchMode, IdentitiesOnly, accept-new and an explicit -i key). Run the positive ones and confirm they exit 0; each negative check prints a verdict and must print `PASS: refused` (the ssh must fail with "Permission denied"; a timeout or DNS error prints FAIL, not PASS). The inner ssh uses `-n` so it does not read the rest of the check script from stdin. A FAIL that says it reached the VM is a scoping bug. The config blocks are guarded, so re-running this step does not duplicate them.
 
 ```bash
 # positive: control -> dev with the aw-dev key
@@ -62,19 +62,19 @@ ssh aw-control.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHost
 ssh aw-dev.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/deploy tenant-fit.exe.xyz true'
 # negative (must print PASS): deploy key -> eva-board
 ssh aw-dev.exe.xyz bash -s <<'CHK'
-out=$(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/deploy eva-board.exe.xyz true 2>&1); rc=$?
+out=$(ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/deploy eva-board.exe.xyz true 2>&1); rc=$?
 if [ $rc -ne 0 ] && grep -q "Permission denied" <<<"$out"; then echo "PASS: refused"; else echo "FAIL: reached it, or couldn't tell (rc=$rc): $out"; fi
 CHK
 
 # negative (must print PASS): deploy key -> control
 ssh aw-dev.exe.xyz bash -s <<'CHK'
-out=$(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/deploy aw-control.exe.xyz true 2>&1); rc=$?
+out=$(ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/deploy aw-control.exe.xyz true 2>&1); rc=$?
 if [ $rc -ne 0 ] && grep -q "Permission denied" <<<"$out"; then echo "PASS: refused"; else echo "FAIL: reached it, or couldn't tell (rc=$rc): $out"; fi
 CHK
 
 # negative (must print PASS): aw-dev key (on control) -> a deploy VM
 ssh aw-control.exe.xyz bash -s <<'CHK'
-out=$(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/aw-dev tenant-fit.exe.xyz true 2>&1); rc=$?
+out=$(ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/aw-dev tenant-fit.exe.xyz true 2>&1); rc=$?
 if [ $rc -ne 0 ] && grep -q "Permission denied" <<<"$out"; then echo "PASS: refused"; else echo "FAIL: reached it, or couldn't tell (rc=$rc): $out"; fi
 CHK
 ```
