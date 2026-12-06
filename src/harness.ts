@@ -58,6 +58,17 @@ export interface Snapshot {
 }
 
 export { AGENT_STOPPED_ALERT };
+/** How a turn ended: on its own, by the board's Stop, or with an error result. */
+type StopKind = "normal" | "interrupted" | "error";
+
+/** The error text of an SDK result that failed: its `result`, else its `errors`, else its subtype; clipped. */
+function resultError(msg: any): string {
+  const errors = Array.isArray(msg?.errors) ? msg.errors.filter((x: unknown) => typeof x === "string" && x).join("; ") : "";
+  const text = (typeof msg?.result === "string" && msg.result.trim()) || errors || String(msg?.subtype ?? "unknown error");
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 200 ? `${flat.slice(0, 200)}…` : flat;
+}
+
 /** How many times per stage an agent that stopped is told to carry on before the stop is flagged. */
 const CARRY_ON_MAX = 2;
 
@@ -79,6 +90,13 @@ export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
 /** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
 export const NO_DEPLOY_SECTION = "Not deployed: this repo's CLAUDE.md has no Deploy section, so there is nothing to deploy. Verify from the PR or locally.";
 export const SESSION_DOWN_ALERT = "Claude session is not running (Restart on the board)";
+/** States whose session is stopped on purpose (or never matters): its `exited` raises nothing. */
+const NO_SESSION_STATES: TicketState[] = ["done", "abandoned", "failed", "merging"];
+/** The note on a ticket whose turn the board's Stop ended. */
+export const STOPPED_FROM_BOARD = "Stopped from the board";
+/** What a failed agent/sendMessage says when the runner (the agents' VM) is out of reach. */
+export const RUNNER_UNREACHABLE = "Can't reach the agents' VM right now; try again in a moment.";
+const unreachable = (e: unknown) => /runner unreachable/.test((e as Error)?.message ?? "");
 
 export interface AskQuestion {
   question: string;
@@ -539,6 +557,7 @@ export class Harness {
       },
     };
     await this.sessions.start(opts);
+    this.boardStops.delete(t.identifier); // a new or resumed session: no Stop of the board's applies to it
   }
 
   async restart(id: string): Promise<CmdResult> {
@@ -614,14 +633,25 @@ export class Harness {
   /** Tool calls seen in assistant messages, by tool_use id, so a permission_denied can say what was denied. */
   private toolUses = new Map<string, { tool: string; input: Record<string, unknown> }>();
 
+  /** The last activity-log append error per ticket, so each is logged once. */
+  private activityErrors = new Map<string, string>();
+
   /** One event from the session runner: what Claude's hooks used to report. Events of unknown tickets are skipped. */
   async onSessionEvent(e: SessionEvent): Promise<void> {
     const t = this.store.getTicket(e.id);
     if (!t) return;
-    const file = this.transcriptFile(t);
-    mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, JSON.stringify(e) + "\n");
     const id = t.identifier;
+    // The activity log is for the board; a failed append must not cost the event itself.
+    try {
+      const file = this.transcriptFile(t);
+      mkdirSync(dirname(file), { recursive: true });
+      appendFileSync(file, JSON.stringify(e) + "\n");
+      this.activityErrors.delete(id);
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (this.activityErrors.get(id) !== msg) this.store.log(id, "activity-error", msg);
+      this.activityErrors.set(id, msg);
+    }
     switch (e.kind) {
       case "sdk":
         return this.onSdkMessage(t, e.msg);
@@ -647,12 +677,14 @@ export class Harness {
         return;
       }
       case "exited": {
-        if (t.state === "failed" || t.state === "merging" || t.alert === SESSION_DOWN_ALERT) return;
+        // A finished, failed or merging ticket's session is stopped on purpose (ship, abandon): that isn't "down".
+        const quiet = (x: Ticket | undefined) => !x || NO_SESSION_STATES.includes(x.state) || x.alert === SESSION_DOWN_ALERT;
+        if (quiet(t)) return;
         // A replaced session exits after its successor started: only a ticket with no live session is down.
         const status = (await this.sessions.list().catch(() => ({}) as Record<string, SessionStatus>))[id];
         if (status === "running" || status === "idle") return;
         const now = this.store.getTicket(id); // it may have changed while the runner answered
-        if (!now || now.state === "failed" || now.state === "merging" || now.alert === SESSION_DOWN_ALERT) return;
+        if (quiet(now)) return;
         this.set(id, { alert: SESSION_DOWN_ALERT, busy: 0 });
         return;
       }
@@ -687,9 +719,20 @@ export class Harness {
           this.didWork(id);
         }
         return;
-      case "result":
+      case "result": {
+        // The board's Stop ended this turn: no carry-on, no flag (the user stopped it on purpose).
+        if (this.boardStops.get(id) === "pending") {
+          this.boardStops.set(id, "stopped");
+          this.onStop(id, "interrupted");
+          return;
+        }
+        if (msg.is_error === true || (typeof msg.subtype === "string" && msg.subtype !== "success")) {
+          this.onStop(id, "error", resultError(msg));
+          return;
+        }
         this.onStop(id);
         return;
+      }
     }
   }
 
@@ -727,14 +770,22 @@ export class Harness {
    * after feedback, nudges, the merge queue) run in the background, one ticket's in order, so a slow push never holds
    * up the events of other tickets.
    */
-  private onStop(id: string): void {
+  private onStop(id: string, kind: StopKind = "normal", error?: string): void {
     const stop = this.stopState(id);
+    if (kind === "interrupted") this.set(id, { note: STOPPED_FROM_BOARD });
+    if (kind === "error") this.set(id, { alert: `Claude stopped with an error: ${error}` });
     const job = this.locks
-      .run(`stop:${id}`, () => this.afterStop(id, stop))
+      .run(`stop:${id}`, () => this.afterStop(id, stop, kind))
       .catch((e) => this.store.log(id, "stop-error", (e as Error).message))
       .finally(() => this.followUps.delete(job));
     this.followUps.add(job);
   }
+
+  /**
+   * Tickets the board's Stop interrupted: "pending" until the interrupted turn's result arrives, then "stopped".
+   * Either way queued nudges wait (the user said stop) until something is sent to the session again.
+   */
+  private boardStops = new Map<string, "pending" | "stopped">();
 
   /** Each ticket's stops, counted, so a stop's follow-up can tell whether a later turn has begun since. */
   private stops = new Map<string, number>();
@@ -760,7 +811,7 @@ export class Harness {
     return stop;
   }
 
-  private async afterStop(id: string, stop: number) {
+  private async afterStop(id: string, stop: number, kind: StopKind = "normal") {
     // The agent took up work again (a message, a new turn) or stopped again while this ran: what to tell it or flag
     // is no longer this stop's to decide.
     const resumed = () => this.stops.get(id) !== stop || !!this.ticket(id).busy;
@@ -768,6 +819,14 @@ export class Harness {
     await this.refreshTouched(t).catch(() => {});
     t = this.ticket(id);
 
+    if (kind !== "normal") {
+      // Stopped from the board, or by an error (flagged in onStop): nobody tells it to carry on. New commits still go up.
+      if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
+        await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
+      }
+      void this.processMergeQueue(t.repo);
+      return;
+    }
     if (resumed()) {
       // Only the follow-ups that don't judge the stop: a push of new commits, and the merge queue.
       if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
@@ -848,7 +907,7 @@ export class Harness {
     const pending = this.store.pendingNudges(id);
     if (!pending.length) return false;
     if (!force) {
-      if (t.busy || t.alert || t.state === "merging") return false;
+      if (t.busy || t.alert || t.state === "merging" || this.boardStops.has(id)) return false;
     }
     // No terminal to type over any more, so no quiet wait; a session that isn't live refuses the message.
     try {
@@ -856,6 +915,7 @@ export class Harness {
     } catch {
       return false;
     }
+    this.boardStops.delete(id);
     this.store.markNudgesDelivered(pending.map((n) => n.id));
     this.set(id, { busy: 1, alert: null });
     this.store.log(id, "nudge-delivered", `${pending.length} message(s)`);
@@ -1351,8 +1411,10 @@ export class Harness {
     try {
       await this.sessions.send(id, text);
     } catch (e) {
+      if (unreachable(e)) throw new Error(RUNNER_UNREACHABLE);
       throw new Error(`${id} has no running Claude session (${(e as Error).message}). Restart it first.`);
     }
+    this.boardStops.delete(id); // a new turn: its stop is an ordinary one
   }
 
   /**
@@ -1364,7 +1426,8 @@ export class Harness {
     let found: boolean;
     try {
       found = await this.sessions.answer(id, ask.requestId!, a);
-    } catch {
+    } catch (e) {
+      if (unreachable(e)) return { ok: false, message: RUNNER_UNREACHABLE };
       return { ok: false, message: `${id} has no running Claude session. Restart it first.` };
     }
     // Only the ask that was answered is cleared: a newer one may have arrived while the runner answered.
@@ -1446,9 +1509,14 @@ export class Harness {
   /** Stop the agent's current turn (the board's Stop); the session stays up for the next message. */
   async interrupt(id: string): Promise<CmdResult> {
     this.ticket(id);
+    // Marked first: the interrupted turn's result can arrive before the runner answers.
+    const before = this.boardStops.get(id);
+    this.boardStops.set(id, "pending");
     try {
       await this.sessions.interrupt(id);
     } catch (e) {
+      if (before) this.boardStops.set(id, before); else this.boardStops.delete(id);
+      if (unreachable(e)) return { ok: false, message: RUNNER_UNREACHABLE };
       return { ok: false, message: `${id} has no running Claude session (${(e as Error).message}).` };
     }
     this.store.log(id, "interrupted", "");

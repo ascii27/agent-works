@@ -82,6 +82,8 @@ class FakeSessions implements Sessions {
   }
   async stop(id: string) {
     this.stopped.push(id);
+    // Like the runner: stopping a live session logs its exit.
+    if (this.isLive(id)) this.emit(id, { kind: "exited" });
     if (this.status.has(id)) this.status.set(id, "exited");
   }
   async list() {
@@ -198,6 +200,7 @@ beforeEach(() => {
   });
   linear = new FakeLinear();
   sessF = new FakeSessions();
+  fedUpTo = 0;
   checks = { status: "pass" };
   merged = [];
   ghSlugs = [];
@@ -278,7 +281,12 @@ test("ready fails when origin is not a GitHub remote and no github is configured
 const settle = () => new Promise((r) => setTimeout(r, 50));
 
 // Runner events, fed straight to the harness (the daemon's pump does this; see the pump tests).
-const feed = (id: string, body: Record<string, unknown>) => h.onSessionEvent(sessF.emit(id, body));
+let fedUpTo = 0;
+const feed = (id: string, body: Record<string, unknown>) => {
+  const e = sessF.emit(id, body);
+  fedUpTo = e.seq;
+  return h.onSessionEvent(e);
+};
 const sdk = (id: string, msg: Record<string, unknown>) => feed(id, { kind: "sdk", msg });
 /** A turn starts: the SDK's init message, ahead of everything else in the turn. */
 const turnStart = (id: string) => sdk(id, { type: "system", subtype: "init", session_id: "s" });
@@ -305,6 +313,10 @@ async function ask(id: string, tool: string, input: Record<string, unknown>): Pr
   return requestId;
 }
 const resolved = (id: string, requestId: string) => feed(id, { kind: "ask-resolved", requestId });
+/** Hands the harness the runner events it hasn't been fed yet (e.g. the `exited` that stop logs), as the pump would. */
+async function deliverLogged() {
+  for (const e of sessF.log.filter((x) => x.seq > fedUpTo)) await h.onSessionEvent(e);
+}
 
 test("picks up Todo tickets, creates worktree + session, respects concurrency", async () => {
   linear.issues.push(issue(1, "one"), issue(2, "two"), issue(3, "three"));
@@ -921,7 +933,7 @@ test("answering with no running session returns ok:false \"no running Claude ses
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
   await ask("TF-1", "AskUserQuestion", { questions: colours });
-  sessF.answerResult = new Error("runner unreachable");
+  sessF.answerResult = new Error("no live session for TF-1");
   const msg = "TF-1 has no running Claude session. Restart it first.";
   assert.deepEqual(await h.answerQuestion("TF-1", [{ option: 1 }]), { ok: false, message: msg });
   assert.ok(h.store.getTicket("TF-1")!.ask, "the ask stays");
@@ -1664,4 +1676,132 @@ test("transcriptFile is the control-side activity log of the ticket's session ev
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
   assert.equal(h.transcriptFile(h.store.getTicket("TF-1")!), join(root, "home", "sessions", "TF-1", "activity.jsonl"));
+});
+
+test("ship and abandon stop the session without a SESSION_DOWN alert or a Slack attention post", async () => {
+  Object.assign(cfg.slack, { channel: "C1", eva: "UEVA", michael: "UMIKE" });
+  process.env.AGENT_WORKS_SLACK_BOT_TOKEN = "xoxb-test";
+  try {
+    linear.issues.push(issue(1, "one"), issue(2, "two"));
+    await h.pollOnce();
+    // TF-1 ships.
+    execFileSync("mkdir", ["-p", join(h.store.getTicket("TF-1")!.worktree, "web")]);
+    agentCommit("TF-1", "web/a.ts", "a");
+    await h.ready("TF-1");
+    await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
+    await h.ship("TF-1");
+    await stop("TF-1");
+    await h.processMergeQueue(repo);
+    await settle();
+    assert.equal(h.store.getTicket("TF-1")!.state, "done");
+    // TF-2 is abandoned.
+    await h.abandon("TF-2");
+    assert.ok(sessF.log.some((e) => e.kind === "exited" && e.id === "TF-1"), "stop logged TF-1's exit");
+    assert.ok(sessF.log.some((e) => e.kind === "exited" && e.id === "TF-2"), "stop logged TF-2's exit");
+    await h.eva.flush();
+    const posts = slackPosts.length;
+    await deliverLogged();
+    await h.eva.flush();
+    for (const id of ["TF-1", "TF-2"]) assert.equal(h.store.getTicket(id)!.alert, null, id);
+    assert.equal(slackPosts.length, posts, slackPosts.slice(posts).map((p) => p.text).join("\n"));
+    assert.ok(!slackPosts.some((p) => p.text.includes(SESSION_DOWN_ALERT)));
+  } finally {
+    delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+  }
+});
+
+test("the board's Stop is not undone: the turn's result gets no carry-on, nudge or alert", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  assert.equal((await h.interrupt("TF-1")).ok, true);
+  const sent = sessF.sent.length;
+  await sdk("TF-1", { type: "result", subtype: "error_during_execution", is_error: true, errors: ["Request was aborted"] });
+  await h.settled();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null);
+  assert.equal(t.busy, 0);
+  assert.equal(t.note, "Stopped from the board");
+  assert.equal(sessF.sent.length, sent, "nothing sent");
+  assert.equal(h.store.pendingNudges("TF-1").length, 0, "nothing queued");
+  // The next turn's stop is an ordinary one again.
+  await h.sendMessage("TF-1", "carry on please");
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await stop("TF-1");
+  assert.ok(sessF.sent.some((p) => /You stopped before the work reached review/.test(p.text)), "carry-on again after a message");
+});
+
+test("Stop while deploying: no deploy carry-on and no unreported-deploy alert", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  execFileSync("mkdir", ["-p", join(h.store.getTicket("TF-1")!.worktree, "web")]);
+  agentCommit("TF-1", "web/a.ts", "a");
+  await h.ready("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.state, "deploying");
+  await turnStart("TF-1");
+  await h.interrupt("TF-1");
+  const sent = sessF.sent.length;
+  await stop("TF-1");
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null);
+  assert.equal(sessF.sent.length, sent);
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+  assert.ok(!sessF.sent.some((p) => /You stopped without reporting the deploy/.test(p.text)));
+});
+
+test("a result that is an error raises an alert with the error, and no carry-on", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  const sent = sessF.sent.length;
+  await sdk("TF-1", { type: "result", subtype: "error_max_turns", is_error: true, errors: ["Reached maximum number of turns (50)"] });
+  await h.settled();
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, "Claude stopped with an error: Reached maximum number of turns (50)");
+  assert.equal(t.busy, 0);
+  assert.equal(sessF.sent.length, sent);
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+  // A "success" result flagged is_error (an API error) carries its text in `result`, clipped.
+  await turnStart("TF-1");
+  await sdk("TF-1", { type: "result", subtype: "success", is_error: true, result: "API Error: " + "x".repeat(400) });
+  await h.settled();
+  t = h.store.getTicket("TF-1")!;
+  assert.match(t.alert!, /^Claude stopped with an error: API Error: x+…?$/);
+  assert.ok(t.alert!.length <= "Claude stopped with an error: ".length + 201, String(t.alert!.length));
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+});
+
+test("an unreachable runner is told apart from a session that isn't running", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const requestId = await ask("TF-1", "Bash", { command: "ls" });
+  sessF.answerResult = new Error("runner unreachable at http://127.0.0.1:7781: connect ECONNREFUSED");
+  const r = await h.answerPermission("TF-1", 1);
+  assert.deepEqual(r, { ok: false, message: "Can't reach the agents' VM right now; try again in a moment." });
+  assert.equal(JSON.parse(h.store.getTicket("TF-1")!.ask!).requestId, requestId, "the ask stays");
+  sessF.answerResult = new Error("no live session for TF-1");
+  assert.match((await h.answerPermission("TF-1", 1)).message, /no running Claude session\. Restart it first/);
+
+  const realSend = sessF.send.bind(sessF);
+  sessF.send = async () => { throw new Error("runner unreachable at http://127.0.0.1:7781: timeout"); };
+  await assert.rejects(h.sendMessage("TF-1", "hi"), /^Error: Can't reach the agents' VM right now; try again in a moment\.$/);
+  sessF.send = realSend;
+  sessF.status.set("TF-1", "exited");
+  await assert.rejects(h.sendMessage("TF-1", "hi"), /no running Claude session .*Restart it first/);
+});
+
+test("events: a failed activity-log append is logged once and the event is still handled", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  // The activity file's place is taken by a directory: every append fails.
+  mkdirSync(join(h.home, "sessions", "TF-1", "activity.jsonl"), { recursive: true });
+  await ask("TF-1", "Bash", { command: "ls" });
+  assert.equal(h.store.getTicket("TF-1")!.alert, "Needs permission to use Bash");
+  await turnStart("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.busy, 1);
+  const errs = h.store.recentEvents(100).filter((e) => e.kind === "activity-error");
+  assert.equal(errs.length, 1, "once per ticket per message");
 });
