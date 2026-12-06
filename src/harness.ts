@@ -1009,8 +1009,14 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
           const log = this.logFile("_main", basename(repo));
           const cmd = (this.cfg.dev ? DEV_TOKEN_LINE : "") + ["claude", "-p", shq(baseDeployPrompt(project.baseBranch)), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
           const code = await this.shell(cmd, dir, log, { HARNESS_BRANCH: project.baseBranch, HARNESS_BASE_BRANCH: project.baseBranch, HARNESS_MODE: "main" });
-          const out = tail(log, 20);
-          const ok = code === 0 && /^DEPLOYED\b/m.test(out) && !/DEPLOY FAILED/.test(out);
+          // claude's last verdict line decides. Only whole lines count: the logged `$ claude -p '…'` line quotes
+          // both phrases from the prompt, and a short log keeps it inside the tail.
+          const verdict = tail(log, 20)
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => /^(DEPLOYED\b|DEPLOY FAILED)/.test(l))
+            .pop();
+          const ok = code === 0 && verdict !== undefined && verdict.startsWith("DEPLOYED");
           this.store.log(null, ok ? "deploy-main" : "deploy-main-failed", `${basename(repo)} exit ${code}; log ${log}`);
         } finally {
           await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});

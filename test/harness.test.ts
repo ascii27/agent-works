@@ -113,6 +113,7 @@ let merged: number[];
 let deploys: { cmd: string; mode: string; cwd: string }[];
 /** What the headless base-branch deploy writes to stderr. */
 let deployStderr: string;
+let deployStdoutOverride: string | null;
 let slackPosts: { text: string; thread: string | null }[];
 let sockets: { appToken: string; started: boolean; stopped: boolean }[];
 /** The agent machine: this one, with its harness home under the test root. Counts file reads and writes. */
@@ -136,7 +137,7 @@ function recordingHost(): Host {
       // The headless base-branch deploy: recorded, not run.
       if (cmd === "bash" && args[0] === "-lc") {
         deploys.push({ cmd: args[1], mode: String(opts?.env?.HARNESS_MODE), cwd: String(opts?.cwd) });
-        return { code: 0, stdout: "ok\nDEPLOYED https://tf-vm.exe.xyz/\n", stderr: deployStderr };
+        return { code: 0, stdout: deployStdoutOverride ?? "ok\nDEPLOYED https://tf-vm.exe.xyz/\n", stderr: deployStderr };
       }
       return localHost.exec(cmd, args, opts);
     },
@@ -194,6 +195,7 @@ beforeEach(() => {
   ghSlugs = [];
   deploys = [];
   deployStderr = "";
+  deployStdoutOverride = null;
   slackPosts = [];
   sockets = [];
   hostReads = 0;
@@ -344,6 +346,19 @@ test("base redeploy success comes from claude's stdout, however much it wrote to
   await h.releaseDeploy(repo);
   const kinds = h.store.recentEvents(20).map((e) => e.kind);
   assert.ok(kinds.includes("deploy-main") && !kinds.includes("deploy-main-failed"), kinds.join());
+});
+
+test("a short base redeploy log still passes: the prompt's own DEPLOY FAILED wording in the logged command doesn't count", async () => {
+  await h.releaseDeploy(repo);
+  const kinds = h.store.recentEvents(20).map((e) => e.kind);
+  assert.ok(kinds.includes("deploy-main") && !kinds.includes("deploy-main-failed"), kinds.join());
+});
+
+test("a base redeploy that ends DEPLOY FAILED is a failure, even with exit 0", async () => {
+  deployStdoutOverride = "tests failed\nDEPLOY FAILED: backend tests red\n";
+  await h.releaseDeploy(repo);
+  const kinds = h.store.recentEvents(20).map((e) => e.kind);
+  assert.ok(kinds.includes("deploy-main-failed") && !kinds.includes("deploy-main"), kinds.join());
 });
 
 test("an unreachable dev VM is one daemon-level log, not a session-down alert on every ticket", async () => {
