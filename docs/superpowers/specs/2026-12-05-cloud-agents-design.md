@@ -123,7 +123,7 @@ bigger win is to take agents off the laptop entirely:
 ┌──────┴────────── dev VM ───────────────────┐      ┌────────── review VM ──────────┐
 │ claude in tmux, one worktree per ticket    │      │ egress: integrations only     │
 │ holds: Claude token, GitHub push (exe.dev  │      │ users: sec, qual (no shared   │
-│ GitHub integration), deploy key (--tag=    │      │ writable paths)               │
+│ GitHub integration), deploy key (--vm=     │      │ writable paths)               │
 │ deploy VMs only)                           │      │ GitHub: read-only integration │
 └────────────────────────────────────────────┘      └───────────────────────────────┘
         no route from dev to review or to control (except the agent channel)
@@ -177,8 +177,9 @@ daemon replays the spool from dev on reconnect.
   - `CLAUDE_CODE_OAUTH_TOKEN` (file, 0600), loaded by `launch.sh`.
   - GitHub via exe.dev's GitHub integration (secret stays server-side, so it can't be copied off
     the VM), scoped to the configured project repos, push but not admin.
-  - One exe.dev SSH key added with `--tag=deploy`; the repos' app VMs get the `deploy` tag. It
-    can't reach control, review, or untagged VMs.
+  - One exe.dev SSH key scoped by VM name (`--vm=` per app VM). It can't reach control, review,
+    orbit-python or any other VM, and gets no exe.dev account commands. (Task 9 found that a
+    `--tag` key can run `rm`, `pause`, `share set-public` and `ssh-key add` on its tagged VMs.)
 - Pre-seeded `~/.claude.json` (onboarding complete, worktree root trusted).
 - Headless `claude -p` redeploys of the base branch after a merge run here too.
 - Concurrency: `maxConcurrentAgents` caps coding sessions. It starts low on the current capacity
@@ -187,12 +188,12 @@ daemon replays the spool from dev on reconnect.
 ### Repo deploys from dev (Michael, Dec 5)
 
 - tenant-fit and cadence-fitness: their CLAUDE.md "needs SSH (Michael's key)" lines change to the
-  dev VM's deploy key; their VMs get the `deploy` tag.
+  dev VM's deploy key; their VMs are in the key's `--vm` list.
 - trove: the `ssh exe.dev share port trove-app 8000` step is dropped from its deploy (an account
   command the deploy key can't run; the share is a one-time setting already in place).
-- eva: **not agent-deployable.** Hermes (Eva) must not run on any VM the deploy key can reach, since
-  her Slack credentials can relay `[[ship]]`. Moving her is a separate fix; until then the eva repo
-  gets no deploy, and `eva-board` gets no `deploy` tag.
+- eva: the wall board (`eva-board`) is an ordinary app and agent-deployable (Michael, Dec 5; it may
+  move out of the eva repo later). Hermes (Eva) runs on `orbit-python`, which the deploy key must
+  never reach, since her Slack credentials can relay `[[ship]]`.
 - agent-works: never deployed by an agent. It runs on control, which dev can't reach; Michael
   updates it with a manual pull triggered from the board.
 

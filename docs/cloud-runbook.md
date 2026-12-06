@@ -4,7 +4,7 @@ The daemon and board run on `aw-control`; the coding agents run on `aw-dev`. Age
 
 Do these once, in order. Each step has a check. Secrets are always piped from a local file into a 0600 file; never paste them on a command line.
 
-Both VMs use the `boldsoftware/exeuntu` image, user `exedev`, home `/home/exedev`, with `claude`, `tmux`, `git` and `node` preinstalled.
+Both VMs use the `boldsoftware/exeuntu` image, user `exedev`, home `/home/exedev`, with `claude`, `tmux`, `git`, `gh` and `jq` preinstalled. The image has **no Node**: the setup scripts install Node 24 from NodeSource's apt repo. exe.dev VMs run no OpenSSH server either (`ssh.service` is masked; exe.dev's own guest daemon serves SSH).
 
 ## 1. Create the VMs
 
@@ -33,16 +33,12 @@ Host aw-dev.exe.xyz
 CFG
 ```
 
-Dev gets a deploy key for the project VMs:
+Dev gets a deploy key for the project VMs, scoped **by VM name** (`--vm`), never by tag:
 
 ```bash
-ssh aw-dev.exe.xyz 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/deploy && cat ~/.ssh/deploy.pub'
-ssh exe.dev ssh-key add --tag=deploy '<paste that public key>'
-ssh exe.dev tag tenant-fit deploy
-ssh exe.dev tag cadence-fitness deploy
-ssh exe.dev tag trove-app deploy
-ssh exe.dev tag spruce-cedar deploy
-# NOT eva-board: no agent deploys it until hermes moves.
+ssh aw-dev.exe.xyz 'ssh-keygen -t ed25519 -N "" -C aw-dev-deploy -f ~/.ssh/deploy && cat ~/.ssh/deploy.pub'
+ssh exe.dev ssh-key add --vm=tenant-fit --vm=cadence-fitness --vm=trove-app --vm=spruce-cedar --vm=eva-board '<paste that public key>'
+# NOT orbit-python (Eva/hermes): no agent ever reaches it.
 ssh aw-dev.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -q "^Host \*.exe.xyz$" ~/.ssh/config 2>/dev/null || cat >> ~/.ssh/config; } && chmod 600 ~/.ssh/config' <<'CFG'
 Host *.exe.xyz
   IdentityFile ~/.ssh/deploy
@@ -51,58 +47,73 @@ Host *.exe.xyz
 CFG
 ```
 
-The config only selects the key. What the deploy key can reach is enforced by its exe.dev tag scoping, so it must not reach control or eva-board (checked below).
+Why `--vm` and not `--tag`: a tag-scoped SSH key can also run exe.dev account commands through `ssh exe.dev` for its tagged VMs. Probed with nonexistent targets, it passed the permission check for `rm`, `pause`, `share set-public`, `new` and `ssh-key add/remove`; only `tag`, `billing` and `integrations` were refused. A `--vm` key gets no account commands at all ("SSH key permissions restricted to VM"). The cost: a new deploy VM means removing the key (`ssh exe.dev ssh-key remove aw-dev-deploy`) and adding it again with the longer `--vm` list.
 
-Checks (each uses BatchMode, IdentitiesOnly, accept-new and an explicit -i key). Run the positive ones and confirm they exit 0; each negative check prints a verdict and must print `PASS: refused` (the ssh must fail with "Permission denied"; a timeout or DNS error prints FAIL, not PASS). The inner ssh uses `-n` so it does not read the rest of the check script from stdin. A FAIL that says it reached the VM is a scoping bug. The config blocks are guarded, so re-running this step does not duplicate them.
+The config only selects the key. What it can reach is enforced by exe.dev, so check both ways.
+
+Checks. Each positive one must exit 0. Each negative one must print `PASS: refused`. exe.dev refuses with "SSH key permissions restricted to VM" or "VM not found", never "Permission denied"; a timeout or DNS error prints FAIL. The inner ssh uses `-n` so it doesn't read the rest of the script from stdin.
 
 ```bash
+O='-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
 # positive: control -> dev with the aw-dev key
-ssh aw-control.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/aw-dev exedev@aw-dev.exe.xyz true'
-# positive: dev -> a deploy VM with the deploy key
-ssh aw-dev.exe.xyz 'ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/deploy tenant-fit.exe.xyz true'
-# negative (must print PASS): deploy key -> eva-board
-ssh aw-dev.exe.xyz bash -s <<'CHK'
-out=$(ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/deploy eva-board.exe.xyz true 2>&1); rc=$?
-if [ $rc -ne 0 ] && grep -q "Permission denied" <<<"$out"; then echo "PASS: refused"; else echo "FAIL: reached it, or couldn't tell (rc=$rc): $out"; fi
-CHK
+ssh aw-control.exe.xyz "ssh $O -i ~/.ssh/aw-dev exedev@aw-dev.exe.xyz true"
+# positive: dev -> each deploy VM with the deploy key
+for vm in tenant-fit cadence-fitness trove-app spruce-cedar eva-board; do ssh aw-dev.exe.xyz "ssh -n $O -i ~/.ssh/deploy $vm.exe.xyz true" && echo "$vm ok"; done
 
-# negative (must print PASS): deploy key -> control
-ssh aw-dev.exe.xyz bash -s <<'CHK'
-out=$(ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/deploy aw-control.exe.xyz true 2>&1); rc=$?
-if [ $rc -ne 0 ] && grep -q "Permission denied" <<<"$out"; then echo "PASS: refused"; else echo "FAIL: reached it, or couldn't tell (rc=$rc): $out"; fi
+# negative (each must print PASS): run on <from>, with <key>, against <target> [<lobby command>]
+neg() { ssh "$1" bash -s <<CHK
+out=\$(ssh -n $O -o ConnectTimeout=10 -i $2 $3 ${4:-true} 2>&1); rc=\$?
+if [ \$rc -ne 0 ] && grep -qE "restricted to VM|VM not found|Permission denied" <<<"\$out"; then echo "PASS: refused"; else echo "FAIL (rc=\$rc): \$out"; fi
 CHK
-
-# negative (must print PASS): aw-dev key (on control) -> a deploy VM
-ssh aw-control.exe.xyz bash -s <<'CHK'
-out=$(ssh -n -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i ~/.ssh/aw-dev tenant-fit.exe.xyz true 2>&1); rc=$?
-if [ $rc -ne 0 ] && grep -q "Permission denied" <<<"$out"; then echo "PASS: refused"; else echo "FAIL: reached it, or couldn't tell (rc=$rc): $out"; fi
-CHK
+}
+neg aw-dev.exe.xyz '~/.ssh/deploy' orbit-python.exe.xyz          # deploy key -> Eva's VM
+neg aw-dev.exe.xyz '~/.ssh/deploy' aw-control.exe.xyz            # deploy key -> control
+neg aw-control.exe.xyz '~/.ssh/aw-dev' tenant-fit.exe.xyz        # aw-dev key -> a deploy VM
+neg aw-dev.exe.xyz '~/.ssh/deploy' exe.dev ls                    # deploy key -> account commands
+neg aw-dev.exe.xyz '~/.ssh/deploy' exe.dev "rm zz-no-such-vm"
+neg aw-control.exe.xyz '~/.ssh/aw-dev' exe.dev "rm zz-no-such-vm"
 ```
 
 ## 3. GitHub
 
-- Dev: attach exe.dev's GitHub integration for the project repos (push access, not admin). Check: on dev, push a scratch branch to a project repo and delete it. If the integration cannot push, use a fine-grained PAT (contents + pull requests, project repos only) and store it the same way: `ssh aw-dev.exe.xyz 'gh auth login --with-token' < <path-to-pat-file>`.
-- Control: a token that can create and merge PRs, in a file on the Mac:
-  `ssh aw-control.exe.xyz 'gh auth login --with-token' < <path-to-token-file>`
+One fine-grained token for both VMs, in a file on the Mac (`~/.agent-works/github-token`): Contents and Pull requests read/write, Actions read, no Administration. Control creates and merges PRs with it; dev pushes branches.
 
-Check: `ssh aw-control.exe.xyz 'gh auth status'`.
+```bash
+ssh aw-control.exe.xyz 'gh auth login --with-token && gh auth setup-git' < ~/.agent-works/github-token
+ssh aw-dev.exe.xyz 'gh auth login --with-token && gh auth setup-git' < ~/.agent-works/github-token
+```
+
+Check: `gh auth status` on both, then on dev push a scratch branch to a project repo and delete it:
+
+```bash
+ssh aw-dev.exe.xyz 'cd ~/tenant-fit && b=aw-scratch-$(date +%s) && git push -q origin HEAD:refs/heads/$b && git push -q origin --delete $b && echo push-ok'
+```
+
+A token on dev can merge PRs and push to `main` as well as push branches; only branch protection that admins can't bypass would stop that. The exe.dev GitHub integration keeps the token off the VM entirely (git and `gh` go through `github.int.exe.xyz`); consider it in Phase 2.
 
 ## 4. Run the setup scripts and clone project repos
 
-The agent-works repo is public, so cloning it needs no credentials. On each VM, the first run needs the repo; clone it, then run the script (re-running is safe):
+The agent-works repo is public, so cloning it needs no credentials. The first run needs the repo; clone it, then run the script (re-running is safe):
 
 ```bash
 ssh aw-control.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-works; bash ~/agent-works/deploy/vm/control-setup.sh'
-ssh aw-dev.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-works; GIT_NAME="Your Name" GIT_EMAIL=you@example.com bash ~/agent-works/deploy/vm/dev-setup.sh'
+ssh aw-dev.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-works; GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash ~/agent-works/deploy/vm/dev-setup.sh'
 ```
 
-(`AW_REPO_URL` overrides the repo URL.) `dev-setup.sh` checks auth before it changes anything, and fails loudly (naming what it found, never its value) if a login shell sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`, or `~/.claude/settings.json` / `settings.local.json` has `apiKeyHelper` or an `env` block setting any `ANTHROPIC_*`; fix that, never work around it. It also installs an sshd drop-in (`/etc/ssh/sshd_config.d/agent-works.conf`: `ClientAliveInterval 15`, `ClientAliveCountMax 3`) so a dead control connection, and its reverse forward of the agent port, is dropped within about 45 s. Control's service is enabled but not started until step 6.
+(`AW_REPO_URL` overrides the repo URL.) Both scripts install Node 24 when it's missing. `dev-setup.sh` checks auth before it changes anything, and fails loudly (naming what it found, never its value) if a login shell sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`, or `~/.claude/settings.json` / `settings.local.json` has `apiKeyHelper` or an `env` block setting any `ANTHROPIC_*`; fix that, never work around it. On a host with OpenSSH it installs an sshd keepalive drop-in; on exe.dev it skips that step. Control's service is enabled but not started until step 6.
 
-Then clone each project repo on dev at the path the config will name (`projects.*.repo`), for example `ssh aw-dev.exe.xyz 'git clone git@github.com:<owner>/tenant-fit.git ~/tenant-fit'`.
+Then clone each project repo on dev over HTTPS, at the path the config will name (`projects.*.repo`), and re-run `dev-setup.sh` with `AW_TRUST_REPOS` so Claude doesn't ask to trust each new worktree:
 
-Check: `ssh aw-dev.exe.xyz 'jq .hasCompletedOnboarding ~/.claude.json; ls ~/.agent-works'` shows `true` and `sessions spool worktrees secrets`.
+```bash
+ssh aw-dev.exe.xyz 'for r in tenant-fit eva cadence-fitness nihongo-practice trove; do git clone -q https://github.com/ascii27/$r.git ~/$r; done; git clone -q https://github.com/ascii27/agent-works.git ~/agent-works-src'
+ssh aw-dev.exe.xyz 'GIT_NAME="Agent Work" GIT_EMAIL=<your email> AW_TRUST_REPOS="~/tenant-fit ~/eva ~/cadence-fitness ~/nihongo-practice ~/trove ~/agent-works-src" bash ~/agent-works/deploy/vm/dev-setup.sh'
+```
 
-Folder trust: setup pre-trusts the worktree root (`~/.agent-works/worktrees`). Whether Claude honors trust on a parent folder for per-ticket worktrees must be verified on the first ticket. If Claude still asks per worktree, the daemon already raises an alert on the trust prompt; answer it from the board and extend setup to seed trust per worktree.
+The Agent Works project uses its own clone (`~/agent-works-src`): `~/agent-works` is the hook and CLI the agents run, so agent work never happens in it.
+
+Check: `ssh aw-dev.exe.xyz 'jq .hasCompletedOnboarding ~/.claude.json; jq -r ".projects|keys[]" ~/.claude.json; ls ~/.agent-works'` shows `true`, the worktree root and every repo, and `sessions spool worktrees secrets`.
+
+Folder trust: Claude decides trust per repository. A worktree's prompt reads "This folder is part of the repository at ~/trove. Saying yes trusts that whole repository", so trusting the worktree root alone doesn't help; each repo must be in `AW_TRUST_REPOS`. If an untrusted repo's ticket starts anyway, the daemon raises an alert on the trust prompt: answer it on the board (Down, then Enter; digits don't pick there).
 
 ## 5. Secrets (never printed)
 
@@ -141,7 +152,7 @@ Check: `ssh aw-control.exe.xyz 'systemctl --user is-active agent-works; journalc
 - tenant-fit and cadence-fitness CLAUDE.md: "Michael's key" becomes "the dev VM's deploy key".
 - trove: drop `ssh exe.dev share port trove-app 8000` and add its deploy notes (from memory).
 - nihongo-practice: say where the passcode file is (`~/.agent-works/secrets/nihongo-passcode` on dev).
-- eva: remove the Deploy heading (no agent deploys until hermes moves).
+- eva CLAUDE.md (wall board deploy): "Michael's key" becomes "the dev VM's deploy key". eva-board is an ordinary deploy target; orbit-python stays out of reach.
 
 ## 8. Updating Agent Works itself (never by an agent)
 
@@ -160,15 +171,19 @@ Check: only one daemon is running (`ssh aw-control.exe.xyz 'systemctl --user is-
 
 ## Before cutover (Task 9) checks
 
-Check these on the real VMs before retiring the Mac daemon:
+Run on the real VMs before retiring the Mac daemon. Results from 2026-12-05 are in "Phase 1 results".
 
-- [ ] The exe.dev HTTPS proxy as the board sees it: log a request's `Host`, remote address and any `X-Forwarded-*` headers. `fromThisMachine` must be false for every request that came through the proxy (`curl https://aw-control.exe.xyz/state` returns 403), while `harness status` on control itself still works.
-- [ ] The token and model on a real base redeploy: after a merge, the headless `claude -p` on dev signs in with `CLAUDE_CODE_OAUTH_TOKEN` from `~/.agent-works/claude-oauth-token`, uses the configured `--model`, and its log on control ends with `DEPLOYED <url>`.
-- [ ] Dev reboot recovery: reboot dev with a ticket active. The next agent start (or `r` restart) recreates the tmux session; the tunnel re-binds the agent port on dev (`ssh aw-dev.exe.xyz 'ss -ltn | grep <agentPort>'`); hooks spooled meanwhile are replayed; the board showed one "host-unreachable" event, not a session-down alert per ticket, while dev was down.
-- [ ] Folder trust: whether the worktree-root trust from `dev-setup.sh` covers each per-ticket worktree (no trust prompt on the first ticket). See step 4.
-- [ ] sshd keepalive on dev: `ssh aw-dev.exe.xyz 'sudo sshd -T | grep -i clientalive'` shows `clientaliveinterval 15` and `clientalivecountmax 3`.
+- [x] The exe.dev HTTPS proxy as the board sees it: `https://aw-control.exe.xyz/state`, opened while signed in to exe.dev, returns `forbidden`. exe.dev adds `X-Forwarded-*` to every proxied request, which `fromThisMachine` refuses. `curl http://127.0.0.1:7878/state` on control still returns 200.
+- [x] The token and model on a real base redeploy: after a merge, the headless `claude -p` on dev signs in with `CLAUDE_CODE_OAUTH_TOKEN` from `~/.agent-works/claude-oauth-token`, uses `--model opus`, and its log on control ends with `DEPLOYED <url>` and the board logs `deploy-main`.
+- [x] Dev reboot recovery: `ssh exe.dev restart aw-dev` with a ticket active. The tunnel re-binds the agent port on dev (`ssh aw-dev.exe.xyz 'ss -ltn | grep <agentPort>'`); the ticket shows one "Claude session is not running" alert (the tmux session really is gone); `r` on the board (or `harness restart <ticket>` on control) resumes it.
+- [ ] Not yet seen: the "host-unreachable" event for a longer dev outage; replay of hooks spooled while the tunnel was down; and, with no sshd keepalive on exe.dev, whether a silent network drop leaves dev's agent port held by a dead forward (the reconnect would then fail with `ExitOnForwardFailure`).
+- [x] Folder trust: no trust prompt for repos listed in `AW_TRUST_REPOS` (step 4).
+- [x] Agent sign-in: the agent's claude process has `CLAUDE_CODE_OAUTH_TOKEN` and no `ANTHROPIC_*` variables (`tr "\0" "\n" < /proc/<pid>/environ | cut -d= -f1`). The status line says "Claude API"; that is normal for the setup token.
 
 ## Known limits
+
+- exe.dev sometimes closes SSH connections on its own (seen once, at 21:35 UTC on 2026-12-05). The daemon logs "Agent tunnel … is down" and reconnects within seconds; nothing to do.
+- Claude Code on dev updates itself. Board cards answer prompts with keystrokes verified on 2.1.332 (dev ran 2.1.336 at cutover); recheck when a prompt card misbehaves.
 
 - Any process on dev can act as any active ticket for the agent commands (red-team in ASC-119).
 - The tunnel ssh may be orphaned if the daemon is killed by signal; stop the service, then kill it before restarting: `ssh aw-control.exe.xyz "systemctl --user stop agent-works; pkill -f '[s]sh .*-R 127.0.0.1'"` (the bracket keeps pkill from matching its own command line).
@@ -178,4 +193,15 @@ Check these on the real VMs before retiring the Mac daemon:
 
 ## Phase 1 results
 
-(Filled in by Task 9.)
+Cutover on 2026-12-05: the Mac daemon was stopped (nothing in flight) and control took over. First ticket ASC-120 (Trove, Saved tab order) ran end to end on dev: pickup, work, PR, the agent's own deploy to trove-app through the deploy key, ship, merge, and the headless base redeploy.
+
+Found and fixed during Task 9:
+
+- The tag-scoped deploy key could run exe.dev account commands; it is VM-scoped now (step 2).
+- The negative key checks looked for "Permission denied", which exe.dev never prints (step 2).
+- The image has no Node (setup scripts install it) and no OpenSSH (the sshd step is skipped). Control's tunnel ssh uses `ServerAliveInterval=15` and the daemon reconnects within seconds; whether a silent network drop leaves a stale agent-port listener on dev is untested.
+- Claude trusts per repository, not per folder (`AW_TRUST_REPOS`, step 4).
+- The base redeploy was logged as failed when its log was short: the logged command quotes the prompt's "DEPLOY FAILED" wording. Only claude's last verdict line counts now.
+- `harness start` on the Mac put `LINEAR_API_KEY` on tmux's command line, readable with `ps`; the daemon reads it from `.env` instead.
+
+Capacity (1, 2 and 3 agents on dev): to be measured.

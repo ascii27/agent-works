@@ -10,14 +10,21 @@ import { webKey, webUrl } from "./web.ts";
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
 const HARNESS_BIN = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(BIN_DIR, "harness.mjs"))}`;
 
-/** Load <data folder>/.env (KEY=VALUE lines) without overriding the real environment. */
-function loadEnvFile() {
+/** <data folder>/.env as KEY → VALUE. */
+function readEnvFile(): Map<string, string> {
   const f = join(HARNESS_HOME, ".env");
-  if (!existsSync(f)) return;
+  const vars = new Map<string, string>();
+  if (!existsSync(f)) return vars;
   for (const line of readFileSync(f, "utf8").split("\n")) {
     const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/i);
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+    if (m) vars.set(m[1], m[2].replace(/^["']|["']$/g, ""));
   }
+  return vars;
+}
+
+/** Load <data folder>/.env without overriding the real environment. */
+function loadEnvFile() {
+  for (const [k, v] of readEnvFile()) if (process.env[k] === undefined) process.env[k] = v;
 }
 
 async function port(): Promise<number> {
@@ -45,12 +52,14 @@ async function daemonUp(): Promise<boolean> {
 
 async function start() {
   const cfg = await loadConfig();
-  if (!process.env.LINEAR_API_KEY) {
-    console.error(`LINEAR_API_KEY is not set. Export it or put LINEAR_API_KEY=... in ${join(HARNESS_HOME, ".env")}`);
+  // The daemon and dashboard read the key from .env themselves. It never goes on tmux's command line,
+  // where any process on the machine could read it with ps.
+  if (!readEnvFile().get("LINEAR_API_KEY")) {
+    console.error(`LINEAR_API_KEY is not in ${join(HARNESS_HOME, ".env")}. Put LINEAR_API_KEY=... there (harness start doesn't pass it on a command line).`);
     process.exit(1);
   }
   const s = cfg.tmuxSession;
-  const env = ["-e", `LINEAR_API_KEY=${process.env.LINEAR_API_KEY}`, "-e", `HARNESS_PORT=${cfg.port}`];
+  const env = ["-e", `HARNESS_PORT=${cfg.port}`];
   if (process.env.HARNESS_CONFIG) env.push("-e", `HARNESS_CONFIG=${process.env.HARNESS_CONFIG}`);
   if (process.env.HARNESS_HOME) env.push("-e", `HARNESS_HOME=${process.env.HARNESS_HOME}`);
 
