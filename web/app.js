@@ -473,7 +473,7 @@ function troubleCard(t) {
   const el = cardShell(
     t,
     `<p class="q">${esc(t.card.message)}</p>
-    <div class="row">${t.card.canRestart ? `<button class="btn warn" data-restart>Restart</button>` : ""}${t.hasPane ? `<button class="btn" data-term>Open the terminal</button>` : ""}</div>`,
+    <div class="row">${t.card.canRestart ? `<button class="btn warn" data-restart>Restart</button>` : ""}${t.hasSession ? `<button class="btn" data-term>Open the terminal</button>` : ""}</div>`,
   );
   $("[data-restart]", el)?.addEventListener("click", (e) => {
     e.target.disabled = true;

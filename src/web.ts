@@ -150,7 +150,7 @@ export async function webState(h: Harness) {
 }
 
 /** Commands the web UI may run through /api/act (a subset of the CLI's, plus pane interaction). */
-const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll", "grid", "ungrid"]);
+const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll"]);
 
 async function act(h: Harness, body: any) {
   const id: string | undefined = body.ticket;

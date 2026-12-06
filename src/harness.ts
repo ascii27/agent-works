@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { HARNESS_HOME, projectFor, type HarnessConfig, type ProjectConfig } from "./config.ts";
 import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts";
 import type { LinearApi, LinearIssue } from "./linear.ts";
-import type { PaneStatus, Tmux } from "./tmux.ts";
+import type { SessionStatus, Sessions, StartOpts } from "./sessions.ts";
 import { makeGit } from "./git.ts";
 import type { Git } from "./git.ts";
 import { gh as realGh, parseSlug } from "./gh.ts";
@@ -20,8 +20,9 @@ import { localHost, shq, type Host } from "./host.ts";
 
 export interface Deps {
   linear: LinearApi;
-  tmux: Tmux;
-  /** The machine the agents run on: worktrees, sessions, tmux. Defaults to this one. */
+  /** The session runner the agents run in: in-process on the Mac, over the tunnel on the dev VM. */
+  sessions: Sessions;
+  /** The machine the agents run on: worktrees and session files. Defaults to this one. */
   host?: Host;
   git?: Git;
   gh?: typeof realGh;
@@ -144,17 +145,21 @@ export const ALLOWED_KEYS = new Set([
 ]);
 export const TRUST_PROMPT_ALERT = "Claude is asking whether to trust the worktree folder — jump in (enter) and accept";
 
-/** Blocking prompts Claude can show before any hook fires. */
-const BLOCKING_PROMPTS: [RegExp, string][] = [[/trust this folder/i, TRUST_PROMPT_ALERT]];
+/** PATH on the dev VM after the harness CLI: the harness doesn't know the runner's own PATH there (node is /bin/node). */
+const DEV_PATH = "/usr/local/bin:/usr/bin:/bin";
 
-/**
- * launch.sh on the dev VM: Claude signs in with the token Agent Works copied there. Never on the Mac, where the
- * same file can exist but the session must keep Michael's own login.
- */
-const DEV_TOKEN = `if [ -f ~/.agent-works/claude-oauth-token ]; then
-  export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"
-fi
-`;
+/** The model named in claude.extraArgs (`--model X` or `--model=X`), and the flags a session can't take. */
+export function claudeArgs(extraArgs: string[]): { model?: string; ignored: string[] } {
+  let model: string | undefined;
+  const ignored: string[] = [];
+  for (let i = 0; i < extraArgs.length; i++) {
+    const a = extraArgs[i];
+    if (a === "--model" && i + 1 < extraArgs.length) model = extraArgs[++i];
+    else if (a.startsWith("--model=")) model = a.slice("--model=".length);
+    else ignored.push(a);
+  }
+  return { model, ignored };
+}
 
 /** The same sign-in on one line, for the headless base redeploy on the dev VM. The token is read there, never sent. */
 const DEV_TOKEN_LINE = `if [ -f ~/.agent-works/claude-oauth-token ]; then export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"; fi; `;
@@ -194,7 +199,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0
 
 export class Harness {
   readonly linear: LinearApi;
-  readonly tmux: Tmux;
+  readonly sessions: Sessions;
   /** The agents' machine: every worktree, session file and agent command goes through it. */
   readonly host: Host;
   readonly git: Git;
@@ -221,7 +226,7 @@ export class Harness {
     deps: Deps,
   ) {
     this.linear = deps.linear;
-    this.tmux = deps.tmux;
+    this.sessions = deps.sessions;
     this.host = deps.host ?? localHost;
     this.git = deps.git ?? makeGit(this.host);
     this.gh = deps.gh ?? realGh;
@@ -252,8 +257,8 @@ export class Harness {
       ship: (id) => this.ship(id),
       sendMessage: (id, text) => this.sendMessage(id, text),
       live: async (id) => {
-        const t = this.store.getTicket(id);
-        return !!t?.pane_id && (await this.tmux.paneStatus(t.pane_id)) === "alive";
+        const status = (await this.sessions.list())[id];
+        return status !== undefined && status !== "exited";
       },
     });
   }
@@ -376,36 +381,13 @@ export class Harness {
       .map((s) => ({ identifier: s.identifier, title: s.title, state: s.state, branch: s.branch, touched: JSON.parse(s.touched) }));
   }
 
-  /** The agent's tmux pane id, or null if it has none / it's gone. */
-  private async pane(t: Ticket): Promise<string | null> {
-    if (!t.pane_id) return null;
-    return (await this.tmux.paneStatus(t.pane_id)) === "missing" ? null : t.pane_id;
-  }
-
-  private async killAgentPane(t: Ticket) {
-    if (t.pane_id) await this.tmux.killPane(t.pane_id);
-  }
-
-  /** Agent panes that currently exist, for grid/ungrid. */
-  private async livePanes(): Promise<{ pane: string; name: string }[]> {
-    const out: { pane: string; name: string }[] = [];
-    for (const t of this.store.activeTickets()) {
-      const p = await this.pane(t);
-      if (p) out.push({ pane: p, name: t.identifier });
+  /** Stops the ticket's session; a runner out of reach is logged, never thrown. */
+  private async stopSession(t: Ticket) {
+    try {
+      await this.sessions.stop(t.identifier);
+    } catch (e) {
+      this.store.log(t.identifier, "session-stop-failed", (e as Error).message);
     }
-    return out;
-  }
-
-  async grid(): Promise<CmdResult> {
-    const panes = await this.livePanes();
-    if (!panes.length) return { ok: false, message: "No agent sessions to tile." };
-    await this.tmux.grid(this.cfg.tmuxSession, panes);
-    return { ok: true, message: `Tiled ${panes.length} agent(s) into the "agents" window.` };
-  }
-
-  async ungrid(): Promise<CmdResult> {
-    await this.tmux.ungrid(this.cfg.tmuxSession, await this.livePanes());
-    return { ok: true, message: "Agents are back in their own windows." };
   }
 
   // ------------------------------------------------------------------ polling
@@ -520,7 +502,7 @@ export class Harness {
       this.store.updateTicket(id, { deployable: hasDeploy ? 1 : 0 });
       const comments = await this.linear.comments(issue.id).catch(() => []);
       await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null }), mds);
-      await this.launchWindow(t, false);
+      await this.launchSession(t, false);
       this.set(id, { state: "working", note: null });
       await this.linearSafe("set In Progress", id, () => this.linear.setState(issue.id, issue.teamId, "inProgress"));
       await this.linearSafe("comment", id, () =>
@@ -532,68 +514,53 @@ export class Harness {
     return this.ticket(id);
   }
 
-  /** Claude Code hook settings for a session. Rewritten on every launch so resumed sessions get new hooks too. */
-  private async writeHookSettings(t: Ticket, claudeMds?: string[]) {
-    const dir = this.sessionDir(t.identifier);
-    const { node, agentWorks } = this.host.paths;
-    const hook = (event: string) => ({
-      type: "command",
-      command: `HARNESS_TICKET=${t.identifier} HARNESS_PORT=${this.cfg.agentPort} ${JSON.stringify(node)} ${JSON.stringify(join(agentWorks, "bin", "harness-hook.mjs"))} ${event}`,
-      timeout: 10,
-    });
-    const all = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PermissionRequest", "PermissionDenied"];
-    const hooks: Record<string, unknown[]> = Object.fromEntries(all.map((ev) => [ev, [{ matcher: "", hooks: [hook(ev)] }]]));
-    // Questions also show up here, even in modes that skip the permission dialog.
-    hooks.PreToolUse = [{ matcher: "AskUserQuestion", hooks: [hook("PreToolUse")] }];
-    // The repo's documented deploy and check commands are pre-approved, so auto mode never stops the agent on them (ASC-109).
+  /**
+   * The session's settings.json: the repo's documented deploy and check commands are pre-approved, so auto mode never
+   * stops the agent on them (ASC-109). Rewritten on every launch, so resumed sessions pick up CLAUDE.md changes. No
+   * hooks: the runner reports what the session does.
+   */
+  private async writeSettings(t: Ticket, claudeMds?: string[]) {
     const permissions = { allow: sessionAllowRules(claudeMds ?? (await readClaudeMds(this.host, t.worktree))) };
-    await this.host.writeFile(join(dir, "settings.json"), JSON.stringify({ permissions, hooks }, null, 2));
+    await this.host.writeFile(join(this.sessionDir(t.identifier), "settings.json"), JSON.stringify({ permissions }, null, 2));
   }
 
   private async writeSessionFiles(t: Ticket, brief: string, claudeMds: string[]) {
-    const dir = this.sessionDir(t.identifier);
-    await this.writeHookSettings(t, claudeMds);
-    await this.host.writeFile(join(dir, "brief.md"), brief);
-    await this.host.writeFile(join(dir, "kickoff.txt"), kickoffPrompt(t.identifier));
-    const common = [
-      `--settings ${JSON.stringify(join(dir, "settings.json"))}`,
-      `--permission-mode ${this.cfg.claude.permissionMode}`,
-      ...this.cfg.claude.extraArgs,
-    ].join(" ");
-    await this.host.writeFile(
-      join(dir, "launch.sh"),
-      `#!/bin/bash
-# Generated by Agent Works for ${t.identifier}
-${this.cfg.dev ? DEV_TOKEN : ""}export PATH=${shq(join(this.host.paths.agentWorks, "bin"))}:"$PATH"
-cd ${JSON.stringify(t.worktree)} || exit 1
-DIR=${JSON.stringify(dir)}
-if [ "$1" = "resume" ]; then
-  exec claude --resume ${t.session_id} ${common}
-fi
-exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
-  --append-system-prompt "$(cat "$DIR/brief.md")" "$(cat "$DIR/kickoff.txt")"
-`,
-      0o755,
-    );
+    await this.writeSettings(t, claudeMds);
+    await this.host.writeFile(join(this.sessionDir(t.identifier), "brief.md"), brief);
   }
 
-  private async launchWindow(t: Ticket, resume: boolean) {
-    await this.killAgentPane(t);
-    if (resume) await this.writeHookSettings(t);
-    const script = join(this.sessionDir(t.identifier), "launch.sh");
-    const pane = await this.tmux.newAgentPane({
-      session: this.cfg.tmuxSession,
-      name: t.identifier,
+  /** claude.extraArgs whose ignored flags were last logged, so each set is logged once. */
+  private ignoredArgsLogged: string | null = null;
+
+  /** Starts the ticket's session in the runner (a live one is replaced), or resumes it: same session id, no new prompt. */
+  private async launchSession(t: Ticket, resume: boolean): Promise<void> {
+    const dir = this.sessionDir(t.identifier);
+    if (resume) await this.writeSettings(t);
+    // The brief is the system prompt on every launch; a resumed session doesn't keep it.
+    const brief = (await this.host.readFile(join(dir, "brief.md")).catch(() => null)) ?? undefined;
+    const { model, ignored } = claudeArgs(this.cfg.claude.extraArgs);
+    const ignoredText = ignored.join(" ");
+    if (ignored.length && ignoredText !== this.ignoredArgsLogged) this.store.log(null, "config", `claude.extraArgs ignored: ${ignoredText}`);
+    this.ignoredArgsLogged = ignored.length ? ignoredText : null;
+    const bin = join(this.host.paths.agentWorks, "bin");
+    const opts: StartOpts = {
+      id: t.identifier,
+      sessionId: t.session_id,
+      resume,
       cwd: t.worktree,
-      command: `${JSON.stringify(script)}${resume ? " resume" : ""}`,
+      ...(resume ? {} : { prompt: kickoffPrompt(t.identifier) }),
+      ...(brief !== undefined ? { appendSystemPrompt: brief } : {}),
+      settingsPath: join(dir, "settings.json"),
+      permissionMode: this.cfg.claude.permissionMode,
+      ...(model ? { model } : {}),
       env: {
         HARNESS_TICKET: t.identifier,
         HARNESS_PORT: String(this.cfg.agentPort),
-        // tmux doesn't expand $PATH, so on the dev VM launch.sh puts the harness CLI on it instead.
-        ...(this.cfg.dev ? {} : { PATH: `${join(this.host.paths.agentWorks, "bin")}:${process.env.PATH ?? ""}` }),
+        // The runner merges its own environment first; on the dev VM the harness doesn't know that PATH, so it sends a fixed one.
+        PATH: `${bin}:${this.cfg.dev ? DEV_PATH : (process.env.PATH ?? "")}`,
       },
-    });
-    this.store.updateTicket(t.identifier, { pane_id: pane });
+    };
+    await this.sessions.start(opts);
   }
 
   async restart(id: string): Promise<CmdResult> {
@@ -601,12 +568,12 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     if (t.state === "failed") {
       // Clean up the partial start; next poll picks it up again from Todo.
       await this.git.removeWorktree(t.repo, t.worktree, t.branch).catch(() => {});
-      await this.killAgentPane(t);
+      await this.stopSession(t);
       this.store.db.prepare("DELETE FROM tickets WHERE identifier = ?").run(id);
       this.store.log(id, "retry", "will be picked up again on next poll if still in Todo");
       return { ok: true, message: `${id} reset; it will be picked up again if it is still in Todo.` };
     }
-    await this.launchWindow(t, true);
+    await this.launchSession(t, true);
     const state: TicketState = t.state === "paused" ? (t.ready ? "verifying" : "working") : t.state;
     this.set(id, { alert: null, busy: 0, state });
     return { ok: true, message: `Resumed claude session for ${id}.` };
@@ -778,10 +745,12 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     if (!force) {
       if (t.busy || t.alert || t.state === "merging") return false;
     }
-    const pane = await this.pane(t);
-    if (!pane) return false;
-    if (!force && Date.now() / 1000 - (await this.tmux.activity(pane)) < this.cfg.nudgeQuietSec) return false;
-    await this.tmux.paste(pane, pending.map((n) => n.text).join("\n\n"));
+    // No terminal to type over any more, so no quiet wait; a session that isn't live refuses the message.
+    try {
+      await this.sessions.send(id, pending.map((n) => n.text).join("\n\n"));
+    } catch {
+      return false;
+    }
     this.store.markNudgesDelivered(pending.map((n) => n.id));
     this.set(id, { busy: 1, alert: null });
     this.store.log(id, "nudge-delivered", `${pending.length} message(s)`);
@@ -1162,11 +1131,11 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     }
   }
 
-  /** Close out a ticket: release the deploy slot, kill window, remove worktree. */
+  /** Close out a ticket: release the deploy slot, stop the session, remove worktree. */
   private async finish(id: string, state: "done" | "abandoned") {
     const t = this.ticket(id);
     this.set(id, { state, alert: null, busy: 0, note: null, queued_at: null });
-    await this.killAgentPane(t);
+    await this.stopSession(t);
     if (state === "done") {
       await this.git.removeWorktree(t.repo, t.worktree, t.branch).catch(() => {});
       await this.git.deleteRemoteBranch(t.repo, t.branch).catch(() => {});
@@ -1238,39 +1207,31 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   }
 
   async tick(): Promise<void> {
+    let sessions: Record<string, SessionStatus>;
+    try {
+      sessions = await this.sessions.list();
+    } catch (e) {
+      // The runner is out of reach (tunnel or dev VM down): say so once, and leave every ticket as it is until it's back.
+      const msg = (e as Error).message;
+      if (this.hostError === null) this.store.log(null, "host-unreachable", msg);
+      this.hostError = msg;
+      return;
+    }
+    if (this.hostError !== null) {
+      this.store.log(null, "host-reachable", this.host.name);
+      this.hostError = null;
+    }
     const repos = new Set<string>();
     for (const t of this.store.activeTickets()) {
       if (t.state === "failed") continue;
-      const pane = t.pane_id;
-      let status: PaneStatus | null = null;
-      try {
-        status = pane ? await this.tmux.paneStatus(pane) : null;
-      } catch (e) {
-        // The agents' machine is out of reach (SSH): say so once, and leave every ticket as it is until it's back.
-        const msg = (e as Error).message;
-        if (this.hostError === null) this.store.log(null, "host-unreachable", msg);
-        this.hostError = msg;
-        return;
-      }
-      if (pane && this.hostError !== null) {
-        this.store.log(null, "host-reachable", this.host.name);
-        this.hostError = null;
-      }
-      if (!pane || status !== "alive") {
+      const status = sessions[t.identifier];
+      if (status === undefined || status === "exited") {
         const msg = SESSION_DOWN_ALERT;
         if (t.alert !== msg && t.state !== "merging") this.set(t.identifier, { alert: msg, busy: 0 });
         continue;
       }
-      if (!t.alert && t.busy) {
-        // Some prompts (e.g. folder trust) block before any hook fires; spot them on screen.
-        const screen = await this.tmux.capture(pane).catch(() => "");
-        const hit = BLOCKING_PROMPTS.find(([re]) => re.test(screen));
-        if (hit) {
-          this.set(t.identifier, { alert: hit[1] });
-          continue;
-        }
-      }
       await this.deliverNudges(t.identifier).catch(() => {});
+      // Task 5: the transcript comes from the runner's events; until then the dev mirror still syncs here.
       if (CODING_STATES.includes(t.state) || t.state === "verifying" || t.state === "deploying") void this.syncTranscript(t.identifier);
       if (t.state === "merge_queued") repos.add(t.repo);
     }
@@ -1278,106 +1239,68 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     for (const r of repos) void this.processMergeQueue(r);
   }
 
-  // ------------------------------------------------------------------ talking to the pane (web UI)
+  // ------------------------------------------------------------------ talking to the session (web UI, Eva)
 
-  private async livePane(id: string): Promise<string> {
-    const t = this.ticket(id);
-    const pane = await this.pane(t);
-    if (!pane || (await this.tmux.paneStatus(pane)) !== "alive") throw new Error(`${id} has no running Claude session. Restart it first.`);
-    return pane;
+  /** Sends a user message into the ticket's live session. */
+  private async sendToSession(id: string, text: string): Promise<void> {
+    this.ticket(id);
+    try {
+      await this.sessions.send(id, text);
+    } catch (e) {
+      throw new Error(`${id} has no running Claude session (${(e as Error).message}). Restart it first.`);
+    }
   }
 
   /** Answer a pending AskUserQuestion by picking options (1-based) or typing text, one answer per question. */
-  async answerQuestion(id: string, answers: { option?: number; text?: string }[]): Promise<CmdResult> {
+  async answerQuestion(id: string, _answers: { option?: number; text?: string }[]): Promise<CmdResult> {
     const ask = parseAsk(this.ticket(id));
     if (!ask || ask.kind !== "question") return { ok: false, message: "That question has already been answered." };
-    if (ask.questions.some((q) => q.multiSelect)) return { ok: false, message: "Multi-select questions need the terminal tab." };
-    const pane = await this.livePane(id);
-    for (const [i, q] of ask.questions.entries()) {
-      const a = answers[i];
-      if (a?.text?.trim()) {
-        await this.tmux.sendKeys(pane, [String(q.options.length + 1)]); // "Type something."
-        await this.sleep(250);
-        await this.tmux.sendText(pane, a.text.trim());
-        await this.sleep(100);
-        await this.tmux.sendKeys(pane, ["Enter"]);
-      } else if (a?.option && a.option >= 1 && a.option <= q.options.length) {
-        await this.tmux.sendKeys(pane, [String(a.option)]);
-      } else {
-        return { ok: false, message: `No answer given for "${q.question}".` };
-      }
-      await this.sleep(400);
-    }
-    if (ask.questions.length > 1) {
-      // Multi-question forms end on a review step.
-      if (/submit/i.test(await this.tmux.capture(pane))) await this.tmux.sendKeys(pane, ["Enter"]);
-    }
-    this.set(id, { ask: null, alert: null, busy: 1 });
-    this.store.log(id, "answered", ask.questions.map((q) => q.header ?? q.question).join(", "));
-    return { ok: true, message: "Answered." };
+    // Task 5: questions become the runner's asks, answered with sessions.answer.
+    return { ok: false, message: "Answering questions is not available yet: the agent runs as a runner session now." };
   }
 
-  /** Current options of the permission dialog on screen. */
+  /** The choices for the pending permission ask. */
   async permissionChoices(id: string): Promise<{ n: number; label: string }[]> {
-    const t = this.ticket(id);
-    const ask = parseAsk(t);
+    const ask = parseAsk(this.ticket(id));
     if (ask?.kind === "permission" && ask.blocked) return BLOCKED_CHOICES;
-    if (!t.pane_id) return [];
-    return permissionOptions(await this.tmux.capture(t.pane_id).catch(() => ""));
+    return []; // Task 5: the runner's permission asks bring their own choices.
   }
 
-  /** Pick a permission dialog option; for a "No", an optional message tells Claude what to do instead. */
+  /** Answer a permission ask; for a "No", an optional message tells Claude what to do instead. */
   async answerPermission(id: string, option: number, message?: string): Promise<CmdResult> {
     const ask = parseAsk(this.ticket(id));
     if (!ask || ask.kind !== "permission") return { ok: false, message: "That request has already been answered." };
-    const pane = await this.livePane(id);
-    if (ask.blocked) {
-      const choice = BLOCKED_CHOICES.find((c) => c.n === option);
-      if (!choice) return { ok: false, message: "Pick Yes or No." };
-      await this.tmux.paste(pane, blockedAnswer(ask, option === 1, message));
-      this.set(id, { ask: null, alert: null, busy: 1 });
-      this.store.log(id, "permission", `${ask.tool} (blocked by auto mode): ${choice.label}`);
-      return { ok: true, message: choice.label };
+    if (!ask.blocked) {
+      // Task 5: dialog permissions become the runner's asks, answered with sessions.answer.
+      return { ok: false, message: "Answering permission prompts is not available yet: the agent runs as a runner session now." };
     }
-    const choices = permissionOptions(await this.tmux.capture(pane));
-    const choice = choices.find((c) => c.n === option);
-    if (!choice) return { ok: false, message: "The permission prompt is no longer on screen. Check the terminal tab." };
-    await this.tmux.sendKeys(pane, [String(option)]);
-    if (message?.trim()) {
-      await this.sleep(600);
-      await this.tmux.paste(pane, message.trim());
-    }
+    const choice = BLOCKED_CHOICES.find((c) => c.n === option);
+    if (!choice) return { ok: false, message: "Pick Yes or No." };
+    await this.sendToSession(id, blockedAnswer(ask, option === 1, message));
     this.set(id, { ask: null, alert: null, busy: 1 });
-    this.store.log(id, "permission", `${ask.tool}: ${choice.label}`);
+    this.store.log(id, "permission", `${ask.tool} (blocked by auto mode): ${choice.label}`);
     return { ok: true, message: choice.label };
   }
 
-  /** Type a message into the agent's pane now (the user is talking, so no idle/quiet checks). */
+  /** Send a message to the agent now (the user is talking, so no idle checks). */
   async sendMessage(id: string, text: string): Promise<CmdResult> {
     if (!text.trim()) return { ok: false, message: "Nothing to send." };
-    const pane = await this.livePane(id);
-    await this.tmux.paste(pane, text.trim());
+    await this.sendToSession(id, text.trim());
     this.set(id, { alert: null, busy: 1 });
     this.store.log(id, "message", text.trim().slice(0, 120));
     return { ok: true, message: "Sent." };
   }
 
-  /** Raw keystrokes from the web terminal: literal text or allow-listed tmux key names. */
-  async sendKeys(id: string, keys: { text?: string; key?: string }[]): Promise<CmdResult> {
-    const pane = await this.livePane(id);
-    for (const k of keys.slice(0, 200)) {
-      if (typeof k.text === "string" && k.text) await this.tmux.sendText(pane, k.text);
-      else if (k.key && ALLOWED_KEYS.has(k.key)) await this.tmux.sendKeys(pane, [k.key]);
-    }
-    return { ok: true, message: "" };
+  /** Raw keystrokes from the web terminal. Task 6: the terminal is replaced by the session view. */
+  async sendKeys(id: string, _keys: { text?: string; key?: string }[]): Promise<CmdResult> {
+    this.ticket(id);
+    return { ok: false, message: "The terminal is not available: the agent runs as a runner session now." };
   }
 
-  async screen(id: string) {
-    const t = this.ticket(id);
-    if (!t.pane_id) return null;
-    const status = await this.tmux.paneStatus(t.pane_id);
-    if (status === "missing") return null;
-    return { ...(await this.tmux.screen(t.pane_id)), alive: status === "alive" };
+  /** The agent's terminal screen. Task 6: there is no terminal any more; the session view replaces it. */
+  async screen(id: string): Promise<{ text: string; cursorX: number; cursorY: number; width: number; height: number; alive: boolean } | null> {
+    this.ticket(id);
+    return null;
   }
 
   snapshot(): Snapshot {

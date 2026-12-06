@@ -107,8 +107,6 @@ Operator commands:
   harness web                   open Agent Works, the web board, in your browser
   harness poll                  poll Linear now
   harness jump <ticket>         switch tmux to the ticket's agent pane
-  harness grid                  tile all agents in one "agents" window (new agents join it)
-  harness ungrid                put each agent back in its own window
 
 Ticket commands (ticket defaults to $HARNESS_TICKET inside agent panes):
   harness ready [ticket]        push, draft PR, deploy, ask the user to verify

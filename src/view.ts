@@ -30,7 +30,8 @@ export interface TicketView {
   touched: string[];
   createdAt: number;
   updatedAt: number;
-  hasPane: boolean;
+  /** The ticket still has a Claude session (live or to be restarted). */
+  hasSession: boolean;
 }
 
 export const PROJECT_COLORS = ["#4fb3ff", "#c78bff", "#ffc21a", "#5fe0c0", "#ff8fa3", "#b6e35a", "#ff9f5a", "#9fb4ff"];
@@ -174,6 +175,6 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     touched,
     createdAt: t.created_at,
     updatedAt: t.updated_at,
-    hasPane: !!t.pane_id,
+    hasSession: !["done", "abandoned", "failed"].includes(t.state),
   };
 }

@@ -582,7 +582,7 @@ export interface AgentControls {
   /** Queue the ticket to ship (rebase, CI, squash-merge): the board's `s`. */
   ship: (id: string) => Promise<{ ok: boolean; message: string }>;
   sendMessage: (id: string, text: string) => Promise<{ ok: boolean; message: string }>;
-  /** Whether the agent's tmux pane is alive (so a status request can reach it). */
+  /** Whether the agent's session is live in the runner (so a status request can reach it). */
   live: (id: string) => Promise<boolean>;
 }
 
