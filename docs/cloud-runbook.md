@@ -104,6 +104,10 @@ ssh aw-dev.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-wor
 
 `dev-setup.sh` also installs and enables `agent-works-runner.service` (the structured-session runner, ASC-122) on dev, listening on `127.0.0.1:7880`. For another port, set `AW_RUNNER_PORT` when running it and `dev.runnerPort` in control's config (step 6); keep the two equal. The unit starts only once the runner token exists (step 5); until then it exits and systemd retries, and the script prints a NOTE.
 
+Re-running `dev-setup.sh` once the token is in place restarts `agent-works-runner` and ends every running agent session. Do it when the board is quiet, then press Restart on each ticket.
+
+Phase 2 cutover (from tmux sessions to the runner): before the runner starts on dev, end the old interactive sessions with `ssh aw-dev.exe.xyz 'tmux kill-server'`. Otherwise Restart would resume a ticket's conversation in the runner while its old `claude` still runs in tmux: two writers on one session.
+
 Then clone each project repo on dev over HTTPS, at the path the config will name (`projects.*.repo`):
 
 ```bash
@@ -180,7 +184,7 @@ ssh aw-control.exe.xyz 'cd ~/agent-works && bash deploy/vm/control-setup.sh'   #
 ssh aw-dev.exe.xyz 'cd ~/agent-works && git pull --ff-only && npm ci && systemctl --user restart agent-works-runner'    # runner and CLI
 ```
 
-A board button for this comes in Phase 2.
+Restarting `agent-works-runner` (here, or by re-running `dev-setup.sh`) ends every running agent session. Update when the board is quiet, then press Restart on each ticket. To re-render the runner unit, run `GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash ~/agent-works/deploy/vm/dev-setup.sh` on dev instead of the restart (the script needs both).
 
 ## 9. Retire the Mac daemon
 

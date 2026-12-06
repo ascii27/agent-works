@@ -217,7 +217,7 @@
 
 Not an agent task. No tickets may be active (finish or pause them first).
 
-- [ ] Merge after Michael's approval; on control `bash deploy/vm/control-setup.sh`; create and copy `runner-token` (runbook); on dev `git pull --ff-only && npm ci && bash deploy/vm/dev-setup.sh`; `systemctl --user status agent-works-runner` active on dev.
+- [ ] Merge after Michael's approval; on control `bash deploy/vm/control-setup.sh`; create and copy `runner-token` (runbook); on dev, before the runner starts, `tmux kill-server` (the old interactive sessions would otherwise be resumed beside the runner: two writers on one session); then on dev `git pull --ff-only && npm ci && GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash deploy/vm/dev-setup.sh` (the script requires both); `systemctl --user status agent-works-runner` active on dev. Re-running `dev-setup.sh` later restarts the runner and ends every running agent session: do it when the board is quiet, then press Restart on each ticket.
 - [ ] Checks, results recorded in the runbook: token refusal (`curl` without the token → 401); control lists sessions through the forward; one real ticket end to end (Activity view live, an ask answered from the board, one from Slack, carry-on, deploy, ship, base redeploy); `ssh exe.dev restart aw-dev` → session-down alert, Restart resumes the conversation; kill the tunnel mid-turn → nothing lost after reconnect.
 - [ ] Mark ASC-122 and ASC-123 Done after Michael confirms.
 
