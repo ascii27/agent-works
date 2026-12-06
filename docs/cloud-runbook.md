@@ -198,7 +198,7 @@ Run on the real VMs before retiring the Mac daemon. Results from 2026-12-05 are 
 
 - [x] The exe.dev HTTPS proxy as the board sees it: `https://aw-control.exe.xyz/state`, opened while signed in to exe.dev, returns `forbidden`. exe.dev adds `X-Forwarded-*` to every proxied request, which `fromThisMachine` refuses. `curl http://127.0.0.1:7878/state` on control still returns 200.
 - [x] The token and model on a real base redeploy: after a merge, the headless `claude -p` on dev signs in with `CLAUDE_CODE_OAUTH_TOKEN` from `~/.agent-works/claude-oauth-token`, uses `--model opus`, and its log on control ends with `DEPLOYED <url>` and the board logs `deploy-main`.
-- [x] Dev reboot recovery: `ssh exe.dev restart aw-dev` with a ticket active. The tunnel re-binds the agent port on dev (`ssh aw-dev.exe.xyz 'ss -ltn | grep <agentPort>'`); the ticket shows one "Claude session is not running" alert (the session really is gone); Restart on the board (or `harness restart <ticket>` on control) resumes it.
+- [x] Dev reboot recovery: `ssh exe.dev restart aw-dev` with a ticket active. The tunnel re-binds the agent port on dev (`ssh aw-dev.exe.xyz 'ss -ltn | grep <agentPort>'`); the ticket shows one "Claude session is not running" alert (the session really is gone); Restart on the board (or `harness restart <ticket>` on control) resumes it. A resumed session gets no prompt, so a ticket in `working` or `deploying` is sent "[harness] Your session was restarted. Carry on where you left off." (unless Stopped from the board, or waiting on an ask or a flag for Michael); others wait as before.
 - [ ] Not yet seen: the "host-unreachable" event for a longer dev outage; and, with no sshd keepalive on exe.dev, whether a silent network drop leaves dev's agent port held by a dead forward (the reconnect would then fail with `ExitOnForwardFailure`).
 - [x] Agent sign-in: the agent's claude process has `CLAUDE_CODE_OAUTH_TOKEN` and no `ANTHROPIC_*` variables (`tr "\0" "\n" < /proc/<pid>/environ | cut -d= -f1`). The status line says "Claude API"; that is normal for the setup token.
 
@@ -217,7 +217,7 @@ To work in a ticket's session yourself (board Stop only ends a turn; the runner 
 1. Find its session id and worktree on control: `ssh aw-control.exe.xyz 'curl -s 127.0.0.1:7878/state | jq ".tickets[] | select(.identifier==\"<ID>\") | {session_id, worktree}"'`.
 2. End the session in the runner on dev (the token is read from its file): `ssh aw-dev.exe.xyz 'curl -s -X POST -H "authorization: Bearer $(cat ~/.agent-works/runner-token)" 127.0.0.1:7880/sessions/<ID>/stop'`. Within about 5 s the board shows "Claude session is not running".
 3. On dev: `cd <worktree> && claude --resume <session id>` (accept the folder-trust prompt if it asks).
-4. When done, exit Claude and press Restart on the board to hand the session back to the runner. If the ticket shouldn't continue, Abandon it instead.
+4. When done, exit Claude and press Restart on the board to hand the session back to the runner. A `working` or `deploying` ticket is told to carry on where it left off; Stop it from the board first if it should wait. If the ticket shouldn't continue, Abandon it instead.
 
 ## Phase 1 results
 
