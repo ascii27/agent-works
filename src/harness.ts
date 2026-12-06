@@ -1369,10 +1369,12 @@ export class Harness {
     } catch {
       return { ok: false, message: `${id} has no running Claude session. Restart it first.` };
     }
+    // Only the ask that was answered is cleared: a newer one may have arrived while the runner answered.
     const t = this.ticket(id);
-    const clear = { ask: null, ...(t.alert === askAlert(ask) ? { alert: null } : {}) };
+    const same = parseAsk(t)?.requestId === ask.requestId;
+    const clear = same ? { ask: null, ...(t.alert === askAlert(ask) ? { alert: null } : {}) } : {};
     if (!found) {
-      if (t.ask && parseAsk(t)?.requestId === ask.requestId) this.set(id, clear);
+      if (same) this.set(id, clear);
       return { ok: false, message: gone };
     }
     this.set(id, { ...clear, busy: 1 });
@@ -1390,7 +1392,8 @@ export class Harness {
     const out: Record<string, string> = {};
     for (const [i, q] of ask.questions.entries()) {
       const a = answers[i] ?? {};
-      const picks = a.options?.length ? a.options : a.option !== undefined ? [a.option] : [];
+      // Each option once, in the question's order.
+      const picks = [...new Set(a.options?.length ? a.options : a.option !== undefined ? [a.option] : [])].sort((x, y) => x - y);
       if (picks.length) {
         if (picks.length > 1 && !q.multiSelect) return { ok: false, message: `"${q.question}" takes one answer.` };
         const bad = picks.find((n) => !q.options[n - 1]);

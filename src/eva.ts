@@ -401,7 +401,8 @@ export function parseDirectives(text: string): Directive[] {
     const kind = m[1].toLowerCase();
     const rest = m[2].trim();
     const a = rest.match(/^(\d+(?:\s*,\s*\d+)*)?\s*(?:#([a-z0-9]+))?\s*(?::\s*([\s\S]*))?$/i);
-    const picks = a?.[1] ? a[1].split(",").map((n) => Number(n.trim())) : [];
+    // Each option once, in order: [[answer 3,1,3]] picks 1 and 3.
+    const picks = a?.[1] ? [...new Set(a[1].split(",").map((n) => Number(n.trim())))].sort((x, y) => x - y) : [];
     const several = picks.length > 1;
     const option = picks.length === 1 ? picks[0] : undefined;
     const ref = a?.[2]?.toLowerCase();

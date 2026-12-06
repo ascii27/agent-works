@@ -193,7 +193,7 @@ export class SessionRunner implements Sessions {
         if (!pending.has(requestId)) return;
         // Build a fresh result (never the caller's object, so no updatedPermissions/interrupt) and validate before consuming the ask.
         const result: PermissionAnswer | undefined =
-          a?.behavior === "allow" ? { behavior: "allow", updatedInput: a.updatedInput ?? input }
+          a?.behavior === "allow" ? { behavior: "allow", updatedInput: { ...input, ...a.updatedInput } } // the answer's keys over the original (AskUserQuestion keeps its metadata)
           : a?.behavior === "deny" && typeof a.message === "string" ? { behavior: "deny", message: a.message }
           : undefined;
         if (!result) return;

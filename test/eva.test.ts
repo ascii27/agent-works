@@ -184,7 +184,7 @@ test("parseDirectives: answers, permissions and messages; everything else is con
   // Several options, for a question that takes several.
   assert.deepEqual(parseDirectives("[[answer 1, 3 #q1]] [[answer 2,1]]"), [
     { kind: "answer", options: [1, 3], text: undefined, ref: "q1" },
-    { kind: "answer", options: [2, 1], text: undefined, ref: undefined },
+    { kind: "answer", options: [1, 2], text: undefined, ref: undefined },
   ]);
   assert.deepEqual(
     parseDirectives("[[answer]] [[answer 2: both]] [[allow 1]] [[tell]] [[answer 1,]] [[allow 1,2]] [[ship 1,2]] [[answer 1,2: x]]").map((d) => d.kind),
@@ -351,7 +351,7 @@ test("[[answer]] on a multi-select question answers it", async () => {
   await x.inbox.handle(x.reply(`[[answer 1 #${ref}]] [[answer 1,4 #${ref}]]`));
   assert.match(x.posts.at(-1)!.text, /^✗ Question 2 has no option 4/);
   assert.deepEqual(x.calls, []);
-  await x.inbox.handle(x.reply(`[[answer 2 #${ref}]] [[answer 1,3 #${ref}]]`));
+  await x.inbox.handle(x.reply(`[[answer 2 #${ref}]] [[answer 3,1,3 #${ref}]]`));
   assert.deepEqual(x.calls, [`answer ASC-1 [{"option":2},{"options":[1,3]}]`]);
   assert.equal(x.posts.at(-1)!.text, "✓ Answered ASC-1 for Michael: 2. Full; 1. Lint, 3. Types");
 });

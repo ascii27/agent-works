@@ -69,8 +69,11 @@ class FakeSessions implements Sessions {
   }
   /** What answer() does: true/false like the runner (false = no such pending ask), or an error to throw (runner out of reach). */
   answerResult: boolean | Error = true;
+  /** Runs while answer() is in flight, before it returns (e.g. a newer ask arriving through the pump). */
+  duringAnswer: (() => Promise<void>) | null = null;
   async answer(id: string, requestId: string, answer: PermissionAnswer) {
     if (this.answerResult instanceof Error) throw this.answerResult;
+    if (this.duringAnswer) await this.duringAnswer();
     this.answered.push({ id, requestId, answer });
     return this.answerResult;
   }
@@ -863,6 +866,30 @@ test("a typed answer sends the text", async () => {
   assert.equal((await h.answerQuestion("TF-1", [{ text: "   " }])).ok, false, "blank text is no answer");
   assert.equal((await h.answerQuestion("TF-1", [{ text: "  green  " }])).ok, true);
   assert.deepEqual((sessF.answered.at(-1)!.answer as any).updatedInput.answers, { "Which colour?": "green" });
+});
+
+test("an answer clears only the ask it answered: a newer ask that arrived meanwhile stays", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "Bash", { command: "ls" });
+  let newer = "";
+  sessF.duringAnswer = async () => {
+    sessF.duringAnswer = null;
+    newer = await ask("TF-1", "Bash", { command: "rm x" });
+  };
+  assert.equal((await h.answerPermission("TF-1", 1)).ok, true);
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(JSON.parse(t.ask!).requestId, newer);
+  assert.equal(t.alert, "Needs permission to use Bash");
+  assert.equal(t.busy, 1);
+});
+
+test("repeated picks count once", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: toppings });
+  assert.equal((await h.answerQuestion("TF-1", [{ options: [3, 1, 3, 1] }])).ok, true);
+  assert.deepEqual((sessF.answered.at(-1)!.answer as any).updatedInput.answers, { "Which toppings?": "Cheese, Olives" });
 });
 
 test("answering twice says already answered", async () => {

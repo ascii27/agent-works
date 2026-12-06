@@ -76,6 +76,18 @@ test("canUseTool becomes an ask; answer resolves it once", async () => {
   await r.stop("ASC-1");
 });
 
+test("an allow's updatedInput is merged over the original input (AskUserQuestion keeps its metadata)", async () => {
+  const { f, r } = setup();
+  await r.start(opts());
+  const questions = [{ question: "Which?", options: [{ label: "A" }] }];
+  const result = f.ask("AskUserQuestion", { questions, metadata: { source: "x" } });
+  const ask = await until(r, (e) => e.kind === "ask");
+  assert.ok(ask.kind === "ask");
+  assert.equal(await r.answer("ASC-1", ask.requestId, { behavior: "allow", updatedInput: { answers: { "Which?": "A" } } }), true);
+  assert.deepEqual(await result, { behavior: "allow", updatedInput: { questions, metadata: { source: "x" }, answers: { "Which?": "A" } } });
+  await r.stop("ASC-1");
+});
+
 test("stop denies pending asks", async () => {
   const { f, r } = setup();
   await r.start(opts());
