@@ -124,8 +124,7 @@ test("a result ends a turn: the next turn's text is a new message", () => {
   const f = file([
     init,
     assistant([{ type: "text", text: "A: turn one is done." }]),
-    sdk({ type: "result", subtype: "success", result: "A" }),
-    init,
+    sdk({ type: "result", subtype: "success", result: "A" }), // the only thing between the two turns
     assistant([{ type: "text", text: "B: turn two." }]),
   ]);
   const events = readTimeline(f);
