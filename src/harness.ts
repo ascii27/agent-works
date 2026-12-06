@@ -721,8 +721,10 @@ export class Harness {
         return;
       case "result": {
         // The board's Stop ended this turn: no carry-on, no flag (the user stopped it on purpose).
-        if (this.boardStops.get(id) === "pending") {
-          this.boardStops.set(id, "stopped");
+        const mark = this.boardStops.get(id);
+        if (mark === "pending" || mark === "resumed") {
+          if (mark === "pending") this.boardStops.set(id, "stopped");
+          else this.boardStops.delete(id);
           this.onStop(id, "interrupted");
           return;
         }
@@ -782,10 +784,26 @@ export class Harness {
   }
 
   /**
-   * Tickets the board's Stop interrupted: "pending" until the interrupted turn's result arrives, then "stopped".
-   * Either way queued nudges wait (the user said stop) until something is sent to the session again.
+   * Tickets the board's Stop interrupted: "pending" until the interrupted turn's result arrives, then "stopped"
+   * ("stopped" at once if no turn was running). "resumed": a message went in before that result arrived, so the
+   * result is still the Stop's, but nothing is held after it. Meanwhile queued nudges wait (the user said stop).
    */
-  private boardStops = new Map<string, "pending" | "stopped">();
+  private boardStops = new Map<string, "pending" | "resumed" | "stopped">();
+
+  /** Something was sent to the session: a Stop whose turn already ended no longer holds; one still ending is "resumed". */
+  private afterSend(id: string) {
+    if (this.boardStops.get(id) === "pending") this.boardStops.set(id, "resumed");
+    else this.boardStops.delete(id);
+  }
+
+  /**
+   * The harness starts a stage for the user (deploy slot granted, ship needs a commit, ship halted): its instructions
+   * go through whatever the board's Stop held. Carry-ons stay held.
+   */
+  private releaseBoardStop(id: string) {
+    if (this.boardStops.get(id) === "stopped") this.boardStops.delete(id);
+    else if (this.boardStops.get(id) === "pending") this.boardStops.set(id, "resumed");
+  }
 
   /** Each ticket's stops, counted, so a stop's follow-up can tell whether a later turn has begun since. */
   private stops = new Map<string, number>();
@@ -915,7 +933,7 @@ export class Harness {
     } catch {
       return false;
     }
-    this.boardStops.delete(id);
+    this.afterSend(id);
     this.store.markNudgesDelivered(pending.map((n) => n.id));
     this.set(id, { busy: 1, alert: null });
     this.store.log(id, "nudge-delivered", `${pending.length} message(s)`);
@@ -1046,6 +1064,7 @@ export class Harness {
       const text = deployInstructions(t.branch, head);
       if (opts.reply) return { ok: true, message: text };
       this.nudge(id, text);
+      this.releaseBoardStop(id);
       void this.deliverNudges(id);
       return { ok: true, message: `${id}'s agent has been asked to deploy ${head.slice(0, 7)}.` };
     });
@@ -1218,6 +1237,7 @@ export class Harness {
           if (head.note !== "waiting for clean tree") {
             this.set(head.identifier, { note: "waiting for clean tree" });
             this.nudge(head.identifier, "You have uncommitted changes and the user asked to ship. Commit them (or discard if they're junk), then stop.");
+            this.releaseBoardStop(head.identifier);
             await this.deliverNudges(head.identifier);
           }
           return;
@@ -1234,6 +1254,7 @@ export class Harness {
     const fail = async (note: string, nudge: string, back: TicketState) => {
       this.set(id, { state: back, note, queued_at: null });
       this.nudge(id, nudge);
+      this.releaseBoardStop(id);
       await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Ship halted: ${note}`));
     };
     try {
@@ -1414,7 +1435,7 @@ export class Harness {
       if (unreachable(e)) throw new Error(RUNNER_UNREACHABLE);
       throw new Error(`${id} has no running Claude session (${(e as Error).message}). Restart it first.`);
     }
-    this.boardStops.delete(id); // a new turn: its stop is an ordinary one
+    this.afterSend(id); // a new turn: its stop is an ordinary one
   }
 
   /**
@@ -1508,10 +1529,10 @@ export class Harness {
 
   /** Stop the agent's current turn (the board's Stop); the session stays up for the next message. */
   async interrupt(id: string): Promise<CmdResult> {
-    this.ticket(id);
-    // Marked first: the interrupted turn's result can arrive before the runner answers.
+    const t = this.ticket(id);
+    // Marked first: the interrupted turn's result can arrive before the runner answers. No turn running: no result comes.
     const before = this.boardStops.get(id);
-    this.boardStops.set(id, "pending");
+    this.boardStops.set(id, t.busy ? "pending" : "stopped");
     try {
       await this.sessions.interrupt(id);
     } catch (e) {

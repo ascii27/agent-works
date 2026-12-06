@@ -1805,3 +1805,87 @@ test("events: a failed activity-log append is logged once and the event is still
   const errs = h.store.recentEvents(100).filter((e) => e.kind === "activity-error");
   assert.equal(errs.length, 1, "once per ticket per message");
 });
+
+test("Stop, then deploy slot granted: the deploy instructions are delivered", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  for (const id of ["TF-1", "TF-2"]) {
+    execFileSync("mkdir", ["-p", join(h.store.getTicket(id)!.worktree, "web")]);
+    agentCommit(id, `web/${id}.ts`, id);
+  }
+  await h.ready("TF-1");
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
+  await h.ready("TF-2");
+  assert.equal(h.store.getTicket("TF-2")!.state, "waiting_deploy");
+  // Michael stops TF-2's turn while it waits for the slot.
+  await turnStart("TF-2");
+  await h.interrupt("TF-2");
+  await stop("TF-2");
+  assert.equal(h.store.getTicket("TF-2")!.note, "Stopped from the board");
+  // TF-1 ships; the slot goes to TF-2, whose agent must hear the deploy instructions.
+  await h.ship("TF-1");
+  await stop("TF-1");
+  await h.processMergeQueue(repo);
+  await settle();
+  assert.equal(h.store.leaseHolder(repo), "TF-2");
+  assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
+  assert.ok(sessF.sent.some((p) => p.id === "TF-2" && /deploy slot\. Deploy stage for branch `tf-2-branch`/.test(p.text)), JSON.stringify(sessF.sent));
+  assert.equal(h.store.pendingNudges("TF-2").length, 0);
+});
+
+test("Stop, then ship with a dirty tree: the commit nudge is delivered", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  execFileSync("mkdir", ["-p", join(h.store.getTicket("TF-1")!.worktree, "web")]);
+  agentCommit("TF-1", "web/a.ts", "a");
+  await h.ready("TF-1");
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
+  await turnStart("TF-1");
+  await h.interrupt("TF-1");
+  await stop("TF-1");
+  writeFileSync(join(h.store.getTicket("TF-1")!.worktree, "web/dirty.ts"), "x");
+  await h.ship("TF-1");
+  await h.processMergeQueue(repo);
+  await settle();
+  assert.equal(h.store.getTicket("TF-1")!.note, "waiting for clean tree");
+  assert.ok(sessF.sent.some((p) => p.id === "TF-1" && /uncommitted changes and the user asked to ship/.test(p.text)), JSON.stringify(sessF.sent));
+});
+
+test("a message sent right after Stop doesn't lose the Stop; its own turn's stop is ordinary", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await h.interrupt("TF-1");
+  await h.sendMessage("TF-1", "actually, do X instead"); // before the interrupted turn's result arrives
+  const sent = sessF.sent.length;
+  await stop("TF-1"); // the interrupted turn ends
+  assert.equal(sessF.sent.length, sent, "no carry-on for the interrupted turn");
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+  // The message's turn runs and stops on its own: the usual carry-on.
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await stop("TF-1");
+  assert.ok(sessF.sent.slice(sent).some((p) => /You stopped before the work reached review/.test(p.text)));
+});
+
+test("Stop while idle holds nudges until a message, and the message's turn stop is ordinary", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await stop("TF-1");
+  await stop("TF-1"); // the carry-on's turn ends too, with nothing done: flagged
+  assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
+  h.store.updateTicket("TF-1", { alert: null }); // as if Michael read it; the agent is idle
+  assert.equal(h.store.getTicket("TF-1")!.busy, 0);
+  const sent = sessF.sent.length;
+  await h.interrupt("TF-1"); // nothing running: no result will come
+  h.nudge("TF-1", "something");
+  assert.equal(await h.deliverNudges("TF-1"), false, "held");
+  await h.sendMessage("TF-1", "go on");
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await stop("TF-1");
+  assert.ok(sessF.sent.slice(sent).some((p) => /You stopped before the work reached review/.test(p.text)), JSON.stringify(sessF.sent.slice(sent)));
+});
