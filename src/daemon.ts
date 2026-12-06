@@ -112,7 +112,14 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   await h.recover();
   // What the sessions do (turns, tool calls, asks, denials, exits) comes from the runner's events.
   const pump = new AbortController();
-  void h.pumpEvents(pump.signal);
+  h.pumpEvents(pump.signal).catch((e) => {
+    console.error(`Agent Works: the session event pump stopped: ${(e as Error).message}`);
+    try {
+      store.log(null, "pump-error", (e as Error).message);
+    } catch {
+      /* the store is what failed */
+    }
+  });
   process.on("exit", () => pump.abort());
   const key = webKey(HARNESS_HOME);
 

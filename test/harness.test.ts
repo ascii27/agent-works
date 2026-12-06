@@ -281,8 +281,11 @@ const toolUse = (id: string, name: string, input: Record<string, unknown>, tu = 
   sdk(id, { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: tu, name, input }] } });
 /** The agent did some work: a tool call in an assistant message. */
 const toolWork = (id: string) => toolUse(id, "Bash", { command: "ls" });
-/** The turn ended: the SDK's result message. */
-const stop = (id: string) => sdk(id, { type: "result", subtype: "success", result: "" });
+/** The turn ended: the SDK's result message. Waits for the stop's background follow-ups too. */
+const stop = async (id: string) => {
+  await sdk(id, { type: "result", subtype: "success", result: "" });
+  await h.settled();
+};
 /** Auto mode refused a Bash call: the tool_use, then the SDK's permission_denied for it. */
 async function deny(id: string, command: string, reason?: string) {
   const tu = `tu${++toolN}`;
@@ -1143,6 +1146,49 @@ test("pump: a runner that throws is retried after 5 s, and a runner whose log wa
   await pumpUntil();
   assert.equal(h.store.getKv("runner_cursor"), "1");
   assert.ok(h.store.recentEvents(50).some((e) => e.kind === "session-start"));
+});
+
+test("pump: a stop whose push hangs doesn't hold up other tickets' events", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  // TF-1 is in review with new commits: its stop pushes them, and that push never returns.
+  agentCommit("TF-1", "a.ts", "a");
+  h.store.updateTicket("TF-1", { state: "verifying", busy: 1 });
+  let pushes = 0;
+  (h.git as any).pushBranch = () => (pushes++, new Promise<void>(() => {}));
+  sessF.emit("TF-1", { kind: "sdk", msg: { type: "result", subtype: "success", result: "" } });
+  sessF.emit("TF-2", { kind: "ask", requestId: "r2", tool: "Bash", input: { command: "ls" } });
+  await pumpUntil();
+  assert.equal(h.store.getKv("runner_cursor"), "2");
+  assert.equal(JSON.parse(h.store.getTicket("TF-2")!.ask!).requestId, "r2", "TF-2's ask is applied while TF-1's push hangs");
+  assert.equal(h.store.getTicket("TF-1")!.busy, 0, "TF-1's stop itself is applied at once");
+  for (let i = 0; i < 100 && !pushes; i++) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(pushes, 1);
+});
+
+test("pump: the cursor is saved after each event", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  sessF.emit("TF-1", { kind: "sdk", msg: { type: "system", subtype: "init", session_id: "s" } });
+  sessF.emit("TF-1", { kind: "ask", requestId: "r1", tool: "Bash", input: {} });
+  const saved: string[] = [];
+  const real = h.store.setKv.bind(h.store);
+  h.store.setKv = (k: string, v: string) => (k === "runner_cursor" && saved.push(v), real(k, v));
+  await pumpUntil();
+  assert.deepEqual(saved, ["1", "2"]);
+});
+
+test("events: exited re-reads the ticket after asking the runner", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  sessF.status.set("TF-1", "exited");
+  const real = sessF.list.bind(sessF);
+  sessF.list = async () => {
+    h.store.updateTicket("TF-1", { state: "merging" }); // changed while the runner answered
+    return real();
+  };
+  await feed("TF-1", { kind: "exited" });
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
 });
 
 test("tick leaves a starting ticket alone, and a successful start clears a stale alert", async () => {

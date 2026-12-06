@@ -618,6 +618,7 @@ export class Harness {
       if (failing !== null) this.store.log(null, "runner-events", "reading events again");
       failing = null;
       for (const e of batch) {
+        if (signal.aborted) break;
         if (e.seq <= cursor) continue;
         try {
           await this.onSessionEvent(e);
@@ -625,8 +626,13 @@ export class Harness {
           this.store.log(e.id ?? null, "event-error", `#${e.seq} ${e.kind}: ${(err as Error).message}`);
         }
         cursor = e.seq;
+        // Saved per event: a crash mid-batch handles at most this one again.
+        try {
+          this.store.setKv("runner_cursor", String(cursor));
+        } catch (err) {
+          this.store.log(null, "runner-cursor-error", (err as Error).message);
+        }
       }
-      if (batch.length) this.store.setKv("runner_cursor", String(cursor));
     }
   }
 
@@ -670,6 +676,8 @@ export class Harness {
         // A replaced session exits after its successor started: only a ticket with no live session is down.
         const status = (await this.sessions.list().catch(() => ({}) as Record<string, SessionStatus>))[id];
         if (status === "running" || status === "idle") return;
+        const now = this.store.getTicket(id); // it may have changed while the runner answered
+        if (!now || now.state === "failed" || now.state === "merging" || now.alert === SESSION_DOWN_ALERT) return;
         this.set(id, { alert: SESSION_DOWN_ALERT, busy: 0 });
         return;
       }
@@ -705,7 +713,7 @@ export class Harness {
         }
         return;
       case "result":
-        await this.onStop(id);
+        this.onStop(id);
         return;
     }
   }
@@ -731,7 +739,29 @@ export class Harness {
     if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
   }
 
-  private async onStop(id: string) {
+  /** Follow-ups of stops still running (git over SSH, nudges, merges), so tests and shutdown can wait for them. */
+  private followUps = new Set<Promise<void>>();
+
+  /** Resolves once every stop follow-up started so far has finished. */
+  async settled(): Promise<void> {
+    while (this.followUps.size) await Promise.all([...this.followUps]);
+  }
+
+  /**
+   * The agent's turn ended. The ticket's state changes now; the follow-ups that reach the network (touched files, push
+   * after feedback, nudges, the merge queue) run in the background, one ticket's in order, so a slow push never holds
+   * up the events of other tickets.
+   */
+  private onStop(id: string): void {
+    this.stopState(id);
+    const job = this.locks
+      .run(`stop:${id}`, () => this.afterStop(id))
+      .catch((e) => this.store.log(id, "stop-error", (e as Error).message))
+      .finally(() => this.followUps.delete(job));
+    this.followUps.add(job);
+  }
+
+  private stopState(id: string) {
     const before = this.ticket(id);
     // Auto mode denied a call this turn: the agent stopped for want of it, so it becomes a permission prompt.
     const denied = before.denied ? (JSON.parse(before.denied) as { tool: string; input: Record<string, unknown>; reason: string | null }) : null;
@@ -746,6 +776,10 @@ export class Harness {
       ...(blocked ? { alert: blockedAlert(blocked.tool) } : {}),
     });
     if (t.state === "starting") t = this.set(id, { state: "working" });
+  }
+
+  private async afterStop(id: string) {
+    let t = this.ticket(id);
     await this.refreshTouched(t).catch(() => {});
     t = this.ticket(id);
 
