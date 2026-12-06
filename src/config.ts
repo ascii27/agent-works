@@ -60,7 +60,7 @@ export interface HarnessConfig {
   slack: SlackConfig;
   /** Remote dev VM the agents run on; null = agents run locally. */
   dev: { ssh: string; userHome: string; node: string; runnerPort: number } | null;
-  /** Port of the agent-facing listener (hooks and agent commands). Default port + 1. */
+  /** Port of the agent-facing listener (agent commands). Default port + 1. */
   agentPort: number;
   /** Extra Host the board accepts (e.g. "aw-control.exe.xyz"); null = loopback only. */
   publicHost: string | null;

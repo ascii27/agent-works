@@ -5,9 +5,9 @@ const UP_AFTER_MS = 3000;
 
 /**
  * Keeps an SSH tunnel to the dev VM: a reverse forward from the dev VM's 127.0.0.1:<agentPort> to the daemon's agent port here
- * (so the agents' hook and `harness` CLI reach the daemon), and a local forward of the runner port.
+ * (so the agents' `harness` CLI reaches the daemon), and a local forward of the runner port.
  * A dedicated long-lived connection (no ControlMaster).
- * Restarts ssh 5 s after it exits; once a start has held for 3 s, calls onUp (spool replay).
+ * Restarts ssh 5 s after it exits; once a start has held for 3 s, calls onUp.
  */
 export function superviseTunnel(o: {
   dest: string;
@@ -45,7 +45,7 @@ export function superviseTunnel(o: {
       if (child !== c || stopped) return;
       failing = false;
       o.log(`Agent tunnel to ${o.dest} is up`);
-      o.onUp().catch((e) => o.log(`Spool replay from ${o.dest} failed: ${(e as Error).message}`));
+      o.onUp().catch((e) => o.log(`After the tunnel to ${o.dest} came up: ${(e as Error).message}`));
     }, UP_AFTER_MS);
     const down = (why: string) => {
       if (child !== c) return; // already handled (error then exit)

@@ -45,11 +45,11 @@ export interface Ticket {
   deploy_result: string | null;
   /** Unused since ASC-122 (sessions run in the runner, keyed by ticket id); the column stays for old databases. */
   pane_id: string | null;
-  /** Claude Code transcript (JSONL) for this session, reported by hooks. */
+  /** Unused since session events (ASC-122); kept so old databases still load. */
   transcript_path: string | null;
   /** JSON of a pending question/permission prompt (see Ask in harness.ts), or null. */
   ask: string | null;
-  /** JSON of the last tool call auto mode denied this turn (PermissionDenied hook); becomes a permission ask when the agent stops (ASC-104). */
+  /** JSON of the last tool call auto mode denied this turn (the SDK's permission_denied); becomes a permission ask when the agent stops (ASC-104). */
   denied: string | null;
   /** ts of the message that opens this ticket's Slack thread, once one was posted. */
   slack_ts: string | null;

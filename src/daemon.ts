@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, readFileSync, renameSync, unlinkSync, watchFile, writeFileSync } from "node:fs";
+import { readFileSync, watchFile, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { configPath, HARNESS_HOME, loadConfig } from "./config.ts";
 import { Store } from "./store.ts";
@@ -11,10 +11,9 @@ import { localHost, sshHost } from "./host.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
 import { slackEnabled } from "./eva.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
-import { agentHandler, replayRemoteSpool, serveHook } from "./agentport.ts";
+import { agentHandler } from "./agentport.ts";
 import { superviseTunnel } from "./tunnel.ts";
 
-export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
 export const PID_FILE = join(HARNESS_HOME, "daemon.pid");
 
 export function readBody(req: IncomingMessage, maxBytes = Infinity): Promise<any> {
@@ -91,23 +90,6 @@ export async function runCommand(h: Harness, cmd: string, ticket: string | undef
   }
 }
 
-async function replaySpool(h: Harness) {
-  if (!existsSync(SPOOL_FILE)) return;
-  const tmp = SPOOL_FILE + ".replaying";
-  renameSync(SPOOL_FILE, tmp);
-  const lines = readFileSync(tmp, "utf8").split("\n").filter(Boolean);
-  for (const line of lines) {
-    try {
-      const ev = JSON.parse(line);
-      await h.onHook(ev.ticket, ev.event, ev.payload);
-    } catch {
-      /* ignore malformed */
-    }
-  }
-  unlinkSync(tmp);
-  h.store.log(null, "spool-replayed", `${lines.length} event(s)`);
-}
-
 export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harness> {
   const cfg = await loadConfig();
   const apiKey = process.env.LINEAR_API_KEY;
@@ -128,7 +110,10 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   });
 
   await h.recover();
-  await replaySpool(h);
+  // What the sessions do (turns, tool calls, asks, denials, exits) comes from the runner's events.
+  const pump = new AbortController();
+  void h.pumpEvents(pump.signal);
+  process.on("exit", () => pump.abort());
   const key = webKey(HARNESS_HOME);
 
   const server = createServer(boardHandler(h, key));
@@ -136,7 +121,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   // Behind exe.dev's HTTPS proxy the board must be reachable from outside; otherwise it stays on loopback.
   const boardAddr = cfg.publicHost ? "0.0.0.0" : "127.0.0.1";
   await listen(server, cfg.port, boardAddr);
-  // The agents' hook and CLI: always loopback. Remote agents reach it through the reverse SSH tunnel.
+  // The agents' CLI: always loopback. Remote agents reach it through the reverse SSH tunnel.
   await listen(createServer(agentHandler(h)), cfg.agentPort, "127.0.0.1");
   writeFileSync(PID_FILE, String(process.pid));
   console.log(`Agent Works daemon listening on ${boardAddr}:${cfg.port} (agents on 127.0.0.1:${cfg.agentPort}); polling every ${cfg.pollIntervalSec}s`);
@@ -146,7 +131,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
       dest: cfg.dev.ssh,
       agentPort: cfg.agentPort,
       runnerPort: cfg.dev.runnerPort,
-      onUp: () => replayRemoteSpool(h),
+      onUp: async () => {}, // the tunnel logs that it is up; the event pump reconnects on its own
       log: (s) => store.log(null, "tunnel", s),
     });
     process.on("exit", () => tunnel.stop()); // don't leave ssh holding the dev VM's agent port
@@ -183,7 +168,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
 
 /**
  * The board: the web page (behind the web key) and this machine's own `harness` CLI. Agents on the dev VM never
- * come here (see agentport.ts). In Mac mode, sessions started before the agent port existed still post hooks here.
+ * come here (see agentport.ts).
  */
 export function boardHandler(h: Harness, key: string): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req, res) => {
@@ -199,11 +184,6 @@ export function boardHandler(h: Harness, key: string): (req: IncomingMessage, re
       if (req.method === "GET" && url.pathname === "/alerts") {
         const n = store.activeTickets().filter((t) => t.alert).length;
         return send(res, 200, n ? `⚠ ${n} need you` : "");
-      }
-      if (req.method === "POST" && url.pathname === "/hook" && cfg.dev === null) {
-        // Same rule as the agent port: the hook script never sends Origin; a browser page always does.
-        if (req.headers.origin !== undefined) return send(res, 403, { ok: false, message: "forbidden" });
-        return serveHook(h, req, res);
       }
       if (req.method === "POST" && url.pathname === "/cmd") {
         const body = await readBody(req);

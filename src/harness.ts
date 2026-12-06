@@ -4,13 +4,12 @@ import { basename, dirname, join } from "node:path";
 import { HARNESS_HOME, projectFor, type HarnessConfig, type ProjectConfig } from "./config.ts";
 import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts";
 import type { LinearApi, LinearIssue } from "./linear.ts";
-import type { SessionStatus, Sessions, StartOpts } from "./sessions.ts";
+import type { SessionEvent, SessionStatus, Sessions, StartOpts } from "./sessions.ts";
 import { makeGit } from "./git.ts";
 import type { Git } from "./git.ts";
 import { gh as realGh, parseSlug } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
 import { KeyedMutex } from "./mutex.ts";
-import { TranscriptMirror } from "./mirror.ts";
 import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
 import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
@@ -88,13 +87,13 @@ export interface AskQuestion {
   options: { label: string; description?: string }[];
 }
 /**
- * A prompt Claude is blocked on in the pane, captured from PermissionRequest / PreToolUse hooks.
- * A `blocked` permission is one auto mode denied (PermissionDenied hook, ASC-104): there is no
- * dialog on screen, the agent stopped instead, so the answer is typed in as Michael's message.
+ * A prompt the agent is blocked on: the runner's open ask (`requestId`, answered through sessions.answer).
+ * A `blocked` permission is one auto mode denied (the SDK's permission_denied, ASC-104): there is no
+ * open ask, the agent stopped instead, so the answer is typed in as Michael's message.
  */
 export type Ask =
-  | { kind: "question"; questions: AskQuestion[]; at: number }
-  | { kind: "permission"; tool: string; input: Record<string, unknown>; at: number; blocked?: boolean; reason?: string };
+  | { kind: "question"; questions: AskQuestion[]; requestId: string; at: number }
+  | { kind: "permission"; tool: string; input: Record<string, unknown>; requestId?: string; at: number; blocked?: boolean; reason?: string };
 
 /** The choices for a blocked permission, shaped like a dialog's so the board and Eva answer it the same way. */
 export const BLOCKED_CHOICES = [
@@ -103,6 +102,12 @@ export const BLOCKED_CHOICES = [
 ];
 
 export const blockedAlert = (tool: string) => `Auto mode blocked ${tool}; needs your OK`;
+
+/** The alert an ask raises. */
+function askAlert(ask: Ask): string {
+  if (ask.kind === "question") return "Has a question";
+  return ask.blocked ? blockedAlert(ask.tool) : `Needs permission to use ${ask.tool}`;
+}
 
 /** What is typed into the pane when Michael answers a blocked permission. */
 export function blockedAnswer(ask: { tool: string; input: Record<string, unknown> }, allow: boolean, message?: string): string {
@@ -208,8 +213,6 @@ export class Harness {
   readonly home: string;
   readonly sleep: (ms: number) => Promise<void>;
   private locks = new KeyedMutex();
-  /** Local copy of dev-VM transcripts (unused in Mac mode). */
-  readonly mirror: TranscriptMirror;
   nextPollAt = 0;
   lastPollError: string | null = null;
   /** Set while the agents' machine can't be reached (last tick's error); null when it can. */
@@ -232,7 +235,6 @@ export class Harness {
     this.gh = deps.gh ?? realGh;
     this.shell = deps.shell ?? ((cmd, cwd, logFile, env) => hostShell(this.host, cmd, cwd, logFile, env));
     this.home = deps.home ?? HARNESS_HOME;
-    this.mirror = new TranscriptMirror(this.host, join(this.home, "transcripts"));
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     const botToken = () => process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
     const evaDeps: EvaDeps = {
@@ -503,7 +505,8 @@ export class Harness {
       const comments = await this.linear.comments(issue.id).catch(() => []);
       await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null }), mds);
       await this.launchSession(t, false);
-      this.set(id, { state: "working", note: null });
+      // A tick that raced the start may have flagged the session down before it was listed.
+      this.set(id, { state: "working", note: null, alert: null });
       await this.linearSafe("set In Progress", id, () => this.linear.setState(issue.id, issue.teamId, "inProgress"));
       await this.linearSafe("comment", id, () =>
         this.linear.comment(issue.id, `🤖 Picked up by Agent Works. Working on branch \`${t.branch}\`.`),
@@ -579,75 +582,153 @@ export class Harness {
     return { ok: true, message: `Resumed claude session for ${id}.` };
   }
 
-  // ------------------------------------------------------------------ hooks
+  // ------------------------------------------------------------------ session events
 
-  /** The file readTimeline should read: Claude's own transcript on this Mac, else the local mirror of the dev VM's. */
-  transcriptFile(t: Ticket): string | null {
-    if (!this.cfg.dev) return t.transcript_path;
-    return t.transcript_path ? this.mirror.localPath(t.identifier) : null;
+  /** The ticket's activity log on this machine: every runner event of its session, one JSON line each. */
+  transcriptFile(t: Ticket): string {
+    return join(this.home, "sessions", t.identifier, "activity.jsonl");
   }
 
-  /** Copy new transcript lines from the dev VM; failures are logged, never thrown. */
-  private async syncTranscript(id: string): Promise<void> {
-    if (!this.cfg.dev) return;
-    try {
-      await this.mirror.sync(id, this.store.getTicket(id)?.transcript_path ?? null);
-    } catch (e) {
-      this.store.log(id, "mirror-error", e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  async onHook(id: string, event: string, payload: any): Promise<void> {
-    const t = this.store.getTicket(id);
-    if (!t) return;
-    if (payload?.transcript_path && payload.transcript_path !== t.transcript_path) {
-      this.store.updateTicket(id, { transcript_path: payload.transcript_path });
-    }
-    void this.syncTranscript(id);
-    switch (event) {
-      case "PreToolUse":
-      case "PermissionRequest": {
-        const tool: string | undefined = payload?.tool_name;
-        const input = payload?.tool_input ?? {};
-        let ask: Ask | null = null;
-        let alert = "";
-        if (tool === "AskUserQuestion" && Array.isArray(input.questions)) {
-          ask = { kind: "question", questions: input.questions, at: Date.now() };
-          alert = "Has a question";
-        } else if (event === "PermissionRequest" && tool) {
-          ask = { kind: "permission", tool, input, at: Date.now() };
-          alert = `Needs permission to use ${tool}`;
+  /**
+   * Reads the runner's events for as long as `signal` allows and hands each to onSessionEvent, in order.
+   * The cursor (the last seq handled) is kept in kv `runner_cursor`, so a restarted daemon carries on where it left off.
+   */
+  async pumpEvents(signal: AbortSignal): Promise<void> {
+    let cursor = Number(this.store.getKv("runner_cursor") ?? 0) || 0;
+    let failing: string | null = null;
+    while (!signal.aborted) {
+      let batch: SessionEvent[];
+      try {
+        batch = await this.sessions.events(cursor, 25_000);
+        if (!batch.length && cursor > 0 && !signal.aborted && !(await this.sessions.events(Math.max(0, cursor - 1), 0)).length) {
+          // Not even the event at the cursor is there: the runner's log was reset. Start over from its beginning.
+          this.store.log(null, "runner-reset", `the runner's event log no longer reaches #${cursor}; reading it from the start`);
+          cursor = 0;
+          this.store.setKv("runner_cursor", "0");
+          continue;
         }
-        if (ask) this.set(id, { ask: JSON.stringify(ask), alert, busy: 1 });
-        break;
+      } catch (e) {
+        if (signal.aborted) break;
+        const msg = (e as Error).message;
+        if (failing !== msg) this.store.log(null, "runner-events-error", msg);
+        failing = msg;
+        await this.sleep(5000);
+        continue;
       }
-      case "PermissionDenied": {
-        // Auto mode refused a call; Claude carries on (usually to stop and ask). Kept until it stops.
-        const tool: string | undefined = payload?.tool_name;
-        if (tool) this.set(id, { denied: JSON.stringify({ tool, input: payload?.tool_input ?? {}, reason: payload?.reason ?? null }) });
-        break;
+      if (failing !== null) this.store.log(null, "runner-events", "reading events again");
+      failing = null;
+      for (const e of batch) {
+        if (e.seq <= cursor) continue;
+        try {
+          await this.onSessionEvent(e);
+        } catch (err) {
+          this.store.log(e.id ?? null, "event-error", `#${e.seq} ${e.kind}: ${(err as Error).message}`);
+        }
+        cursor = e.seq;
       }
-        this.store.log(id, "session-start", payload?.source ?? "");
-        break;
-      case "UserPromptSubmit":
-        this.set(id, { busy: 1, alert: null, ask: null, denied: null });
-        break;
-      case "PostToolUse":
-        { const c = this.carriedOn.get(id); if (c) c.worked = true; }
-        if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
-        break;
-      case "Notification": {
-        const msg: string = payload?.message ?? "Claude needs your attention";
-        if (t.ask) break; // already captured in detail by PermissionRequest
-        const isPermission = /permission/i.test(msg);
-        // After the agent is done coding, idle reminders are noise; only permission prompts are alerts.
-        if (t.state === "working" || t.state === "starting" || isPermission) this.set(id, { alert: msg });
-        break;
-      }
-      case "Stop":
-        await this.onStop(id);
-        break;
+      if (batch.length) this.store.setKv("runner_cursor", String(cursor));
     }
+  }
+
+  /** Tool calls seen in assistant messages, by tool_use id, so a permission_denied can say what was denied. */
+  private toolUses = new Map<string, { tool: string; input: Record<string, unknown> }>();
+
+  /** One event from the session runner: what Claude's hooks used to report. Events of unknown tickets are skipped. */
+  async onSessionEvent(e: SessionEvent): Promise<void> {
+    const t = this.store.getTicket(e.id);
+    if (!t) return;
+    const file = this.transcriptFile(t);
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, JSON.stringify(e) + "\n");
+    const id = t.identifier;
+    switch (e.kind) {
+      case "sdk":
+        return this.onSdkMessage(t, e.msg);
+      case "ask": {
+        const current = parseAsk(t);
+        // Already the ticket's ask (the same event read again): nothing new to tell anyone.
+        if (current && "requestId" in current && current.requestId === e.requestId) return;
+        const at = e.at ?? Date.now();
+        if (e.tool === "AskUserQuestion") {
+          const questions = Array.isArray(e.input?.questions) ? (e.input.questions as AskQuestion[]) : [];
+          const ask: Ask = { kind: "question", questions, requestId: e.requestId, at };
+          this.set(id, { ask: JSON.stringify(ask), alert: "Has a question", busy: 1 });
+        } else {
+          const ask: Ask = { kind: "permission", tool: e.tool, input: e.input ?? {}, requestId: e.requestId, at };
+          this.set(id, { ask: JSON.stringify(ask), alert: `Needs permission to use ${e.tool}`, busy: 1 });
+        }
+        return;
+      }
+      case "ask-resolved": {
+        const current = parseAsk(t);
+        if (!current || !("requestId" in current) || current.requestId !== e.requestId) return;
+        this.set(id, { ask: null, ...(t.alert === askAlert(current) ? { alert: null } : {}) });
+        return;
+      }
+      case "exited": {
+        if (t.state === "failed" || t.state === "merging" || t.alert === SESSION_DOWN_ALERT) return;
+        // A replaced session exits after its successor started: only a ticket with no live session is down.
+        const status = (await this.sessions.list().catch(() => ({}) as Record<string, SessionStatus>))[id];
+        if (status === "running" || status === "idle") return;
+        this.set(id, { alert: SESSION_DOWN_ALERT, busy: 0 });
+        return;
+      }
+    }
+  }
+
+  private async onSdkMessage(t: Ticket, msg: any): Promise<void> {
+    const id = t.identifier;
+    const content: any[] = Array.isArray(msg?.message?.content) ? msg.message.content : [];
+    switch (msg?.type) {
+      case "system":
+        if (msg.subtype === "init") {
+          // A turn starts (the SDK sends init ahead of each turn): what UserPromptSubmit and SessionStart reported.
+          this.store.log(id, "session-start", msg.session_id ?? "");
+          this.set(id, { busy: 1, alert: null, ask: null, denied: null });
+        } else if (msg.subtype === "permission_denied" && typeof msg.tool_name === "string") {
+          // Auto mode refused a call; Claude carries on (usually to stop and ask). Kept until it stops.
+          const call = this.toolUses.get(msg.tool_use_id);
+          const reason = typeof msg.decision_reason === "string" && msg.decision_reason ? msg.decision_reason : null;
+          this.set(id, { denied: JSON.stringify({ tool: msg.tool_name, input: call?.input ?? {}, reason }) });
+        }
+        return;
+      case "assistant": {
+        const uses = content.filter((b) => b?.type === "tool_use");
+        for (const b of uses) this.rememberToolUse(b.id, b.name, b.input);
+        if (uses.length) this.didWork(id);
+        return;
+      }
+      case "user":
+        if (content.some((b) => b?.type === "tool_result")) {
+          for (const b of content) if (b?.type === "tool_result") this.toolUses.delete(b.tool_use_id);
+          this.didWork(id);
+        }
+        return;
+      case "result":
+        await this.onStop(id);
+        return;
+    }
+  }
+
+  private rememberToolUse(toolUseId: unknown, tool: unknown, input: unknown) {
+    if (typeof toolUseId !== "string") return;
+    this.toolUses.set(toolUseId, { tool: String(tool ?? ""), input: input && typeof input === "object" ? (input as Record<string, unknown>) : {} });
+    // Results normally remove them; keep the map small whatever happens.
+    if (this.toolUses.size > 500) this.toolUses.delete(this.toolUses.keys().next().value!);
+  }
+
+  /** The agent used a tool (what PostToolUse reported): it is working, and a carry-on since then was heeded. */
+  private didWork(id: string) {
+    const c = this.carriedOn.get(id);
+    if (c) c.worked = true;
+    const t = this.ticket(id);
+    const ask = parseAsk(t);
+    // An open runner ask stays until the runner closes it (ask-resolved); a blocked one is over once the agent works again.
+    if (ask && "requestId" in ask && ask.requestId) {
+      if (!t.busy) this.set(id, { busy: 1 });
+      return;
+    }
+    if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
   }
 
   private async onStop(id: string) {
@@ -1223,7 +1304,8 @@ export class Harness {
     }
     const repos = new Set<string>();
     for (const t of this.store.activeTickets()) {
-      if (t.state === "failed") continue;
+      // A starting ticket's session isn't listed until its start finishes.
+      if (t.state === "failed" || t.state === "starting") continue;
       const status = sessions[t.identifier];
       if (status === undefined || status === "exited") {
         const msg = SESSION_DOWN_ALERT;
@@ -1231,8 +1313,6 @@ export class Harness {
         continue;
       }
       await this.deliverNudges(t.identifier).catch(() => {});
-      // Task 5: the transcript comes from the runner's events; until then the dev mirror still syncs here.
-      if (CODING_STATES.includes(t.state) || t.state === "verifying" || t.state === "deploying") void this.syncTranscript(t.identifier);
       if (t.state === "merge_queued") repos.add(t.repo);
     }
     this.eva.heartbeats();

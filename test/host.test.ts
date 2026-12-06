@@ -178,22 +178,15 @@ test("exec decodes a multi-byte character split across output chunks", async () 
   assert.equal(r.stdout, "a😀b\n");
 });
 
-test("mirror over ssh keeps multi-byte text intact and offsets in bytes", async () => {
-  const { TranscriptMirror } = await import("../src/mirror.ts");
-  const { readFileSync, writeFileSync, appendFileSync } = await import("node:fs");
-  const dir = mkdtempSync(join(tmpdir(), "mirror-ssh-"));
+test("readFrom over ssh keeps multi-byte text intact and offsets in bytes", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "readfrom-ssh-"));
   const remote = join(dir, "remote.jsonl");
   // "ssh" runs the remote shell line here, with output arriving in pipe-sized chunks.
-  const ssh = sshHost({ dest: "dev.example", userHome: dir, exec: (_c, args, opts) => exec("/bin/sh", ["-c", args.at(-1)!], opts) });
-  // (GNU `stat -c` is not on macOS; the size check is not what this test is about.)
-  const host: Host = { ...ssh, size: (p) => localHost.size(p) };
-  const m = new TranscriptMirror(host, join(dir, "t"));
+  const host = sshHost({ dest: "dev.example", userHome: dir, exec: (_c, args, opts) => exec("/bin/sh", ["-c", args.at(-1)!], opts) });
   // Emojis start 2 bytes off a 4-byte boundary, so every pipe-sized chunk boundary lands mid-character.
   const line = (n: number) => JSON.stringify({ t: "😀".repeat(50_000), n }) + "\n";
-  const full = [1, 2, 3, 4].map(line).join("");
   writeFileSync(remote, line(1) + line(2));
-  await m.sync("A-1", remote);
-  appendFileSync(remote, line(3) + line(4));
-  await m.sync("A-1", remote);
-  assert.equal(readFileSync(m.localPath("A-1"), "utf8"), full);
+  assert.equal(await host.readFrom(remote, 0), line(1) + line(2));
+  assert.equal(await host.readFrom(remote, Buffer.byteLength(line(1))), line(2));
 });
