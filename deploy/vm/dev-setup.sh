@@ -92,6 +92,9 @@ else
 fi
 (cd "$AW_DIR" && npm ci)
 
+echo "== harness command (agents run \`harness ready\`, \`harness deployed …\`; their PATH is fixed)"
+sudo ln -sfn "$AW_DIR/bin/harness.mjs" /usr/local/bin/harness
+
 echo "== state directories"
 mkdir -p "$STATE"/{sessions,worktrees,secrets}
 chmod 700 "$STATE" "$STATE/secrets"
