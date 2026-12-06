@@ -80,3 +80,31 @@ test("the client throws \"runner unreachable\" when nothing listens", async () =
   await new Promise((r) => setTimeout(r, 20));
   await assert.rejects(t.client.list(), /runner unreachable/);
 });
+
+test("a malformed answer is 400 and leaves the ask pending; extra deny fields are dropped", async () => {
+  const t = await setup();
+  try {
+    await t.client.start(opts());
+    const result = t.f.ask("Bash", { command: "ls" });
+    const ask = (await t.client.events(0, 2000)).find((e) => e.kind === "ask");
+    assert.ok(ask && ask.kind === "ask");
+    const post = (answer: unknown) => fetch(`http://127.0.0.1:${t.port}/sessions/ASC-1/answer`, {
+      method: "POST", headers: { authorization: "Bearer secret" }, body: JSON.stringify({ requestId: ask.requestId, answer }),
+    });
+    for (const bad of [undefined, null, "allow", { behavior: "maybe" }, { behavior: "deny" }, { behavior: "allow", updatedInput: [1] }]) {
+      assert.equal((await post(bad)).status, 400);
+    }
+    assert.equal(await t.client.answer("ASC-1", ask.requestId, { behavior: "deny", message: "no", updatedPermissions: [1], interrupt: true } as any), true);
+    assert.deepEqual(await result, { behavior: "deny", message: "no" });
+  } finally { t.close(); }
+});
+
+test("a long multi-byte message round-trips byte for byte", async () => {
+  const t = await setup();
+  try {
+    const text = "— …é日本 ".repeat(40000);
+    await t.client.start(opts({ prompt: text }));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(t.f.received[0].message.content, text);
+  } finally { t.close(); }
+});

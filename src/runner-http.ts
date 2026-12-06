@@ -17,12 +17,25 @@ function json(res: ServerResponse, code: number, body: unknown) {
 }
 
 async function readJson(req: IncomingMessage): Promise<any> {
-  let data = "";
+  const chunks: Buffer[] = [];
+  let size = 0;
   for await (const c of req) {
-    data += c;
-    if (data.length > MAX_BODY) { req.destroy(); throw new HttpError(413, "request body too large"); }
+    size += (c as Buffer).length;
+    if (size > MAX_BODY) { req.destroy(); throw new HttpError(413, "request body too large"); }
+    chunks.push(c as Buffer);
   }
+  const data = Buffer.concat(chunks).toString("utf8");
   try { return data ? JSON.parse(data) : {}; } catch { throw new HttpError(400, "invalid JSON"); }
+}
+
+/** Rebuild an answer from its two allowed shapes, passing only their fields. */
+function parseAnswer(a: any): PermissionAnswer {
+  const plain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  if (plain(a) && a.behavior === "allow" && (a.updatedInput === undefined || plain(a.updatedInput))) {
+    return a.updatedInput === undefined ? { behavior: "allow" } : { behavior: "allow", updatedInput: a.updatedInput };
+  }
+  if (plain(a) && a.behavior === "deny" && typeof a.message === "string") return { behavior: "deny", message: a.message };
+  throw new HttpError(400, "bad answer");
 }
 
 function tokenOk(req: IncomingMessage, token: string): boolean {
@@ -52,7 +65,7 @@ export function runnerServer(s: Sessions, token: string): Server {
         const body = await readJson(req);
         if (action === "start") await s.start({ ...body, id } as StartOpts);
         else if (action === "send") await s.send(id, String(body.text ?? ""));
-        else if (action === "answer") return json(res, 200, { ok: await s.answer(id, String(body.requestId ?? ""), body.answer) });
+        else if (action === "answer") return json(res, 200, { ok: await s.answer(id, String(body.requestId ?? ""), parseAnswer(body.answer)) });
         else if (action === "interrupt") await s.interrupt(id);
         else await s.stop(id);
         return json(res, 200, { ok: true });

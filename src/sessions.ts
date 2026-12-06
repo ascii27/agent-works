@@ -190,9 +190,16 @@ export class SessionRunner implements Sessions {
     const requestId = randomUUID();
     return new Promise<PermissionAnswer>((resolve) => {
       const settle = (a: PermissionAnswer) => {
-        if (!pending.delete(requestId)) return;
+        if (!pending.has(requestId)) return;
+        // Build a fresh result (never the caller's object, so no updatedPermissions/interrupt) and validate before consuming the ask.
+        const result: PermissionAnswer | undefined =
+          a?.behavior === "allow" ? { behavior: "allow", updatedInput: a.updatedInput ?? input }
+          : a?.behavior === "deny" && typeof a.message === "string" ? { behavior: "deny", message: a.message }
+          : undefined;
+        if (!result) return;
+        pending.delete(requestId);
         this.log(id, { kind: "ask-resolved", requestId });
-        resolve(a.behavior === "allow" ? { behavior: "allow", updatedInput: a.updatedInput ?? input } : a);
+        resolve(result);
       };
       pending.set(requestId, { input, resolve: settle });
       this.log(id, { kind: "ask", requestId, tool, input });
