@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Harness } from "./harness.ts";
-import { readTimeline, lastAssistantText } from "./transcript.ts";
+import { readTimeline, lastAssistantText, timelineSig } from "./transcript.ts";
 import { PROJECT_COLORS, viewTicket } from "./view.ts";
 import { runCommand } from "./daemon.ts";
 import { configPath, loadConfig } from "./config.ts";
@@ -296,8 +296,10 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     if (req.method === "GET" && m) {
       const t = h.store.getTicket(m[1]);
       if (!t) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
-      const events = readTimeline(h.transcriptFile(t));
-      return json(res, 200, { events: events.slice(-400), total: events.length }), true;
+      const file = h.transcriptFile(t);
+      const events = readTimeline(file);
+      // sig changes on every new line, even when the step count doesn't (a tool result, text merged into a bubble).
+      return json(res, 200, { events: events.slice(-400), total: events.length, sig: timelineSig(file) }), true;
     }
     if (req.method === "GET" && path === "/api/settings") return json(res, 200, await readSettings(h)), true;
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;

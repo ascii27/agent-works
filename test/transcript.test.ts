@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { lastAssistantText, readTimeline } from "../src/transcript.ts";
+import { lastAssistantText, readTimeline, timelineSig } from "../src/transcript.ts";
 
 const T0 = Date.UTC(2026, 11, 6, 12, 0, 0);
 let seq = 0;
@@ -118,4 +118,72 @@ test("lastAssistantText reads the last assistant text from an activity file", ()
     ev({ kind: "ask", requestId: "r", tool: "Bash", input: {} }),
   ]);
   assert.equal(lastAssistantText(readTimeline(f)), "Deployed. Check the login page.");
+});
+
+test("a result ends a turn: the next turn's text is a new message", () => {
+  const f = file([
+    init,
+    assistant([{ type: "text", text: "A: turn one is done." }]),
+    sdk({ type: "result", subtype: "success", result: "A" }),
+    init,
+    assistant([{ type: "text", text: "B: turn two." }]),
+  ]);
+  const events = readTimeline(f);
+  assert.deepEqual(events.map((e) => ("text" in e ? e.text : "")), ["A: turn one is done.", "B: turn two."]);
+  assert.equal(lastAssistantText(events), "B: turn two.");
+});
+
+const pushed = (text: string) => sdk({ type: "user", message: { role: "user", content: text }, pushed: true });
+
+test("pushed messages appear: [harness] ones as harness steps, others as the user's", () => {
+  const f = file([pushed("Work on ASC-1"), assistant([{ type: "text", text: "On it." }]), pushed("[harness] Carry on.")]);
+  assert.deepEqual(
+    readTimeline(f).map((e) => [e.kind, "text" in e ? e.text : ""]),
+    [
+      ["user", "Work on ASC-1"],
+      ["assistant", "On it."],
+      ["harness", "Carry on."],
+    ],
+  );
+});
+
+test("an SDK echo of the message just pushed is not shown twice", () => {
+  const echo = sdk({ type: "user", message: { role: "user", content: "fix the typo" }, parent_tool_use_id: null });
+  const f = file([pushed("fix the typo"), echo, assistant([{ type: "text", text: "Done." }])]);
+  assert.deepEqual(
+    readTimeline(f).map((e) => [e.kind, "text" in e ? e.text : ""]),
+    [
+      ["user", "fix the typo"],
+      ["assistant", "Done."],
+    ],
+  );
+});
+
+test("bad lines are skipped, never thrown", () => {
+  const f = file([
+    assistant([{ type: "text", text: 42 }, { type: "text", text: { nested: true } }, null, { type: "tool_use", id: 7, name: null, input: "x" }]),
+    sdk({ type: "assistant", message: { content: [{ type: "text", text: "late" }] } }, 1e20),
+    ev({ kind: "ask", requestId: "r", tool: { odd: 1 }, input: null }, Number.NaN),
+    ev({ kind: "exited", error: { code: 1 } }),
+    { seq: "x", kind: "sdk", msg: "not an object" },
+    null,
+    "a string line",
+    sdk({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: {} }] } }),
+    assistant([{ type: "text", text: "Still fine." }]),
+  ]);
+  let events: ReturnType<typeof readTimeline> = [];
+  assert.doesNotThrow(() => (events = readTimeline(f)));
+  assert.equal(lastAssistantText(events), "Still fine.");
+  for (const e of events) assert.equal(typeof e.at, "string");
+});
+
+test("timelineSig changes when a line lands even if the step count doesn't (a tool result flips … to ✓)", () => {
+  const f = file([assistant([{ type: "tool_use", id: "z", name: "Read", input: { file_path: "/x" } }])]);
+  const before = timelineSig(f);
+  const n = readTimeline(f).length;
+  appendFileSync(f, JSON.stringify(toolResult("z")) + "\n");
+  assert.equal(readTimeline(f).length, n);
+  assert.notEqual(timelineSig(f), before);
+  assert.equal(timelineSig(join(tmpdir(), "no-such-dir-xyz", "activity.jsonl")), "");
+  assert.equal(timelineSig(null), "");
 });

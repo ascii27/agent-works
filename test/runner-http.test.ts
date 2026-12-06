@@ -32,8 +32,11 @@ test("every route round-trips through remoteSessions", async () => {
     await t.client.start(opts());
     t.f.emit({ type: "system", subtype: "init" });
     const evs = await t.client.events(0, 2000);
-    assert.equal(evs.length, 1);
-    assert.deepEqual([evs[0].kind, evs[0].id], ["sdk", "ASC-1"]);
+    // The kickoff prompt (logged as pushed), then the init.
+    assert.deepEqual(evs.map((e) => [e.kind, e.id, e.kind === "sdk" ? e.msg.type : ""]), [
+      ["sdk", "ASC-1", "user"],
+      ["sdk", "ASC-1", "system"],
+    ]);
     assert.deepEqual(await t.client.list(), { "ASC-1": "running" });
     await t.client.send("ASC-1", "more");
     await new Promise((r) => setTimeout(r, 20));

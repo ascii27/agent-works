@@ -38,7 +38,11 @@ test("start sends the kickoff prompt and logs sdk events with increasing seq", a
   f.emit({ type: "result", subtype: "success" });
   await until(r, (e) => e.kind === "sdk" && e.msg.type === "result");
   const evs = await r.events(0, 0);
-  assert.deepEqual(evs.map((e) => [e.seq, e.kind, e.id]), [[1, "sdk", "ASC-1"], [2, "sdk", "ASC-1"]]);
+  assert.deepEqual(evs.map((e) => [e.seq, e.kind, e.id, e.kind === "sdk" ? e.msg.type : ""]), [
+    [1, "sdk", "ASC-1", "user"], // the kickoff prompt, logged as it was pushed
+    [2, "sdk", "ASC-1", "system"],
+    [3, "sdk", "ASC-1", "result"],
+  ]);
   assert.deepEqual(await r.list(), { "ASC-1": "idle" });
   assert.deepEqual(f.received, [{ type: "user", message: { role: "user", content: "go" }, parent_tool_use_id: null, session_id: opts().sessionId }]);
   assert.equal(f.options.sessionId, opts().sessionId);
@@ -112,6 +116,34 @@ test("messages during a turn queue in order", async () => {
   await r.stop("ASC-1");
 });
 
+test("the start prompt and every send are logged as pushed user messages, in order", async () => {
+  const { r } = setup();
+  await r.start(opts());
+  await r.send("ASC-1", "[harness] your turn");
+  await r.send("ASC-1", "fix the typo");
+  const pushed = (await r.events(0, 0)).filter((e) => e.kind === "sdk" && e.msg.pushed);
+  assert.deepEqual(
+    pushed.map((e) => (e.kind === "sdk" ? [e.msg.type, e.msg.message.role, e.msg.message.content] : [])),
+    [
+      ["user", "user", "go"],
+      ["user", "user", "[harness] your turn"],
+      ["user", "user", "fix the typo"],
+    ],
+  );
+  const seqs = pushed.map((e) => e.seq);
+  assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b));
+  assert.equal(new Set(seqs).size, 3);
+  await r.stop("ASC-1");
+});
+
+test("a resumed session logs no pushed prompt", async () => {
+  const { r } = setup();
+  await r.start(opts({ resume: true, prompt: undefined }));
+  await settle();
+  assert.equal((await r.events(0, 0)).filter((e) => e.kind === "sdk" && e.msg.pushed).length, 0);
+  await r.stop("ASC-1");
+});
+
 test("the env has the OAuth token and no API key", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sessions-tok-"));
   const tokenFile = join(dir, "token");
@@ -145,7 +177,7 @@ test("a crashed query logs exited with the error and lists exited", async () => 
 
 test("events(after, waitMs) waits for the next event", async () => {
   const { f, r } = setup();
-  await r.start(opts());
+  await r.start(opts({ prompt: undefined })); // no kickoff, so the log starts empty
   const t0 = Date.now();
   assert.deepEqual(await r.events(0, 30), []);
   assert.ok(Date.now() - t0 >= 25);

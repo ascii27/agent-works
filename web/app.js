@@ -24,7 +24,7 @@ const S = {
   drafts: new Map(), // textarea contents survive re-renders
   cards: new Map(), // key -> { sig, el }
   bots: new Map(),
-  timelineTotal: -1,
+  timelineSig: null,
   activityTimer: null,
 };
 
@@ -557,7 +557,7 @@ function renderDrawerHead() {
 function openDrawer(id, tab) {
   closeSettings(); // one panel at a time
   S.openId = id;
-  S.timelineTotal = -1;
+  S.timelineSig = null;
   $("#d-head").dataset.sig = "";
   $("#p-activity").innerHTML = `<p class="note">Loading…</p>`;
   document.body.classList.add("open");
@@ -622,8 +622,9 @@ async function loadTimeline() {
   if (!id || S.tab !== "activity") return;
   try {
     const r = await (await fetch(`/api/timeline/${id}`)).json();
-    if (id !== S.openId || r.total === S.timelineTotal) return;
-    S.timelineTotal = r.total;
+    // Redraw only when the activity file changed (a new line can flip a step to ✓ without adding one).
+    if (id !== S.openId || r.sig === S.timelineSig) return;
+    S.timelineSig = r.sig;
     const pane = $("#p-activity");
     const atBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80 || pane.querySelector(".note");
     pane.innerHTML = (r.total > r.events.length ? `<p class="note">Showing the latest ${r.events.length} of ${r.total} steps.</p>` : "") + timelineHtml(r.events);

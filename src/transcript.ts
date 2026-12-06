@@ -76,7 +76,7 @@ function isNoise(text: string): boolean {
 
 function textOf(content: any): string {
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.filter((c) => c?.type === "text").map((c) => c.text).join("\n");
+  if (Array.isArray(content)) return content.filter((c) => c?.type === "text" && typeof c.text === "string").map((c) => c.text).join("\n");
   return "";
 }
 
@@ -86,100 +86,142 @@ function askText(tool: string, input: any): string {
   return `Asked: ${clip(q || tool, 120)}`;
 }
 
+/** An event's time as an ISO string; "" when it has none or it is out of range. */
+function isoAt(at: unknown): string {
+  if (typeof at !== "number" || !Number.isFinite(at)) return "";
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+}
+
 /**
  * Parses a ticket's activity log (one runner SessionEvent per line, see src/sessions.ts) into timeline steps.
- * `sdk` events carry Claude's messages; `ask`, `ask-resolved` and `exited` become harness steps.
- * A line repeated after a cursor reset (same seq) is read once.
+ * `sdk` events carry Claude's messages and the user messages the runner pushed (`pushed: true`, as the SDK doesn't
+ * echo them); `ask`, `ask-resolved` and `exited` become harness steps. A line repeated after a cursor reset (same
+ * seq) is read once, and a malformed line is skipped: one bad line must never take the board or Eva down.
  */
 export function parseTranscript(jsonl: string): TimelineEvent[] {
   const events: TimelineEvent[] = [];
   const results = new Map<string, boolean>(); // tool_use_id -> ok
   const seen = new Set<number>();
-  let tools: Extract<TimelineEvent, { kind: "tools" }> | null = null;
-  let cwd = "";
-  const harness = (at: string, text: string) => {
-    tools = null;
-    events.push({ kind: "harness", at, text });
+  const st = {
+    tools: null as Extract<TimelineEvent, { kind: "tools" }> | null,
+    cwd: "",
+    /** A turn ended (result) or began (init): the next assistant text is a new message, not merged into the last. */
+    turnBreak: false,
+    /** Text of the user message just pushed, so an SDK echo of it isn't shown twice. */
+    lastPushed: null as string | null,
   };
-
   for (const line of jsonl.split("\n")) {
     if (!line.trim()) continue;
-    let e: any;
     try {
-      e = JSON.parse(line);
+      readLine(JSON.parse(line), events, results, seen, st);
     } catch {
-      continue;
-    }
-    if (typeof e?.seq === "number") {
-      if (seen.has(e.seq)) continue;
-      seen.add(e.seq);
-    }
-    const at = typeof e?.at === "number" ? new Date(e.at).toISOString() : "";
-    if (e?.kind === "ask") {
-      harness(at, askText(String(e.tool ?? ""), e.input));
-      continue;
-    }
-    if (e?.kind === "ask-resolved") {
-      harness(at, "Answered");
-      continue;
-    }
-    if (e?.kind === "exited") {
-      harness(at, e.error ? `Session ended: ${e.error}` : "Session ended");
-      continue;
-    }
-    if (e?.kind !== "sdk") continue;
-    const d = e.msg;
-    if (d?.type === "system" && d.subtype === "init" && typeof d.cwd === "string") cwd = d.cwd;
-    // Subagent (sidechain) messages carry the id of the Task call that spawned them.
-    if ((d?.type !== "user" && d?.type !== "assistant") || d.parent_tool_use_id || d.isSynthetic) continue;
-    const content = d.message?.content;
-
-    if (d.type === "user") {
-      if (Array.isArray(content)) {
-        for (const c of content) if (c?.type === "tool_result") results.set(c.tool_use_id, !c.is_error);
-      }
-      const text = textOf(content).trim();
-      if (!text || isNoise(text)) continue;
-      tools = null;
-      events.push({ kind: text.startsWith("[harness]") ? "harness" : "user", at, text: text.replace(/^\[harness\]\s*/, "") });
-      continue;
-    }
-
-    for (const c of Array.isArray(content) ? content : []) {
-      if (c?.type === "text" && c.text?.trim()) {
-        tools = null;
-        const last = events.at(-1);
-        // One reply can span several messages; merge consecutive assistant text.
-        if (last?.kind === "assistant") last.text += "\n\n" + c.text.trim();
-        else events.push({ kind: "assistant", at, text: c.text.trim() });
-      } else if (c?.type === "tool_use") {
-        if (!tools) {
-          tools = { kind: "tools", at, tools: [] };
-          events.push(tools);
-        }
-        tools.tools.push({ id: c.id, name: c.name, ...summarizeTool(c.name, c.input, cwd), ok: null });
-      }
+      // Not JSON, or a shape we can't read: skip it.
     }
   }
   for (const e of events) if (e.kind === "tools") for (const t of e.tools) t.ok = results.has(t.id) ? results.get(t.id)! : null;
   return events;
 }
 
+function readLine(
+  e: any,
+  events: TimelineEvent[],
+  results: Map<string, boolean>,
+  seen: Set<number>,
+  st: { tools: Extract<TimelineEvent, { kind: "tools" }> | null; cwd: string; turnBreak: boolean; lastPushed: string | null },
+) {
+  if (!e || typeof e !== "object") return;
+  if (typeof e.seq === "number") {
+    if (seen.has(e.seq)) return;
+    seen.add(e.seq);
+  }
+  const at = isoAt(e.at);
+  const harness = (text: string) => {
+    st.tools = null;
+    st.lastPushed = null;
+    events.push({ kind: "harness", at, text });
+  };
+  if (e.kind === "ask") return harness(askText(typeof e.tool === "string" ? e.tool : "a tool", e.input));
+  if (e.kind === "ask-resolved") return harness("Answered");
+  if (e.kind === "exited") return harness(typeof e.error === "string" && e.error ? `Session ended: ${e.error}` : "Session ended");
+  if (e.kind !== "sdk") return;
+  const d = e.msg;
+  if (!d || typeof d !== "object") return;
+  if (d.type === "system" && d.subtype === "init") {
+    if (typeof d.cwd === "string") st.cwd = d.cwd;
+    st.turnBreak = true;
+    return;
+  }
+  if (d.type === "result") {
+    st.turnBreak = true;
+    return;
+  }
+  // Subagent (sidechain) messages carry the id of the Task call that spawned them.
+  if ((d.type !== "user" && d.type !== "assistant") || d.parent_tool_use_id || d.isSynthetic) return;
+  const content = d.message?.content;
+
+  if (d.type === "user") {
+    if (Array.isArray(content)) {
+      for (const c of content) if (c?.type === "tool_result" && typeof c.tool_use_id === "string") results.set(c.tool_use_id, !c.is_error);
+    }
+    const text = textOf(content).trim();
+    if (!text || isNoise(text)) return;
+    if (!d.pushed && text === st.lastPushed) {
+      st.lastPushed = null; // the SDK echoed what the runner already logged
+      return;
+    }
+    st.lastPushed = d.pushed ? text : null;
+    st.tools = null;
+    events.push({ kind: text.startsWith("[harness]") ? "harness" : "user", at, text: text.replace(/^\[harness\]\s*/, "") });
+    return;
+  }
+
+  st.lastPushed = null;
+  for (const c of Array.isArray(content) ? content : []) {
+    if (c?.type === "text" && typeof c.text === "string" && c.text.trim()) {
+      st.tools = null;
+      const last = events.at(-1);
+      // One reply can span several messages; merge consecutive assistant text within a turn.
+      if (last?.kind === "assistant" && !st.turnBreak) last.text += "\n\n" + c.text.trim();
+      else events.push({ kind: "assistant", at, text: c.text.trim() });
+      st.turnBreak = false;
+    } else if (c?.type === "tool_use" && typeof c.id === "string" && typeof c.name === "string") {
+      if (!st.tools) {
+        st.tools = { kind: "tools", at, tools: [] };
+        events.push(st.tools);
+      }
+      st.tools.tools.push({ id: c.id, name: c.name, ...summarizeTool(c.name, c.input, st.cwd), ok: null });
+      st.turnBreak = false;
+    }
+  }
+}
+
 const cache = new Map<string, { key: string; events: TimelineEvent[] }>();
+
+/** Changes whenever the activity file does ("" when there is none): the board redraws Activity only then. */
+export function timelineSig(path: string | null): string {
+  if (!path) return "";
+  try {
+    const st = statSync(path);
+    return `${st.size}:${st.mtimeMs}`;
+  } catch {
+    return "";
+  }
+}
 
 /** Parsed timeline for an activity file, cached until the file changes. */
 export function readTimeline(path: string | null): TimelineEvent[] {
   if (!path) return [];
-  let key: string;
+  const key = timelineSig(path);
+  if (!key) return [];
+  const hit = cache.get(path);
+  if (hit?.key === key) return hit.events;
+  let events: TimelineEvent[];
   try {
-    const st = statSync(path);
-    key = `${st.size}:${st.mtimeMs}`;
+    events = parseTranscript(readFileSync(path, "utf8"));
   } catch {
     return [];
   }
-  const hit = cache.get(path);
-  if (hit?.key === key) return hit.events;
-  const events = parseTranscript(readFileSync(path, "utf8"));
   cache.set(path, { key, events });
   return events;
 }

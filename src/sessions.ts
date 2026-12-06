@@ -126,13 +126,13 @@ export class SessionRunner implements Sessions {
     const s: Live = { sessionId: o.sessionId, status: "idle", inbox, query, abort, pending, stopping: false, done: Promise.resolve() };
     this.sessions.set(o.id, s);
     s.done = this.run(o.id, s);
-    if (!o.resume && o.prompt) this.push(s, o.prompt);
+    if (!o.resume && o.prompt) this.push(o.id, s, o.prompt);
   }
 
   async send(id: string, text: string): Promise<void> {
     const s = this.sessions.get(id);
     if (!s || s.status === "exited") throw new Error(`no live session for ${id}`);
-    this.push(s, text);
+    this.push(id, s, text);
   }
 
   async answer(id: string, requestId: string, a: PermissionAnswer): Promise<boolean> {
@@ -181,7 +181,12 @@ export class SessionRunner implements Sessions {
     return since();
   }
 
-  private push(s: Live, text: string) {
+  /**
+   * Hands a user message to the session. The SDK doesn't echo these back, so it is logged here first (`pushed: true`):
+   * the board's Activity shows the kickoff, messages, nudges and carry-ons from it.
+   */
+  private push(id: string, s: Live, text: string) {
+    this.log(id, { kind: "sdk", msg: { type: "user", message: { role: "user", content: text }, pushed: true } });
     s.status = "running";
     s.inbox.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: s.sessionId });
   }
