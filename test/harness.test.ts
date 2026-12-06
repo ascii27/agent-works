@@ -319,7 +319,7 @@ test("session files land on the agent host", async () => {
 });
 
 test("on the dev VM, launch.sh signs Claude in with the copied token", async () => {
-  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node" };
+  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node", runnerPort: 7880 };
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
   const launch = readFileSync(join(root, "devhome", "sessions", "TF-1", "launch.sh"), "utf8");
@@ -332,7 +332,7 @@ test("on the dev VM, launch.sh signs Claude in with the copied token", async () 
 test("on the dev VM, the base redeploy signs claude in from the token file, never with the token in argv", async () => {
   await h.releaseDeploy(repo);
   assert.match(deploys[0].cmd, /^claude -p /, "Mac mode keeps Michael's own login");
-  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node" };
+  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node", runnerPort: 7880 };
   await h.releaseDeploy(repo);
   const cmd = deploys[1].cmd;
   assert.ok(

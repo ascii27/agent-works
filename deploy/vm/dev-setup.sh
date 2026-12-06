@@ -123,6 +123,26 @@ echo "== git identity"
 git config --global user.name "$GIT_NAME"
 git config --global user.email "$GIT_EMAIL"
 
+echo "== runner service (systemd user unit)"
+# Control's config (dev.runnerPort) is the source of truth for the port; keep AW_RUNNER_PORT equal to it.
+RUNNER_PORT="${AW_RUNNER_PORT:-7880}"
+case "$RUNNER_PORT" in ''|*[!0-9]*) echo "AW_RUNNER_PORT must be a port number" >&2; exit 1;; esac
+mkdir -p "$HOME/.config/systemd/user"
+NODE="$(readlink -f "$(command -v node)")"
+sed -e "s|@NODEDIR@|$(dirname "$NODE")|g" -e "s|@NODE@|$NODE|g" -e "s|@PORT@|$RUNNER_PORT|g" \
+  "$AW_DIR/deploy/vm/agent-works-runner.service" > "$HOME/.config/systemd/user/agent-works-runner.service"
+chmod 644 "$HOME/.config/systemd/user/agent-works-runner.service"
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable agent-works-runner.service
+if [ ! -f "$STATE/runner-token" ] || [ -n "$(find "$STATE/runner-token" -perm /077 2>/dev/null)" ]; then
+  echo "NOTE: $STATE/runner-token is missing or not mode 0600; the runner will not start until it is in place (docs/cloud-runbook.md step 5)."
+  echo "      Then: systemctl --user restart agent-works-runner"
+else
+  systemctl --user restart agent-works-runner.service
+  echo "runner restarted on 127.0.0.1:$RUNNER_PORT"
+fi
+
 if [ ! -s "$STATE/claude-oauth-token" ]; then
   echo "NOTE: $STATE/claude-oauth-token is missing; copy it from the Mac (see docs/cloud-runbook.md step 5)"
 fi

@@ -4,13 +4,16 @@ const RESTART_MS = 5000;
 const UP_AFTER_MS = 3000;
 
 /**
- * Keeps a reverse SSH tunnel from the dev VM's 127.0.0.1:<agentPort> to the daemon's agent port here,
- * so the agents' hook and `harness` CLI reach the daemon. A dedicated long-lived connection (no ControlMaster).
+ * Keeps an SSH tunnel to the dev VM: a reverse forward from the dev VM's 127.0.0.1:<agentPort> to the daemon's agent port here
+ * (so the agents' hook and `harness` CLI reach the daemon), and a local forward of the runner port.
+ * A dedicated long-lived connection (no ControlMaster).
  * Restarts ssh 5 s after it exits; once a start has held for 3 s, calls onUp (spool replay).
  */
 export function superviseTunnel(o: {
   dest: string;
   agentPort: number;
+  /** The runner service on dev (ASC-122), forwarded to the same port on control's loopback. */
+  runnerPort: number;
   onUp: () => Promise<void>;
   spawn?: typeof realSpawn;
   log: (s: string) => void;
@@ -23,6 +26,7 @@ export function superviseTunnel(o: {
     "-o", "ConnectTimeout=10",
     "-o", "BatchMode=yes",
     "-R", `127.0.0.1:${o.agentPort}:127.0.0.1:${o.agentPort}`,
+    "-L", `127.0.0.1:${o.runnerPort}:127.0.0.1:${o.runnerPort}`,
     o.dest,
   ];
   let child: ChildProcess | null = null;

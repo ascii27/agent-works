@@ -315,7 +315,7 @@ test("superviseTunnel restarts ssh after it exits and replays once the tunnel ho
       return child;
     }) as any;
     let ups = 0;
-    const t = superviseTunnel({ dest: "aw-dev.exe.xyz", agentPort: 7879, spawn, log: () => {}, onUp: async () => void ups++ });
+    const t = superviseTunnel({ dest: "aw-dev.exe.xyz", agentPort: 7879, runnerPort: 7880, spawn, log: () => {}, onUp: async () => void ups++ });
 
     assert.equal(spawned.length, 1);
     assert.equal(spawned[0].cmd, "ssh");
@@ -326,6 +326,8 @@ test("superviseTunnel restarts ssh after it exits and replays once the tunnel ho
       "-o", "ConnectTimeout=10",
       "-o", "BatchMode=yes",
       "-R", "127.0.0.1:7879:127.0.0.1:7879",
+      // the runner service on dev, reached from control on loopback only
+      "-L", "127.0.0.1:7880:127.0.0.1:7880",
       "aw-dev.exe.xyz",
     ]);
     assert.ok(!spawned[0].args.some((a) => /ControlMaster|ControlPath/.test(a)));

@@ -19,12 +19,20 @@ test("no dev block: local mode, agentPort follows port", () => {
 
 test("dev block: paths expand against the VM home", () => {
   const c = normalizeConfig({ projects, dev: { ssh: "exedev@aw-dev.exe.xyz", userHome: "/home/exedev" } });
-  assert.deepEqual(c.dev, { ssh: "exedev@aw-dev.exe.xyz", userHome: "/home/exedev", node: "node" });
+  assert.deepEqual(c.dev, { ssh: "exedev@aw-dev.exe.xyz", userHome: "/home/exedev", node: "node", runnerPort: 7880 });
   assert.equal(c.projects[0].repo, "/home/exedev/dev/x");
   assert.equal(c.worktreeRoot, "/home/exedev/.agent-works/worktrees");
   const d = normalizeConfig({ projects, dev: { ssh: "a@b", userHome: "/h", node: "/opt/node" }, worktreeRoot: "~/wt" });
   assert.equal(d.dev?.node, "/opt/node");
   assert.equal(d.worktreeRoot, "/h/wt");
+});
+
+test("runnerPort defaults to 7880 and reads dev.runnerPort", () => {
+  assert.equal(normalizeConfig({ projects, dev: { ssh: "a@b", userHome: "/h" } }).dev?.runnerPort, 7880);
+  assert.equal(normalizeConfig({ projects, dev: { ssh: "a@b", userHome: "/h", runnerPort: 7990 } }).dev?.runnerPort, 7990);
+  for (const bad of [0, 70000, 78.5, "7880" as never]) {
+    assert.throws(() => normalizeConfig({ projects, dev: { ssh: "a@b", userHome: "/h", runnerPort: bad } }), /dev\.runnerPort/);
+  }
 });
 
 test("dev without ssh or userHome throws", () => {

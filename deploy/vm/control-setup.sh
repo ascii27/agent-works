@@ -63,4 +63,9 @@ else
   systemctl --user restart agent-works.service
   echo "service restarted"
 fi
+if [ ! -f "$STATE/runner-token" ]; then
+  echo "NOTE: $STATE/runner-token is missing; create it once (docs/cloud-runbook.md step 5) and copy it to dev."
+elif [ -n "$(find "$STATE/runner-token" -perm /077 2>/dev/null)" ]; then
+  echo "NOTE: $STATE/runner-token has group/other permissions; run: chmod 600 $STATE/runner-token"
+fi
 echo "control setup done"

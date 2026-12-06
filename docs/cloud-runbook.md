@@ -102,6 +102,8 @@ ssh aw-dev.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-wor
 
 (`AW_REPO_URL` overrides the repo URL.) Both scripts install Node 24 when it's missing. `dev-setup.sh` checks auth before it changes anything, and fails loudly (naming what it found, never its value) if a login shell sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`, or `~/.claude/settings.json` / `settings.local.json` has `apiKeyHelper` or an `env` block setting any `ANTHROPIC_*`; fix that, never work around it. On a host with OpenSSH it installs an sshd keepalive drop-in; on exe.dev it skips that step. Control's service is enabled but not started until step 6.
 
+`dev-setup.sh` also installs and enables `agent-works-runner.service` (the structured-session runner, ASC-122) on dev, listening on `127.0.0.1:7880`. For another port, set `AW_RUNNER_PORT` when running it and `dev.runnerPort` in control's config (step 6); keep the two equal. The unit starts only once the runner token exists (step 5); until then it exits and systemd retries, and the script prints a NOTE.
+
 Then clone each project repo on dev over HTTPS, at the path the config will name (`projects.*.repo`), and re-run `dev-setup.sh` with `AW_TRUST_REPOS` so Claude doesn't ask to trust each new worktree:
 
 ```bash
@@ -129,6 +131,23 @@ The Claude token is `CLAUDE_CODE_OAUTH_TOKEN`; `launch.sh` reads it from `~/.age
 
 Check: `ssh aw-dev.exe.xyz 'stat -c "%a %n" ~/.agent-works/claude-oauth-token ~/.agent-works/secrets/*'` shows `600`, and `ssh aw-control.exe.xyz 'stat -c "%a" ~/.agent-works/.env'` shows `600`.
 
+The runner token authenticates control to the runner on dev. Create it once on control, then copy it to dev (both mode 0600; the token never goes through a command line or your shell history):
+
+```bash
+ssh aw-control.exe.xyz 'umask 077; mkdir -p ~/.agent-works; openssl rand -hex 32 | (umask 077; cat > ~/.agent-works/runner-token)'
+ssh aw-control.exe.xyz 'cat ~/.agent-works/runner-token' | ssh aw-dev.exe.xyz 'umask 077; mkdir -p ~/.agent-works; cat > ~/.agent-works/runner-token'
+ssh aw-dev.exe.xyz 'systemctl --user restart agent-works-runner'
+```
+
+Check on dev (the token is read by `$(cat …)`, never typed): `ssh aw-dev.exe.xyz 'stat -c "%a" ~/.agent-works/runner-token'` shows `600`, then
+
+```bash
+ssh aw-dev.exe.xyz 'curl -s -o /dev/null -w "%{http_code}\n" 127.0.0.1:7880/sessions'                                              # 401
+ssh aw-dev.exe.xyz 'curl -s -o /dev/null -w "%{http_code}\n" -H "authorization: Bearer $(cat ~/.agent-works/runner-token)" 127.0.0.1:7880/sessions'   # 200
+```
+
+On control, once the daemon is running (step 6) and the tunnel is up, the forward is listening on loopback only: `ssh aw-control.exe.xyz 'ss -ltn | grep 127.0.0.1:7880'`.
+
 ## 6. Config on control
 
 Write `~/.agent-works/config.yaml` on control (same shape as the Mac's, with repo paths as they are on dev) plus:
@@ -137,6 +156,7 @@ Write `~/.agent-works/config.yaml` on control (same shape as the Mac's, with rep
 dev:
   ssh: exedev@aw-dev.exe.xyz
   userHome: /home/exedev
+  runnerPort: 7880   # optional; must equal AW_RUNNER_PORT on dev
 publicHost: aw-control.exe.xyz
 maxConcurrentAgents: 1
 claude:

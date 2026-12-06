@@ -144,6 +144,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
     const tunnel = superviseTunnel({
       dest: cfg.dev.ssh,
       agentPort: cfg.agentPort,
+      runnerPort: cfg.dev.runnerPort,
       onUp: () => replayRemoteSpool(h),
       log: (s) => store.log(null, "tunnel", s),
     });

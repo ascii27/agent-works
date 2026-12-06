@@ -1,0 +1,17 @@
+[Unit]
+Description=Agent Works runner (structured sessions)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-works
+Environment=PATH=@NODEDIR@:/usr/local/bin:/usr/bin:/bin
+Environment=AW_RUNNER_PORT=@PORT@
+# Exits 1 until ~/.agent-works/runner-token exists at mode 0600; systemd keeps retrying.
+ExecStart=@NODE@ bin/agent-works-runner.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
