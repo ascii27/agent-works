@@ -36,7 +36,6 @@ export interface Sessions {
 type QueryFn = typeof sdkQuery;
 type EventBody = SessionEvent extends infer E ? (E extends any ? Omit<E, "seq" | "at" | "id"> : never) : never;
 
-const KEEP = 5000; // events held in memory; older ones are only on disk
 const STOP_WAIT_MS = 5000;
 
 /** The streaming prompt: an async iterable that `send` pushes user messages into. */
@@ -72,25 +71,32 @@ export class SessionRunner implements Sessions {
   private query: QueryFn;
   private tokenFile?: string;
   private seq = 0;
+  private memoryLimit: number; // events held in memory (and the most per `events` call); older ones are read from disk
   private recent: SessionEvent[] = [];
   private waiters = new Set<() => void>();
   private sessions = new Map<string, Live>();
 
-  constructor(o: { logFile: string; query?: QueryFn; tokenFile?: string }) {
+  constructor(o: { logFile: string; query?: QueryFn; tokenFile?: string; memoryLimit?: number }) {
     this.logFile = o.logFile;
     this.tokenFile = o.tokenFile;
     this.query = o.query ?? sdkQuery;
+    this.memoryLimit = o.memoryLimit ?? 5000;
     mkdirSync(dirname(o.logFile), { recursive: true });
-    if (existsSync(o.logFile)) {
-      for (const line of readFileSync(o.logFile, "utf8").split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const e = JSON.parse(line) as SessionEvent;
-          this.seq = Math.max(this.seq, e.seq);
-          this.remember(e);
-        } catch { /* a torn last line from a crash: skip it */ }
-      }
+    if (!existsSync(o.logFile)) return;
+    const raw = readFileSync(o.logFile, "utf8");
+    if (raw && !raw.endsWith("\n")) appendFileSync(o.logFile, "\n"); // seal a torn last line
+    // Sessions and asks of the previous process are gone: close them so readers don't wait on them.
+    const openAsks = new Map<string, string>(); // requestId → ticket id
+    const live = new Set<string>();
+    for (const e of this.readLog(raw)) {
+      this.seq = Math.max(this.seq, e.seq);
+      this.remember(e);
+      if (e.kind === "exited") live.delete(e.id); else live.add(e.id);
+      if (e.kind === "ask") openAsks.set(e.requestId, e.id);
+      if (e.kind === "ask-resolved") openAsks.delete(e.requestId);
     }
+    for (const [requestId, id] of openAsks) this.log(id, { kind: "ask-resolved", requestId });
+    for (const id of live) this.log(id, { kind: "exited", error: "runner restarted" });
   }
 
   async start(o: StartOpts): Promise<void> {
@@ -100,6 +106,7 @@ export class SessionRunner implements Sessions {
     const pending = new Map<string, Pending>();
     const env: Record<string, string | undefined> = { ...process.env, ...o.env };
     delete env.ANTHROPIC_API_KEY; // agents bill to the subscription, never an API key
+    delete env.ANTHROPIC_AUTH_TOKEN;
     if (this.tokenFile) env.CLAUDE_CODE_OAUTH_TOKEN = readFileSync(this.tokenFile, "utf8").trim();
     const query = this.query({
       prompt: inbox,
@@ -159,7 +166,11 @@ export class SessionRunner implements Sessions {
   }
 
   async events(after: number, waitMs: number): Promise<SessionEvent[]> {
-    const since = () => this.recent.filter((e) => e.seq > after);
+    const since = () => {
+      // Older than the memory window: catch up from the log on disk.
+      const src = this.recent.length && this.recent[0].seq > after + 1 ? this.readLog() : this.recent;
+      return src.filter((e) => e.seq > after).slice(0, this.memoryLimit);
+    };
     let out = since();
     if (out.length || waitMs <= 0) return out;
     await new Promise<void>((resolve) => {
@@ -218,6 +229,15 @@ export class SessionRunner implements Sessions {
 
   private remember(e: SessionEvent) {
     this.recent.push(e);
-    if (this.recent.length > KEEP) this.recent.splice(0, this.recent.length - KEEP);
+    if (this.recent.length > this.memoryLimit) this.recent.splice(0, this.recent.length - this.memoryLimit);
+  }
+
+  private readLog(raw = readFileSync(this.logFile, "utf8")): SessionEvent[] {
+    const out: SessionEvent[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try { out.push(JSON.parse(line)); } catch { /* a torn line from a crash: skip it */ }
+    }
+    return out;
   }
 }

@@ -41,11 +41,11 @@ function fakeQuery() {
   return { f, query: query as any };
 }
 
-function setup(extra: { tokenFile?: string; logFile?: string } = {}) {
+function setup(extra: { tokenFile?: string; logFile?: string; memoryLimit?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sessions-"));
   const { f, query } = fakeQuery();
   const logFile = extra.logFile ?? join(dir, "events.jsonl");
-  const r = new SessionRunner({ logFile, query, tokenFile: extra.tokenFile });
+  const r = new SessionRunner({ logFile, query, tokenFile: extra.tokenFile, memoryLimit: extra.memoryLimit });
   return { dir, f, query, r, logFile };
 }
 
@@ -140,16 +140,20 @@ test("the env has the OAuth token and no API key", async () => {
   const tokenFile = join(dir, "token");
   writeFileSync(tokenFile, "tok\n");
   const prev = process.env.ANTHROPIC_API_KEY;
+  const prevAuth = process.env.ANTHROPIC_AUTH_TOKEN;
   process.env.ANTHROPIC_API_KEY = "sk-secret";
+  process.env.ANTHROPIC_AUTH_TOKEN = "auth-secret";
   try {
     const { f, r } = setup({ tokenFile });
-    await r.start(opts({ env: { FOO: "bar" } }));
+    await r.start(opts({ env: { FOO: "bar", ANTHROPIC_API_KEY: "sk-2", ANTHROPIC_AUTH_TOKEN: "auth-2" } }));
     assert.equal(f.options.env.CLAUDE_CODE_OAUTH_TOKEN, "tok");
     assert.equal(f.options.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(f.options.env.ANTHROPIC_AUTH_TOKEN, undefined);
     assert.equal(f.options.env.FOO, "bar");
     await r.stop("ASC-1");
   } finally {
     if (prev === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prev;
+    if (prevAuth === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN; else process.env.ANTHROPIC_AUTH_TOKEN = prevAuth;
   }
 });
 
@@ -195,4 +199,35 @@ test("seq continues after a restart", async () => {
   assert.equal(next.seq, last + 1);
   assert.deepEqual((await second.r.events(last, 0)).map((e) => e.seq), [last + 1]);
   await second.r.stop("ASC-2");
+});
+
+test("events older than the memory window come from disk, bounded per call", async () => {
+  const { f, r } = setup({ memoryLimit: 3 });
+  await r.start(opts());
+  for (let i = 1; i <= 6; i++) f.emit({ type: "assistant", n: i });
+  while (!(await r.events(5, 200)).length); // seq 6 has arrived
+  assert.deepEqual((await r.events(0, 0)).map((e) => e.seq), [1, 2, 3]);
+  assert.deepEqual((await r.events(1, 0)).map((e) => e.seq), [2, 3, 4]);
+  assert.deepEqual((await r.events(3, 0)).map((e) => e.seq), [4, 5, 6]);
+  await r.stop("ASC-1");
+});
+
+test("a restarted runner closes the previous process's asks and sessions", async () => {
+  const a = setup();
+  await a.r.start(opts());
+  a.f.ask("Bash", { command: "ls" });
+  const ask = await until(a.r, (e) => e.kind === "ask");
+  assert.ok(ask.kind === "ask");
+
+  const b = setup({ logFile: a.logFile });
+  const tail = (await b.r.events(ask.seq, 0)).map((e) => ({ kind: e.kind, id: e.id, ...("requestId" in e ? { requestId: e.requestId } : {}), ...("error" in e ? { error: e.error } : {}) }));
+  assert.deepEqual(tail, [
+    { kind: "ask-resolved", id: "ASC-1", requestId: ask.requestId },
+    { kind: "exited", id: "ASC-1", error: "runner restarted" },
+  ]);
+  assert.deepEqual(await b.r.list(), {});
+  // a third runner finds nothing left open
+  const c = setup({ logFile: a.logFile });
+  assert.equal((await c.r.events(0, 0)).length, (await b.r.events(0, 0)).length);
+  await a.r.stop("ASC-1");
 });
