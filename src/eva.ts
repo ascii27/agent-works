@@ -283,9 +283,9 @@ export function shipRef(t: Ticket): string | null {
 const shipLine = (ref: string) =>
   `To ship (rebase, CI, squash-merge), only after Michael explicitly says yes to shipping it, reply in this thread: \`[[ship #${ref}]]\`.`;
 
-/** What Eva's [[status]] types into a busy agent's pane. */
+/** What Eva's [[status]] sends to a busy agent's session. */
 export const STATUS_REQUEST =
-  'Status check from Eva, who keeps track of the agents: in one or two sentences, what are you doing now and what\'s next? Reply with `harness progress "…"` (not here in the pane), then carry on with your work.';
+  'Status check from Eva, who keeps track of the agents: in one or two sentences, what are you doing now and what\'s next? Reply with `harness progress "…"` (not here in the chat), then carry on with your work.';
 
 
 // ---- prompts and their refs ------------------------------------------------

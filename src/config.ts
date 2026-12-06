@@ -50,10 +50,7 @@ export interface HarnessConfig {
   pollIntervalSec: number;
   maxConcurrentAgents: number;
   maxLiveSessions: number;
-  /** Seconds a pane must be quiet before the harness types a nudge into it. */
-  nudgeQuietSec: number;
   worktreeRoot: string;
-  tmuxSession: string;
   claude: { permissionMode: string; extraArgs: string[] };
   linearStates: LinearStateNames;
   ciTimeoutMin: number;
@@ -112,13 +109,11 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     pollIntervalSec: user.pollIntervalSec ?? 30,
     maxConcurrentAgents: user.maxConcurrentAgents ?? 3,
     maxLiveSessions: user.maxLiveSessions ?? 8,
-    nudgeQuietSec: user.nudgeQuietSec ?? 15,
     worktreeRoot: user.worktreeRoot
       ? expandPath(user.worktreeRoot, home)
       : dev
         ? `${dev.userHome.replace(/\/$/, "")}/.agent-works/worktrees`
         : resolve(join(HARNESS_HOME, "worktrees")),
-    tmuxSession: user.tmuxSession ?? "harness",
     claude: {
       permissionMode: user.claude?.permissionMode ?? "auto",
       extraArgs: (user.claude?.extraArgs as string[] | undefined) ?? [],

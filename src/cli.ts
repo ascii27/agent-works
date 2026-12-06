@@ -3,7 +3,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { HARNESS_HOME, loadConfig } from "./config.ts";
-import { tmux } from "./tmux.ts";
 import { exec } from "./exec.ts";
 import { webKey, webUrl } from "./web.ts";
 
@@ -50,41 +49,49 @@ async function daemonUp(): Promise<boolean> {
   }
 }
 
+/** Mac mode: the daemon runs detached in this tmux session's `daemon` window. */
+const TMUX_SESSION = "agent-works";
+const DAEMON_WINDOW = "daemon";
+
+async function daemonWindowExists(): Promise<boolean> {
+  const r = await exec("tmux", ["list-windows", "-t", `=${TMUX_SESSION}`, "-F", "#{window_name}"]);
+  return r.code === 0 && r.stdout.split("\n").includes(DAEMON_WINDOW);
+}
+
 async function start() {
   const cfg = await loadConfig();
-  // The daemon and dashboard read the key from .env themselves. It never goes on tmux's command line,
+  const url = webUrl(cfg.port, webKey(HARNESS_HOME), cfg.publicHost);
+  if (cfg.dev) {
+    // With a dev VM this is the control VM, where systemd runs the daemon (agent-works.service).
+    console.log(`Here the daemon is the agent-works systemd unit: \`sudo systemctl restart agent-works\` to restart it.`);
+    console.log(`Agent Works (web): ${url}`);
+    return;
+  }
+  // The daemon reads the key from .env itself. It never goes on tmux's command line,
   // where any process on the machine could read it with ps.
   if (!readEnvFile().get("LINEAR_API_KEY")) {
     console.error(`LINEAR_API_KEY is not in ${join(HARNESS_HOME, ".env")}. Put LINEAR_API_KEY=... there (harness start doesn't pass it on a command line).`);
     process.exit(1);
   }
-  const s = cfg.tmuxSession;
-  const env = ["-e", `HARNESS_PORT=${cfg.port}`];
-  if (process.env.HARNESS_CONFIG) env.push("-e", `HARNESS_CONFIG=${process.env.HARNESS_CONFIG}`);
-  if (process.env.HARNESS_HOME) env.push("-e", `HARNESS_HOME=${process.env.HARNESS_HOME}`);
-
-  if (!(await tmux.hasSession(s))) {
-    await exec("tmux", ["new-session", "-d", "-s", s, "-n", "dashboard", ...env, `${HARNESS_BIN} dashboard`]);
-  } else if (!(await tmux.windowExists(s, "dashboard"))) {
-    await exec("tmux", ["new-window", "-t", `${s}:0`, "-n", "dashboard", ...env, `${HARNESS_BIN} dashboard`]);
-  }
   if (!(await daemonUp())) {
-    if (await tmux.windowExists(s, "_daemon")) await tmux.killWindow(s, "_daemon");
-    // Daemon lives in its own window so quitting the dashboard never stops it.
-    await exec("tmux", ["new-window", "-d", "-t", `${s}:99`, "-n", "_daemon", ...env, `${HARNESS_BIN} daemon; echo 'daemon exited — press enter'; read`]);
+    const env = ["-e", `HARNESS_PORT=${cfg.port}`];
+    if (process.env.HARNESS_CONFIG) env.push("-e", `HARNESS_CONFIG=${process.env.HARNESS_CONFIG}`);
+    if (process.env.HARNESS_HOME) env.push("-e", `HARNESS_HOME=${process.env.HARNESS_HOME}`);
+    const cmd = `${HARNESS_BIN} daemon; echo 'daemon exited — press enter'; read`;
+    if (await daemonWindowExists()) await exec("tmux", ["kill-window", "-t", `${TMUX_SESSION}:=${DAEMON_WINDOW}`]);
+    const hasSession = (await exec("tmux", ["has-session", "-t", `=${TMUX_SESSION}`])).code === 0;
+    const r = hasSession
+      ? await exec("tmux", ["new-window", "-d", "-t", `${TMUX_SESSION}:`, "-n", DAEMON_WINDOW, ...env, cmd])
+      : await exec("tmux", ["new-session", "-d", "-s", TMUX_SESSION, "-n", DAEMON_WINDOW, ...env, cmd]);
+    if (r.code !== 0) {
+      console.error(`Couldn't start the daemon in tmux: ${(r.stderr || r.stdout).trim()}`);
+      process.exit(1);
+    }
+    console.log(`Started the daemon in tmux (\`tmux attach -t ${TMUX_SESSION}\` to see its output).`);
+  } else {
+    console.log("The daemon is already running.");
   }
-  await exec("tmux", ["set-option", "-t", s, "status-interval", "5"]);
-  await exec("tmux", [
-    "set-option", "-t", s, "status-right",
-    `#[fg=yellow,bold]#(${JSON.stringify(process.execPath)} ${JSON.stringify(join(BIN_DIR, "harness-alerts.mjs"))} ${cfg.port})#[default] │ prefix+0 dashboard │ %H:%M`,
-  ]);
-  await exec("tmux", ["set-option", "-t", s, "status-right-length", "80"]);
-  // Click a pane to focus it / drag borders to resize (session-scoped).
-  await exec("tmux", ["set-option", "-t", s, "mouse", "on"]);
-  console.log(`Agent Works (web): ${webUrl(cfg.port, webKey(HARNESS_HOME), cfg.publicHost)}  (or run \`harness web\`)`);
-
-  if (process.env.TMUX) spawnSync("tmux", ["switch-client", "-t", `${s}:dashboard`], { stdio: "inherit" });
-  else spawnSync("tmux", ["attach-session", "-t", `${s}:dashboard`], { stdio: "inherit" });
+  console.log(`Agent Works (web): ${url}  (or run \`harness web\`)`);
 }
 
 async function stop() {
@@ -92,23 +99,20 @@ async function stop() {
   try {
     await api("/shutdown", {});
   } catch {}
-  await tmux.killWindow(cfg.tmuxSession, "dashboard");
-  await tmux.killWindow(cfg.tmuxSession, "_daemon");
-  console.log("Stopped daemon and dashboard. Agent windows were left running; `harness start` picks them back up.");
+  if (!cfg.dev && (await daemonWindowExists())) await exec("tmux", ["kill-window", "-t", `${TMUX_SESSION}:=${DAEMON_WINDOW}`]);
+  console.log("Stopped the daemon.");
 }
 
 const USAGE = `Agent Works (run as "harness" or "agent-works")
 
 Operator commands:
-  harness start                 start daemon + dashboard in tmux and attach
-  harness stop                  stop daemon + dashboard (agent sessions keep running)
-  harness dashboard             run the dashboard UI (normally in tmux window 0)
+  harness start                 start the daemon (detached, in tmux) and print the board's URL
+  harness stop                  stop the daemon
   harness daemon                run the daemon in the foreground
   harness web                   open Agent Works, the web board, in your browser
   harness poll                  poll Linear now
-  harness jump <ticket>         switch tmux to the ticket's agent pane
 
-Ticket commands (ticket defaults to $HARNESS_TICKET inside agent panes):
+Ticket commands (ticket defaults to $HARNESS_TICKET inside agent sessions):
   harness ready [ticket]        push, draft PR, deploy, ask the user to verify
   harness ship [ticket]         rebase, CI, squash-merge, cleanup
   harness note [ticket] "text"  comment on the Linear ticket (and tell Eva in Slack)
@@ -151,22 +155,6 @@ async function main() {
     case "daemon": {
       const { startDaemon } = await import("./daemon.ts");
       return startDaemon();
-    }
-    case "dashboard": {
-      const { runDashboard } = await import("./dashboard.tsx");
-      return runDashboard();
-    }
-    case "jump": {
-      const cfg = await loadConfig();
-      const snap = await api("/state");
-      const t = snap.tickets.find((x: any) => x.identifier === rest[0]);
-      if (!t?.pane_id) {
-        console.error(`No agent pane for ${rest[0]}`);
-        process.exit(1);
-      }
-      await tmux.focus(t.pane_id);
-      if (!process.env.TMUX) spawnSync("tmux", ["attach-session", "-t", cfg.tmuxSession], { stdio: "inherit" });
-      return;
     }
     default: {
       let ticket = process.env.HARNESS_TICKET;

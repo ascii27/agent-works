@@ -42,10 +42,10 @@ export function send(res: ServerResponse, code: number, body: unknown) {
   res.end(typeof body === "string" ? body : JSON.stringify(body));
 }
 
-/** `fromAgent`: the command came from inside the ticket's own agent pane (the CLI defaulted to $HARNESS_TICKET). */
+/** `fromAgent`: the command came from inside the ticket's own agent session (the CLI defaulted to $HARNESS_TICKET). */
 export async function runCommand(h: Harness, cmd: string, ticket: string | undefined, args: string[], fromAgent = false): Promise<CmdResult> {
   const need = () => {
-    if (!ticket) throw new Error("no ticket given (pass one, or run inside an agent pane where HARNESS_TICKET is set)");
+    if (!ticket) throw new Error("no ticket given (pass one, or run inside an agent session where HARNESS_TICKET is set)");
     return ticket;
   };
   switch (cmd) {
@@ -180,7 +180,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
 export function boardHandler(h: Harness, key: string): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req, res) => {
     try {
-      const { cfg, store } = h;
+      const { cfg } = h;
       const url = new URL(req.url ?? "/", "http://localhost");
       // Only this machine's own tools and our own web page may talk to the daemon.
       if (!sameOrigin(req, cfg.port, cfg.publicHost)) return send(res, 403, { ok: false, message: "forbidden" });
@@ -188,10 +188,6 @@ export function boardHandler(h: Harness, key: string): (req: IncomingMessage, re
       // The routes below have no web key: only this machine's own CLI, never the public host.
       if (!fromThisMachine(req, cfg.port)) return send(res, 403, { ok: false, message: "forbidden" });
       if (req.method === "GET" && url.pathname === "/state") return send(res, 200, h.snapshot());
-      if (req.method === "GET" && url.pathname === "/alerts") {
-        const n = store.activeTickets().filter((t) => t.alert).length;
-        return send(res, 200, n ? `⚠ ${n} need you` : "");
-      }
       if (req.method === "POST" && url.pathname === "/cmd") {
         const body = await readBody(req);
         const r = await runCommand(h, body.cmd, body.ticket, body.args ?? [], body.fromAgent === true);

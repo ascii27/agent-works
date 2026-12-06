@@ -683,7 +683,7 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
   assert.equal(t2.state, "verifying");
   assert.equal(t2.alert, null);
 
-  // `harness deploy` from inside the agent's pane answers with the instructions directly.
+  // `harness deploy` from inside the agent's session answers with the instructions directly.
   const r = await runCommand(h, "deploy", "TF-2", [], true);
   assert.match(r.message, /Deploy stage for branch `tf-2-branch`/);
   assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
@@ -1639,7 +1639,7 @@ test("applyConfig: a port-only change reports port, not agentPort", () => {
 });
 
 test("settings message names every restart-only key readably", () => {
-  for (const k of ["port", "agentPort", "publicHost", "dev", "projects", "tmuxSession", "worktreeRoot"]) {
+  for (const k of ["port", "agentPort", "publicHost", "dev", "projects", "worktreeRoot"]) {
     const m = savedMessage([k]);
     assert.doesNotMatch(m, /undefined|Saved\.\s+(and|changes)/, `${k}: ${m}`);
     assert.match(m, /^Saved\. The [A-Za-z ]+ changes the next time/, `${k}: ${m}`);

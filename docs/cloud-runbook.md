@@ -4,7 +4,7 @@ The daemon and board run on `aw-control`; the coding agents run on `aw-dev`. Age
 
 Do these once, in order. Each step has a check. Secrets are always piped from a local file into a 0600 file; never paste them on a command line.
 
-Both VMs use the `boldsoftware/exeuntu` image, user `exedev`, home `/home/exedev`, with `claude`, `tmux`, `git`, `gh` and `jq` preinstalled. The image has **no Node**: the setup scripts install Node 24 from NodeSource's apt repo. exe.dev VMs run no OpenSSH server either (`ssh.service` is masked; exe.dev's own guest daemon serves SSH).
+Both VMs use the `boldsoftware/exeuntu` image, user `exedev`, home `/home/exedev`, with `claude`, `git`, `gh` and `jq` preinstalled. The image has **no Node**: the setup scripts install Node 24 from NodeSource's apt repo. exe.dev VMs run no OpenSSH server either (`ssh.service` is masked; exe.dev's own guest daemon serves SSH).
 
 ## 1. Create the VMs
 
@@ -104,18 +104,17 @@ ssh aw-dev.exe.xyz 'git clone https://github.com/ascii27/agent-works ~/agent-wor
 
 `dev-setup.sh` also installs and enables `agent-works-runner.service` (the structured-session runner, ASC-122) on dev, listening on `127.0.0.1:7880`. For another port, set `AW_RUNNER_PORT` when running it and `dev.runnerPort` in control's config (step 6); keep the two equal. The unit starts only once the runner token exists (step 5); until then it exits and systemd retries, and the script prints a NOTE.
 
-Then clone each project repo on dev over HTTPS, at the path the config will name (`projects.*.repo`), and re-run `dev-setup.sh` with `AW_TRUST_REPOS` so Claude doesn't ask to trust each new worktree:
+Then clone each project repo on dev over HTTPS, at the path the config will name (`projects.*.repo`):
 
 ```bash
 ssh aw-dev.exe.xyz 'for r in tenant-fit eva cadence-fitness nihongo-practice trove; do git clone -q https://github.com/ascii27/$r.git ~/$r; done; git clone -q https://github.com/ascii27/agent-works.git ~/agent-works-src'
-ssh aw-dev.exe.xyz 'GIT_NAME="Agent Work" GIT_EMAIL=<your email> AW_TRUST_REPOS="~/tenant-fit ~/eva ~/cadence-fitness ~/nihongo-practice ~/trove ~/agent-works-src" bash ~/agent-works/deploy/vm/dev-setup.sh'
 ```
 
-The Agent Works project uses its own clone (`~/agent-works-src`): `~/agent-works` is the hook and CLI the agents run, so agent work never happens in it.
+The Agent Works project uses its own clone (`~/agent-works-src`): `~/agent-works` is the runner and CLI the agents use, so agent work never happens in it.
 
-Check: `ssh aw-dev.exe.xyz 'jq .hasCompletedOnboarding ~/.claude.json; jq -r ".projects|keys[]" ~/.claude.json; ls ~/.agent-works'` shows `true`, the worktree root and every repo, and `sessions spool worktrees secrets`.
+Check: `ssh aw-dev.exe.xyz 'jq .hasCompletedOnboarding ~/.claude.json; ls ~/.agent-works'` shows `true` and `sessions worktrees secrets`.
 
-Folder trust: Claude decides trust per repository. A worktree's prompt reads "This folder is part of the repository at ~/trove. Saying yes trusts that whole repository", so trusting the worktree root alone doesn't help; each repo must be in `AW_TRUST_REPOS`. If an untrusted repo's ticket starts anyway, the daemon raises an alert on the trust prompt: answer it on the board (Down, then Enter; digits don't pick there).
+Agent sessions run through the Agent SDK, so there is no folder-trust prompt to pre-accept. Their PATH on dev is fixed to `<agentWorks>/bin:/usr/local/bin:/usr/bin:/bin`: check that every tool a repo's CLAUDE.md deploy uses resolves there (`ssh aw-dev.exe.xyz 'PATH=/usr/local/bin:/usr/bin:/bin command -v <tool>'`).
 
 ## 5. Secrets (never printed)
 
@@ -127,7 +126,7 @@ ssh aw-control.exe.xyz 'umask 077; mkdir -p ~/.agent-works; cat > ~/.agent-works
 ssh aw-dev.exe.xyz 'umask 077; mkdir -p ~/.agent-works/secrets; cat > ~/.agent-works/secrets/nihongo-passcode' < <local passcode file>
 ```
 
-The Claude token is `CLAUDE_CODE_OAUTH_TOKEN`; `launch.sh` reads it from `~/.agent-works/claude-oauth-token`. Dev never gets `ANTHROPIC_API_KEY` or `apiKeyHelper`.
+The Claude token is `CLAUDE_CODE_OAUTH_TOKEN`; the runner reads it from `~/.agent-works/claude-oauth-token`. Dev never gets `ANTHROPIC_API_KEY` or `apiKeyHelper`.
 
 Check: `ssh aw-dev.exe.xyz 'stat -c "%a %n" ~/.agent-works/claude-oauth-token ~/.agent-works/secrets/*'` shows `600`, and `ssh aw-control.exe.xyz 'stat -c "%a" ~/.agent-works/.env'` shows `600`.
 
@@ -178,14 +177,14 @@ Check: `ssh aw-control.exe.xyz 'systemctl --user is-active agent-works; journalc
 
 ```bash
 ssh aw-control.exe.xyz 'cd ~/agent-works && bash deploy/vm/control-setup.sh'   # pulls, re-renders the unit (picks up a new node path), npm ci, restarts
-ssh aw-dev.exe.xyz 'cd ~/agent-works && git pull --ff-only && npm ci'    # hook and CLI
+ssh aw-dev.exe.xyz 'cd ~/agent-works && git pull --ff-only && npm ci && systemctl --user restart agent-works-runner'    # runner and CLI
 ```
 
 A board button for this comes in Phase 2.
 
 ## 9. Retire the Mac daemon
 
-Once control is live: `harness stop` (or quit the tmux session) on the Mac. Remove the stale exe.dev keys `cherry-chores-devcontainer` and the two `ona@cherry-chores` keys (`ssh exe.dev ssh-key list`, then `ssh exe.dev ssh-key rm ...`).
+Once control is live: `harness stop` on the Mac. Remove the stale exe.dev keys `cherry-chores-devcontainer` and the two `ona@cherry-chores` keys (`ssh exe.dev ssh-key list`, then `ssh exe.dev ssh-key rm ...`).
 
 Check: only one daemon is running (`ssh aw-control.exe.xyz 'systemctl --user is-active agent-works'`; none on the Mac).
 
@@ -195,21 +194,21 @@ Run on the real VMs before retiring the Mac daemon. Results from 2026-12-05 are 
 
 - [x] The exe.dev HTTPS proxy as the board sees it: `https://aw-control.exe.xyz/state`, opened while signed in to exe.dev, returns `forbidden`. exe.dev adds `X-Forwarded-*` to every proxied request, which `fromThisMachine` refuses. `curl http://127.0.0.1:7878/state` on control still returns 200.
 - [x] The token and model on a real base redeploy: after a merge, the headless `claude -p` on dev signs in with `CLAUDE_CODE_OAUTH_TOKEN` from `~/.agent-works/claude-oauth-token`, uses `--model opus`, and its log on control ends with `DEPLOYED <url>` and the board logs `deploy-main`.
-- [x] Dev reboot recovery: `ssh exe.dev restart aw-dev` with a ticket active. The tunnel re-binds the agent port on dev (`ssh aw-dev.exe.xyz 'ss -ltn | grep <agentPort>'`); the ticket shows one "Claude session is not running" alert (the tmux session really is gone); `r` on the board (or `harness restart <ticket>` on control) resumes it.
-- [ ] Not yet seen: the "host-unreachable" event for a longer dev outage; replay of hooks spooled while the tunnel was down; and, with no sshd keepalive on exe.dev, whether a silent network drop leaves dev's agent port held by a dead forward (the reconnect would then fail with `ExitOnForwardFailure`).
-- [x] Folder trust: no trust prompt for repos listed in `AW_TRUST_REPOS` (step 4).
+- [x] Dev reboot recovery: `ssh exe.dev restart aw-dev` with a ticket active. The tunnel re-binds the agent port on dev (`ssh aw-dev.exe.xyz 'ss -ltn | grep <agentPort>'`); the ticket shows one "Claude session is not running" alert (the session really is gone); Restart on the board (or `harness restart <ticket>` on control) resumes it.
+- [ ] Not yet seen: the "host-unreachable" event for a longer dev outage; and, with no sshd keepalive on exe.dev, whether a silent network drop leaves dev's agent port held by a dead forward (the reconnect would then fail with `ExitOnForwardFailure`).
 - [x] Agent sign-in: the agent's claude process has `CLAUDE_CODE_OAUTH_TOKEN` and no `ANTHROPIC_*` variables (`tr "\0" "\n" < /proc/<pid>/environ | cut -d= -f1`). The status line says "Claude API"; that is normal for the setup token.
 
 ## Known limits
 
 - exe.dev sometimes closes SSH connections on its own (seen once, at 21:35 UTC on 2026-12-05). The daemon logs "Agent tunnel … is down" and reconnects within seconds; nothing to do.
-- Claude Code on dev updates itself. Board cards answer prompts with keystrokes verified on 2.1.332 (dev ran 2.1.336 at cutover); recheck when a prompt card misbehaves.
-
+- Board cards answer through the runner: questions as structured answers, permissions as Yes or No (never "always allow").
 - Any process on dev can act as any active ticket for the agent commands (red-team in ASC-119).
 - The tunnel ssh may be orphaned if the daemon is killed by signal; stop the service, then kill it before restarting: `ssh aw-control.exe.xyz "systemctl --user stop agent-works; pkill -f '[s]sh .*-R 127.0.0.1'"` (the bracket keeps pkill from matching its own command line).
-- Spool replay is at-most-once if a replayed hook throws.
-- Spool replay can replay a stale `PermissionRequest` while the agent is already working again (the prompt it asked about is gone).
-- Spool replay removes the file only after replaying it: if the daemon dies between the two, the next replay repeats those events (a small duplicate window).
+- The runner's event log on dev (`~/.agent-works/runner/events.jsonl`) must start empty at a cutover, or control's cursor (kv `runner_cursor` in `state.db`) be preset to its last seq; otherwise control replays old stops and asks.
+
+## Restart a session by hand
+
+To work in a ticket's session yourself: stop it on the board (Stop ends its turn), then on dev `cd <worktree> && claude --resume <session id>` (the ticket's `session_id` in control's `state.db`; accept the folder-trust prompt if this interactive `claude` asks). Restart on the board hands it back to the runner.
 
 ## Phase 1 results
 
@@ -220,7 +219,7 @@ Found and fixed during Task 9:
 - The tag-scoped deploy key could run exe.dev account commands; it is VM-scoped now (step 2).
 - The negative key checks looked for "Permission denied", which exe.dev never prints (step 2).
 - The image has no Node (setup scripts install it) and no OpenSSH (the sshd step is skipped). Control's tunnel ssh uses `ServerAliveInterval=15` and the daemon reconnects within seconds; whether a silent network drop leaves a stale agent-port listener on dev is untested.
-- Claude trusts per repository, not per folder (`AW_TRUST_REPOS`, step 4).
+- Claude trusts per repository, not per folder (then `AW_TRUST_REPOS`; Phase 2's SDK sessions have no trust prompt).
 - The base redeploy was logged as failed when its log was short: the logged command quotes the prompt's "DEPLOY FAILED" wording. Only claude's last verdict line counts now.
 - `harness start` on the Mac put `LINEAR_API_KEY` on tmux's command line, readable with `ps`; the daemon reads it from `.env` instead.
 

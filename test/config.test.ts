@@ -45,3 +45,10 @@ test("publicHost is trimmed; empty or missing is null", () => {
   assert.equal(normalizeConfig({ projects, publicHost: "  " }).publicHost, null);
   assert.equal(normalizeConfig({ projects }).publicHost, null);
 });
+
+test("retired tmuxSession and nudgeQuietSec keys in an old config.yaml are ignored", async () => {
+  const { parse } = await import("yaml");
+  const c = normalizeConfig(parse("tmuxSession: harness\nnudgeQuietSec: 15\nprojects:\n  P: { repo: /r }\n"));
+  assert.equal(c.projects[0].repo, "/r");
+  assert.ok(!("tmuxSession" in c) && !("nudgeQuietSec" in c));
+});

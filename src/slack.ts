@@ -15,7 +15,7 @@ export interface SlackMessage {
   subtype?: string;
 }
 
-/** Slack escapes &, < and > in message text; undo that before text reaches a Claude pane. */
+/** Slack escapes &, < and > in message text; undo that before text reaches a Claude session. */
 export function decodeSlackText(s: string): string {
   return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }

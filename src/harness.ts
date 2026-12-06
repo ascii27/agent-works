@@ -109,7 +109,7 @@ function askAlert(ask: Ask): string {
   return ask.blocked ? blockedAlert(ask.tool) : `Needs permission to use ${ask.tool}`;
 }
 
-/** What is typed into the pane when Michael answers a blocked permission. */
+/** What is sent to the session when Michael answers a blocked permission. */
 export function blockedAnswer(ask: { tool: string; input: Record<string, unknown> }, allow: boolean, message?: string): string {
   const cmd = ask.tool === "Bash" && typeof ask.input.command === "string" ? `\`${ask.input.command.trim()}\`` : `the ${ask.tool} call auto mode blocked`;
   if (allow) return `Yes, I approve: run ${cmd} now, this once. (Auto mode blocked it and I have reviewed it.) Then carry on.`;
@@ -124,8 +124,6 @@ export function parseAsk(t: Pick<Ticket, "ask">): Ask | null {
     return null;
   }
 }
-
-export const TRUST_PROMPT_ALERT = "Claude is asking whether to trust the worktree folder — jump in (enter) and accept";
 
 /** PATH on the dev VM after the harness CLI: the harness doesn't know the runner's own PATH there (node is /bin/node). */
 const DEV_PATH = "/usr/local/bin:/usr/bin:/bin";
@@ -278,7 +276,7 @@ export class Harness {
    * updated in place because the poll loop and the Linear client hold references to them.
    */
   applyConfig(next: HarnessConfig): string[] {
-    const restart: string[] = (["port", "publicHost", "tmuxSession", "worktreeRoot"] as const).filter(
+    const restart: string[] = (["port", "publicHost", "worktreeRoot"] as const).filter(
       (k) => next[k] !== this.cfg[k],
     );
     // agentPort defaults to port + 1; when it only follows a port change, `port` already says restart.
@@ -287,12 +285,12 @@ export class Harness {
     const devChanged = JSON.stringify(next.dev) !== JSON.stringify(this.cfg.dev);
     if (devChanged) restart.push("dev", "projects");
     const runningProjects = this.cfg.projects;
-    const { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot } = this.cfg;
+    const { port, agentPort, publicHost, dev, worktreeRoot } = this.cfg;
     Object.assign(this.cfg.claude, next.claude);
     Object.assign(this.cfg.linearStates, next.linearStates);
     Object.assign(this.cfg.slack, next.slack);
     const { claude: _c, linearStates: _l, slack: _s, ...rest } = next;
-    Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot });
+    Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, worktreeRoot });
     if (devChanged) this.cfg.projects = runningProjects;
     return restart;
   }

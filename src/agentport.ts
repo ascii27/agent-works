@@ -7,7 +7,7 @@ export const AGENT_COMMANDS = ["ready", "deployed", "deploy-failed", "no-deploy"
 
 /**
  * What the agent port accepts. On the dev VM (remote) only AGENT_COMMANDS. In Mac mode agents also keep
- * `ship` (on the user's "ship it" in the pane) and `deploy` (a redeploy the user asks for), as before the agent port.
+ * `ship` (on the user's "ship it" in the session) and `deploy` (a redeploy the user asks for), as before the agent port.
  */
 export function agentCommands(remote: boolean): readonly string[] {
   return remote ? AGENT_COMMANDS : [...AGENT_COMMANDS, "ship", "deploy"];

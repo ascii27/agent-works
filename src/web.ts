@@ -242,7 +242,6 @@ const FIELD_NAMES: Record<string, string> = {
   publicHost: "The public host",
   dev: "The dev VM",
   projects: "The project repos",
-  tmuxSession: "The tmux session name",
   worktreeRoot: "The worktree folder",
 };
 

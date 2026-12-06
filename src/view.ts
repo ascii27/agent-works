@@ -1,5 +1,5 @@
 import type { Ticket } from "./store.ts";
-import { AGENT_STOPPED_ALERT, SESSION_DOWN_ALERT, TRUST_PROMPT_ALERT, parseAsk, type Ask } from "./harness.ts";
+import { AGENT_STOPPED_ALERT, SESSION_DOWN_ALERT, parseAsk, type Ask } from "./harness.ts";
 
 /** Where a ticket stands on the production line in the web UI. */
 export type Stage = "building" | "deploying" | "review" | "shipping" | "done";
@@ -92,10 +92,6 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     face = "alert";
     status = "Session stopped";
     card = { kind: "trouble", message: "The Claude session for this ticket isn't running.", canRestart: true };
-  } else if (t.alert === TRUST_PROMPT_ALERT) {
-    face = "alert";
-    status = "Needs folder trust";
-    card = { kind: "trouble", message: "Claude is asking whether to trust this worktree folder. Accept it in the terminal.", canRestart: false };
   } else if (t.state === "failed") {
     face = "alert";
     status = "Failed to start";

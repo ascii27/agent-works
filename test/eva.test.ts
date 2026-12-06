@@ -414,7 +414,7 @@ test("inbox: permissions are allowed once or denied, never always", async () => 
   assert.match(x.posts.at(-1)!.text, /isn't asking a question/);
 });
 
-test("inbox: messages reach the pane labelled; shipping never does", async () => {
+test("inbox: messages reach the session labelled; shipping never does", async () => {
   const x = await asked();
   await x.inbox.handle(x.reply("[[tell: the CI failure is flaky, re-run the tests]]", "UEVA"));
   assert.deepEqual(x.calls, ["message ASC-1 [slack · Eva, for Michael] the CI failure is flaky, re-run the tests"]);
@@ -427,7 +427,7 @@ test("inbox: messages reach the pane labelled; shipping never does", async () =>
   assert.match(x.posts.at(-3)!.text, /✗ Not sent: shipping isn't typed into the agent/);
   assert.match(x.posts.at(-2)!.text, /✗ ASC-1 can't ship now/);
 
-  // Slack's escaping is undone before text reaches the pane.
+  // Slack's escaping is undone before text reaches the session.
   await x.inbox.handle(x.reply("[[tell: use a &lt;div&gt; &amp; flex]]"));
   assert.equal(x.calls.at(-1), "message ASC-1 [slack · Michael] use a <div> & flex");
 });
@@ -597,7 +597,7 @@ test("inbox: [[status]] answers at once, and asks a busy agent for a fresh updat
     '✓ ASC-1 is working (waiting for CI).\nPR https://gh/pr/1\nAgent\'s latest message: "Fixing the flaky test."\nAsked the agent for a fresh update; it will post here.',
   );
 
-  // Waiting on a prompt, idle, or without a live pane: the snapshot only; nothing is typed in.
+  // Waiting on a prompt, idle, or without a live session: the snapshot only; nothing is typed in.
   for (const [patch, alive] of [[{ alert: "Has a question", ask: question }, true], [{ state: "verifying", busy: 0 }, true], [{}, false]] as const) {
     const y = slack();
     y.setAlive(alive);

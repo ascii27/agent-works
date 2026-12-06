@@ -14,20 +14,18 @@ export interface SettingsForm {
   pollIntervalSec: number;
   maxConcurrentAgents: number;
   maxLiveSessions: number;
-  nudgeQuietSec: number;
   ciTimeoutMin: number;
   permissionMode: string;
   extraArgs: string[];
   linearStates: LinearStateNames;
   port: number;
-  tmuxSession: string;
   worktreeRoot: string;
   /** Talking with Eva in Slack. Empty strings in the form mean "not set". */
   slack: { enabled: boolean; channel: string; eva: string; michael: string; settleSec: number; progressMin: number };
 }
 
 /** Settings the running daemon can't change; they take effect on the next `harness start`. */
-export const RESTART_FIELDS = ["port", "tmuxSession", "worktreeRoot"] as const;
+export const RESTART_FIELDS = ["port", "worktreeRoot"] as const;
 
 export const PERMISSION_MODES = ["auto", "default", "acceptEdits", "plan", "bypassPermissions"];
 
@@ -35,7 +33,6 @@ const NUMBERS: Record<string, [min: number, max: number]> = {
   pollIntervalSec: [5, 3600],
   maxConcurrentAgents: [1, 20],
   maxLiveSessions: [1, 50],
-  nudgeQuietSec: [0, 600],
   ciTimeoutMin: [1, 600],
   port: [1024, 65535],
 };
@@ -58,13 +55,11 @@ export function readForm(file: string): SettingsForm {
     pollIntervalSec: c.pollIntervalSec,
     maxConcurrentAgents: c.maxConcurrentAgents,
     maxLiveSessions: c.maxLiveSessions,
-    nudgeQuietSec: c.nudgeQuietSec,
     ciTimeoutMin: c.ciTimeoutMin,
     permissionMode: c.claude.permissionMode,
     extraArgs: c.claude.extraArgs,
     linearStates: { ...c.linearStates },
     port: c.port,
-    tmuxSession: c.tmuxSession,
     worktreeRoot: user.worktreeRoot ?? defaultWorktreeRoot(),
     slack: { enabled: c.slack.enabled, channel: c.slack.channel ?? "", eva: c.slack.eva ?? "", michael: c.slack.michael ?? "", settleSec: c.slack.settleSec, progressMin: c.slack.progressMin },
   };
@@ -81,8 +76,6 @@ export function validateForm(f: any): { form: SettingsForm; config: HarnessConfi
   }
   if (!PERMISSION_MODES.includes(f.permissionMode)) throw new Error(`Permission mode must be one of: ${PERMISSION_MODES.join(", ")}.`);
   form.extraArgs = (Array.isArray(f.extraArgs) ? f.extraArgs : String(f.extraArgs ?? "").split(/\s+/)).map(String).filter(Boolean);
-  form.tmuxSession = String(f.tmuxSession ?? "").trim();
-  if (!/^[\w.-]+$/.test(form.tmuxSession)) throw new Error("The tmux session name can use letters, digits, dots, dashes and underscores.");
   form.worktreeRoot = String(f.worktreeRoot ?? "").trim();
   if (!form.worktreeRoot) throw new Error("Choose a folder for worktrees.");
   const states = f.linearStates ?? {};
@@ -132,7 +125,6 @@ const LABELS: Record<string, string> = {
   pollIntervalSec: "Check Linear every",
   maxConcurrentAgents: "Agents coding at once",
   maxLiveSessions: "Open sessions",
-  nudgeQuietSec: "Quiet time before typing",
   ciTimeoutMin: "CI timeout",
   port: "Port",
   todo: "To do",
@@ -147,9 +139,7 @@ function toUserConfig(f: SettingsForm): UserConfig {
     pollIntervalSec: f.pollIntervalSec,
     maxConcurrentAgents: f.maxConcurrentAgents,
     maxLiveSessions: f.maxLiveSessions,
-    nudgeQuietSec: f.nudgeQuietSec,
     ciTimeoutMin: f.ciTimeoutMin,
-    tmuxSession: f.tmuxSession,
     worktreeRoot: f.worktreeRoot,
     claude: { permissionMode: f.permissionMode, extraArgs: f.extraArgs },
     linearStates: f.linearStates,
@@ -184,10 +174,8 @@ export function writeForm(file: string, f: SettingsForm): void {
   put(["pollIntervalSec"], f.pollIntervalSec, defaults.pollIntervalSec);
   put(["maxConcurrentAgents"], f.maxConcurrentAgents, defaults.maxConcurrentAgents);
   put(["maxLiveSessions"], f.maxLiveSessions, defaults.maxLiveSessions);
-  put(["nudgeQuietSec"], f.nudgeQuietSec, defaults.nudgeQuietSec);
   put(["ciTimeoutMin"], f.ciTimeoutMin, defaults.ciTimeoutMin);
   put(["port"], f.port, defaults.port);
-  put(["tmuxSession"], f.tmuxSession, defaults.tmuxSession);
   put(["worktreeRoot"], f.worktreeRoot, defaultWorktreeRoot());
   put(["claude", "permissionMode"], f.permissionMode, defaults.claude.permissionMode);
   put(["claude", "extraArgs"], f.extraArgs, defaults.claude.extraArgs);
