@@ -1,16 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeQuery } from "./fake-query.ts";
 import { SessionRunner, type SessionEvent, type StartOpts } from "../src/sessions.ts";
 
-function setup(extra: { tokenFile?: string; logFile?: string; memoryLimit?: number } = {}) {
+function setup(extra: { tokenFile?: string; logFile?: string; memoryLimit?: number; maxLogBytes?: number; keepLogs?: number; tailBytes?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sessions-"));
   const { f, query } = fakeQuery();
   const logFile = extra.logFile ?? join(dir, "events.jsonl");
-  const r = new SessionRunner({ logFile, query, tokenFile: extra.tokenFile, memoryLimit: extra.memoryLimit });
+  const r = new SessionRunner({ logFile, query, tokenFile: extra.tokenFile, memoryLimit: extra.memoryLimit, maxLogBytes: extra.maxLogBytes, keepLogs: extra.keepLogs, tailBytes: extra.tailBytes });
   return { dir, f, query, r, logFile };
 }
 
@@ -239,4 +239,105 @@ test("a restarted runner closes the previous process's asks and sessions", async
   const c = setup({ logFile: a.logFile });
   assert.equal((await c.r.events(0, 0)).length, (await b.r.events(0, 0)).length);
   await a.r.stop("ASC-1");
+});
+
+test("the env carries none of the daemon's secrets", async () => {
+  const secrets = { LINEAR_API_KEY: "lin", HERMES_API_KEY: "her", AGENT_WORKS_SLACK_BOT_TOKEN: "xoxb", AGENT_WORKS_WEB_KEY: "web" };
+  const prev = Object.fromEntries(Object.keys(secrets).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, secrets);
+  try {
+    const { f, r } = setup();
+    await r.start(opts({ env: { FOO: "bar", AGENT_WORKS_X: "y" } }));
+    for (const k of [...Object.keys(secrets), "AGENT_WORKS_X"]) assert.equal(f.options.env[k], undefined, k);
+    assert.equal(f.options.env.FOO, "bar");
+    assert.ok(f.options.env.PATH, "the rest of the environment is kept");
+    await r.stop("ASC-1");
+  } finally {
+    for (const [k, v] of Object.entries(prev)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+});
+
+test("two concurrent starts for one ticket leave one live query; the first is stopped", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sessions-"));
+  const made: { closed: boolean }[] = [];
+  const query = (() => {
+    const q = { closed: false };
+    made.push(q);
+    let end: () => void;
+    const ended = new Promise<void>((r) => (end = r));
+    async function* gen() { await ended; }
+    return Object.assign(gen(), { interrupt: async () => {}, close: () => { q.closed = true; end(); } });
+  }) as any;
+  const r = new SessionRunner({ logFile: join(dir, "events.jsonl"), query });
+  await Promise.all([r.start(opts()), r.start(opts())]);
+  assert.equal(made.length, 2);
+  assert.deepEqual(made.map((q) => q.closed), [true, false]);
+  assert.deepEqual(await r.list(), { "ASC-1": "running" });
+  await r.stop("ASC-1");
+  assert.deepEqual(made.map((q) => q.closed), [true, true]);
+});
+
+const logged = (dir: string) => readdirSync(dir).filter((f) => f.startsWith("events")).sort();
+const firstSeq = (file: string) => JSON.parse(readFileSync(file, "utf8").split("\n")[0]).seq;
+
+test("the log rotates past maxLogBytes, keeps seq continuous and only the newest rotated files", async () => {
+  const { f, r, dir } = setup({ maxLogBytes: 400, keepLogs: 2, memoryLimit: 4 });
+  await r.start(opts({ prompt: undefined }));
+  for (let i = 1; i <= 40; i++) f.emit({ type: "assistant", n: i });
+  while (!(await r.events(39, 200)).length); // seq 40 has arrived
+  const files = logged(dir);
+  assert.ok(files.includes("events.jsonl"));
+  const rotated = files.filter((x) => x !== "events.jsonl");
+  assert.equal(rotated.length, 2, files.join());
+  for (const x of rotated) assert.equal(x, `events.${firstSeq(join(dir, x))}.jsonl`);
+  // Every kept file runs on from the one before.
+  const kept = [...rotated.map((x) => join(dir, x)).sort((a, b) => firstSeq(a) - firstSeq(b)), join(dir, "events.jsonl")];
+  const seqs = kept.flatMap((x) => readFileSync(x, "utf8").trim().split("\n").map((l) => JSON.parse(l).seq));
+  assert.deepEqual(seqs, Array.from({ length: seqs.length }, (_, i) => seqs[0] + i));
+  assert.equal(seqs.at(-1), 40);
+  // Older than anything kept: from the oldest kept event, bounded per call.
+  const oldest = seqs[0];
+  assert.ok(oldest > 1);
+  assert.deepEqual((await r.events(0, 0)).map((e) => e.seq), [oldest, oldest + 1, oldest + 2, oldest + 3]);
+  // Catch-up across a file boundary.
+  const boundary = firstSeq(kept[1]);
+  assert.deepEqual((await r.events(boundary - 2, 0)).map((e) => e.seq), [boundary - 1, boundary, boundary + 1, boundary + 2]);
+  await r.stop("ASC-1");
+});
+
+test("a restarted runner reads only the log's tail, carries seq on and closes what the tail leaves open", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sessions-"));
+  const logFile = join(dir, "events.jsonl");
+  const line = (seq: number, id: string, body: Record<string, unknown>) => JSON.stringify({ seq, at: 1, id, ...body }) + "\n";
+  // An ask of a session long gone (beyond the tail: taken as closed), lots of filler, then an open ask.
+  let text = line(1, "OLD-1", { kind: "ask", requestId: "old", tool: "Bash", input: {} });
+  for (let seq = 2; seq < 2000; seq++) text += line(seq, "FILL-1", { kind: "sdk", msg: { type: "assistant", pad: "x".repeat(100) } });
+  text += line(2000, "ASC-1", { kind: "ask", requestId: "new", tool: "Bash", input: {} });
+  writeFileSync(logFile, text.slice(0, -1) + "\n" + '{"seq":2001,"at":1,"id":"ASC-1","ki'); // a torn last line
+  const { query } = fakeQuery();
+  const r = new SessionRunner({ logFile, query, tailBytes: 20_000, memoryLimit: 50 });
+  const tail = (await r.events(2000, 0)).map((e) => [e.seq, e.kind, e.id, "requestId" in e ? e.requestId : ""]);
+  assert.deepEqual(tail, [
+    [2001, "ask-resolved", "ASC-1", "new"],
+    [2002, "exited", "FILL-1", ""],
+    [2003, "exited", "ASC-1", ""],
+  ].sort((a, b) => (a[0] as number) - (b[0] as number)) as any);
+  assert.ok(!readFileSync(logFile, "utf8").includes('"kind":"ask-resolved","requestId":"old"'), "the old ask, beyond the tail, is taken as closed");
+  assert.equal(readFileSync(logFile, "utf8").split("\n").filter((l) => l.includes('"ask-resolved"')).length, 1);
+});
+
+test("a restarted runner finds seq in the newest rotated file when the active log is gone", async () => {
+  const { f, r, dir, logFile } = setup({ maxLogBytes: 300, keepLogs: 3 });
+  await r.start(opts({ prompt: undefined }));
+  for (let i = 1; i <= 10; i++) f.emit({ type: "assistant", n: i });
+  await until(r, (e) => e.kind === "sdk" && e.msg.n === 10);
+  await r.stop("ASC-1");
+  const last = Math.max(...readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l).seq));
+  // Rotate by hand, as if the runner crashed right after a rotation.
+  renameSync(logFile, join(dir, `events.${firstSeq(logFile)}.jsonl`));
+  const b = setup({ logFile, maxLogBytes: 300, keepLogs: 3 });
+  await b.r.start(opts({ id: "ASC-2", prompt: "hi" }));
+  const next = await until(b.r, (e) => e.id === "ASC-2");
+  assert.equal(next.seq, last + 1);
+  await b.r.stop("ASC-2");
 });
