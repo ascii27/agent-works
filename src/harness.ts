@@ -78,7 +78,7 @@ export const DEPLOY_UNREPORTED_ALERT = "Stopped without reporting the deploy (ha
 export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
 /** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
 export const NO_DEPLOY_SECTION = "Not deployed: this repo's CLAUDE.md has no Deploy section, so there is nothing to deploy. Verify from the PR or locally.";
-export const SESSION_DOWN_ALERT = "Claude session is not running (r to restart)";
+export const SESSION_DOWN_ALERT = "Claude session is not running (Restart on the board)";
 
 export interface AskQuestion {
   question: string;

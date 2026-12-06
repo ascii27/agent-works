@@ -95,7 +95,7 @@ test("classify: alerts and state changes become events; noise does not", () => {
   assert.match(perm!.detail[0], /Clean build: rm -rf build/);
 
   assert.equal(classify(busy, ticket({ alert: AGENT_STOPPED_ALERT, busy: 0 }), 1)?.kind, "waiting");
-  assert.equal(classify(busy, ticket({ alert: "Claude session is not running (r to restart)" }), 1)?.kind, "attention");
+  assert.equal(classify(busy, ticket({ alert: "Claude session is not running (Restart on the board)" }), 1)?.kind, "attention");
   assert.equal(classify(ticket({ state: "starting" }), ticket({ state: "failed", alert: "Start failed: boom" }), 1)?.kind, "failed");
 
   const review = classify(ticket({ state: "deploying" }), ticket({ state: "verifying", deploy_url: "https://vm/", pr_url: "https://gh/pr/1" }), 1);

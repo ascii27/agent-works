@@ -208,7 +208,12 @@ Run on the real VMs before retiring the Mac daemon. Results from 2026-12-05 are 
 
 ## Restart a session by hand
 
-To work in a ticket's session yourself: stop it on the board (Stop ends its turn), then on dev `cd <worktree> && claude --resume <session id>` (the ticket's `session_id` in control's `state.db`; accept the folder-trust prompt if this interactive `claude` asks). Restart on the board hands it back to the runner.
+To work in a ticket's session yourself (board Stop only ends a turn; the runner still holds the session, so don't resume over it):
+
+1. Find its session id and worktree on control: `ssh aw-control.exe.xyz 'curl -s 127.0.0.1:7878/state | jq ".tickets[] | select(.identifier==\"<ID>\") | {session_id, worktree}"'`.
+2. End the session in the runner on dev (the token is read from its file): `ssh aw-dev.exe.xyz 'curl -s -X POST -H "authorization: Bearer $(cat ~/.agent-works/runner-token)" 127.0.0.1:7880/sessions/<ID>/stop'`. Within about 5 s the board shows "Claude session is not running".
+3. On dev: `cd <worktree> && claude --resume <session id>` (accept the folder-trust prompt if it asks).
+4. When done, exit Claude and press Restart on the board to hand the session back to the runner. If the ticket shouldn't continue, Abandon it instead.
 
 ## Phase 1 results
 
