@@ -742,7 +742,7 @@ export class Harness {
   /** Follow-ups of stops still running (git over SSH, nudges, merges), so tests and shutdown can wait for them. */
   private followUps = new Set<Promise<void>>();
 
-  /** Resolves once every stop follow-up started so far has finished. */
+  /** For tests: resolves once every stop follow-up started so far has finished. */
   async settled(): Promise<void> {
     while (this.followUps.size) await Promise.all([...this.followUps]);
   }
@@ -753,15 +753,21 @@ export class Harness {
    * up the events of other tickets.
    */
   private onStop(id: string): void {
-    this.stopState(id);
+    const stop = this.stopState(id);
     const job = this.locks
-      .run(`stop:${id}`, () => this.afterStop(id))
+      .run(`stop:${id}`, () => this.afterStop(id, stop))
       .catch((e) => this.store.log(id, "stop-error", (e as Error).message))
       .finally(() => this.followUps.delete(job));
     this.followUps.add(job);
   }
 
-  private stopState(id: string) {
+  /** Each ticket's stops, counted, so a stop's follow-up can tell whether a later turn has begun since. */
+  private stops = new Map<string, number>();
+
+  /** Applies a stop's state changes; returns the stop's number. */
+  private stopState(id: string): number {
+    const stop = (this.stops.get(id) ?? 0) + 1;
+    this.stops.set(id, stop);
     const before = this.ticket(id);
     // Auto mode denied a call this turn: the agent stopped for want of it, so it becomes a permission prompt.
     const denied = before.denied ? (JSON.parse(before.denied) as { tool: string; input: Record<string, unknown>; reason: string | null }) : null;
@@ -776,14 +782,23 @@ export class Harness {
       ...(blocked ? { alert: blockedAlert(blocked.tool) } : {}),
     });
     if (t.state === "starting") t = this.set(id, { state: "working" });
+    return stop;
   }
 
-  private async afterStop(id: string) {
+  private async afterStop(id: string, stop: number) {
+    // The agent took up work again (a message, a new turn) or stopped again while this ran: what to tell it or flag
+    // is no longer this stop's to decide.
+    const resumed = () => this.stops.get(id) !== stop || !!this.ticket(id).busy;
     let t = this.ticket(id);
     await this.refreshTouched(t).catch(() => {});
     t = this.ticket(id);
 
-    if (t.state === "working" && !t.alert) {
+    if (resumed()) {
+      // Only the follow-ups that don't judge the stop: a push of new commits, and the merge queue.
+      if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
+        await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
+      }
+    } else if (t.state === "working" && !t.alert) {
       // Mid-ticket stops are usually an offer or a question the agent can settle itself; it is told once to decide
       // and carry on. Stopping again without doing anything in between is a real stop (ASC-109).
       if (!this.carryOn(id, t.state, CARRY_ON_WORKING)) this.set(id, { alert: AGENT_STOPPED_ALERT });
@@ -791,7 +806,7 @@ export class Harness {
       await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
       // Asked to deploy but stopped without reporting back (and no deploy request is still waiting to be delivered).
       t = this.ticket(id);
-      if (t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length && !this.carryOn(id, t.state, CARRY_ON_DEPLOYING)) {
+      if (!resumed() && t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length && !this.carryOn(id, t.state, CARRY_ON_DEPLOYING)) {
         this.set(id, { alert: DEPLOY_UNREPORTED_ALERT });
       }
     }

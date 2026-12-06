@@ -1166,6 +1166,32 @@ test("pump: a stop whose push hangs doesn't hold up other tickets' events", asyn
   assert.equal(pushes, 1);
 });
 
+test("a stop's follow-up decides nothing for a ticket that resumed meanwhile", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await stop("TF-1"); // carry-on #1, delivered
+  // The second stop's follow-up is slow (touched files over SSH); meanwhile the agent starts a new turn and works.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const realTouched = h.git.touchedFiles.bind(h.git);
+  (h.git as any).touchedFiles = async (...a: Parameters<typeof realTouched>) => (await gate, realTouched(...a));
+  await sdk("TF-1", { type: "result", subtype: "success", result: "" });
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  const nudgesBefore = sessF.sent.length + h.store.pendingNudges("TF-1").length;
+  release();
+  await h.settled();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null, "no AGENT_STOPPED_ALERT over a busy agent");
+  assert.equal(sessF.sent.length + h.store.pendingNudges("TF-1").length, nudgesBefore, "no stale carry-on");
+  assert.ok(!h.store.recentEvents(50).some((e) => e.kind === "carry-on" && e.detail === "working #2"));
+  // With nothing in between, a stop with no work since the carry-on is still flagged.
+  (h.git as any).touchedFiles = realTouched;
+  await stop("TF-1"); // worked since #1: carry-on #2
+  await stop("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
+});
+
 test("pump: the cursor is saved after each event", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
