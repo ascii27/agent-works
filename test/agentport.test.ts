@@ -2,10 +2,7 @@ import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer, request, type Server } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { agentHandler, agentCommands, replayRemoteSpool, AGENT_COMMANDS } from "../src/agentport.ts";
+import { agentHandler, agentCommands, AGENT_COMMANDS } from "../src/agentport.ts";
 import { boardHandler, fromThisMachine } from "../src/daemon.ts";
 import { buildBrief } from "../src/brief.ts";
 import { superviseTunnel } from "../src/tunnel.ts";
@@ -19,9 +16,6 @@ function fakeHarness(dev: object | null = { ssh: "aw-dev.exe.xyz", userHome: "/h
     cfg: { agentPort: 0, dev },
     host: localHost,
     store: { activeTickets: () => [{ identifier: "TF-1" }], getTicket: () => undefined, log() {} },
-    async onHook(ticket: string, event: string) {
-      calls.push(`hook ${ticket} ${event}`);
-    },
     async note(ticket: string, text: string) {
       calls.push(`note ${ticket} ${text}`);
       return { ok: true, message: "noted" };
@@ -130,7 +124,7 @@ test("keyless board routes: only this machine's own tools", () => {
   }
 });
 
-test("Mac mode: the board port still takes hooks from sessions started before the agent port", async () => {
+test("the board port no longer takes hooks (session events replace them)", async () => {
   for (const dev of [null, { ssh: "aw-dev.exe.xyz", userHome: "/home/exedev", node: "node" }]) {
     const { h, calls } = fakeHarness(dev);
     (h.cfg as any).publicHost = null;
@@ -139,28 +133,15 @@ test("Mac mode: the board port still takes hooks from sessions started before th
     const port = (server.address() as any).port;
     (h.cfg as any).port = port;
     try {
-      const hook = await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop", payload: {} });
-      await new Promise((r) => setTimeout(r, 10));
-      if (dev) {
-        // With a dev VM, hooks come only through the agent port.
-        assert.equal(hook.code, 404);
-        assert.deepEqual(calls, []);
-        continue;
-      }
-      assert.equal(hook.code, 200);
-      assert.deepEqual(calls, ["hook TF-1 Stop"]);
-      // Same checks as the agent port: no browser page (Origin), no rebound name, nothing forwarded.
-      assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop" }, { origin: `http://127.0.0.1:${port}` })).code, 403);
-      assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop" }, { host: `evil.example:${port}` })).code, 403);
-      assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop" }, { "x-forwarded-for": "203.0.113.9" })).code, 403);
-      assert.deepEqual(calls, ["hook TF-1 Stop"]);
+      assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop", payload: {} })).code, 404);
+      assert.deepEqual(calls, []);
     } finally {
       server.close();
     }
   }
 });
 
-test("agent port: only agent commands on an active ticket, and hooks", async () => {
+test("agent port: only agent commands on an active ticket", async () => {
   const { h, calls } = fakeHarness();
   const { server, port } = await listen(h);
   try {
@@ -171,7 +152,7 @@ test("agent port: only agent commands on an active ticket, and hooks", async () 
     }
     for (const [method, path] of [["GET", "/state"], ["GET", "/api/tickets"], ["GET", "/api/state"], ["POST", "/shutdown"], ["GET", "/"], ["GET", "/alerts"]]) {
       const r = await call(port, method, path, method === "POST" ? {} : undefined);
-      assert.equal(r.code, 403, `${method} ${path}`);
+      assert.equal(r.code, 404, `${method} ${path}`);
     }
 
     const ok = await call(port, "POST", "/cmd", { cmd: "note", ticket: "TF-1", args: ["hello", "there"], fromAgent: true });
@@ -181,16 +162,15 @@ test("agent port: only agent commands on an active ticket, and hooks", async () 
     assert.equal((await call(port, "POST", "/cmd", { cmd: "note", ticket: "XX-9", args: ["x"] })).code, 403);
     assert.equal((await call(port, "POST", "/cmd", { cmd: "note", args: ["x"] })).code, 403);
 
-    const hook = await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop", payload: {} });
-    assert.equal(hook.code, 200);
-    await new Promise((r) => setTimeout(r, 10));
+    // The agent port no longer serves /hook: session events replace Claude's hooks.
+    assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop", payload: {} })).code, 404);
 
     // Not from this machine's own tools: a rebound DNS name, or a browser page posting cross-site.
     assert.equal((await call(port, "POST", "/cmd", { cmd: "note", ticket: "TF-1", args: ["x"] }, { host: `evil.example:${port}` })).code, 403);
-    assert.equal((await call(port, "POST", "/hook", { ticket: "TF-1", event: "Stop" }, { origin: "https://evil.example" })).code, 403);
+    assert.equal((await call(port, "POST", "/cmd", { cmd: "note", ticket: "TF-1", args: ["x"] }, { origin: "https://evil.example" })).code, 403);
     assert.equal((await call(port, "POST", "/cmd", { cmd: "note", ticket: "TF-1", args: ["y"] }, { host: `localhost:${port}` })).code, 200);
 
-    assert.deepEqual(calls, ["note TF-1 hello there", "hook TF-1 Stop", "note TF-1 y"]);
+    assert.deepEqual(calls, ["note TF-1 hello there", "note TF-1 y"]);
   } finally {
     server.close();
   }
@@ -210,91 +190,6 @@ test("sameOrigin accepts the public host only when it is configured", () => {
   assert.equal(webUrl(7878, "k", null), "http://127.0.0.1:7878/?key=k");
 });
 
-test("replayRemoteSpool replays the agent machine's spool in order, once", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "spool-"));
-  const { h, calls } = fakeHarness();
-  (h as any).host = { ...localHost, paths: { ...localHost.paths, harnessHome: dir } };
-  mkdirSync(join(dir, "spool"));
-  const spool = join(dir, "spool", "events.jsonl");
-  const ev = (event: string) => JSON.stringify({ ticket: "TF-1", event, payload: {} }) + "\n";
-  writeFileSync(spool, ev("SessionStart") + "not json\n" + ev("Stop"));
-
-  await replayRemoteSpool(h as any);
-  assert.deepEqual(calls, ["hook TF-1 SessionStart", "hook TF-1 Stop"]);
-  assert.equal(existsSync(spool), false);
-  assert.equal(existsSync(spool + ".replaying"), false);
-
-  await replayRemoteSpool(h as any);
-  assert.equal(calls.length, 2);
-});
-
-function spoolSetup() {
-  const dir = mkdtempSync(join(tmpdir(), "spool-"));
-  const { h, calls } = fakeHarness();
-  (h as any).host = { ...localHost, paths: { ...localHost.paths, harnessHome: dir } };
-  mkdirSync(join(dir, "spool"));
-  const spool = join(dir, "spool", "events.jsonl");
-  const ev = (event: string) => JSON.stringify({ ticket: "TF-1", event, payload: {} }) + "\n";
-  return { h, calls, spool, ev };
-}
-
-test("replayRemoteSpool: a leftover .replaying goes first, then the current spool", async () => {
-  const { h, calls, spool, ev } = spoolSetup();
-  writeFileSync(spool + ".replaying", ev("A") + ev("B"));
-  writeFileSync(spool, ev("C"));
-  await replayRemoteSpool(h as any);
-  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B", "hook TF-1 C"]);
-  assert.equal(existsSync(spool), false);
-  assert.equal(existsSync(spool + ".replaying"), false);
-});
-
-test("replayRemoteSpool: a failed read keeps the file, and the next run replays it exactly once", async () => {
-  const { h, calls, spool, ev } = spoolSetup();
-  let fail = true;
-  const host = (h as any).host;
-  (h as any).host = {
-    ...host,
-    async readFile(p: string) {
-      if (fail) throw new Error("ssh dropped");
-      return localHost.readFile(p);
-    },
-  };
-  writeFileSync(spool, ev("A") + ev("B"));
-  await assert.rejects(replayRemoteSpool(h as any), /ssh dropped/);
-  assert.deepEqual(calls, []);
-  assert.equal(existsSync(spool + ".replaying"), true);
-
-  fail = false;
-  writeFileSync(spool, ev("C"));
-  await replayRemoteSpool(h as any);
-  await replayRemoteSpool(h as any);
-  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B", "hook TF-1 C"]);
-});
-
-test("replayRemoteSpool: a read that returns null keeps the file, and the next run replays it exactly once", async () => {
-  const { h, calls, spool, ev } = spoolSetup();
-  let fail = true;
-  const host = (h as any).host;
-  (h as any).host = { ...host, readFile: async (p: string) => (fail ? null : localHost.readFile(p)) };
-  writeFileSync(spool, ev("A") + ev("B"));
-  await assert.rejects(replayRemoteSpool(h as any), /could not read/);
-  assert.deepEqual(calls, []);
-  assert.equal(existsSync(spool + ".replaying"), true);
-
-  fail = false;
-  await replayRemoteSpool(h as any);
-  await replayRemoteSpool(h as any);
-  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B"]);
-  assert.equal(existsSync(spool + ".replaying"), false);
-});
-
-test("replayRemoteSpool: overlapping calls replay each event once", async () => {
-  const { h, calls, spool, ev } = spoolSetup();
-  writeFileSync(spool, ev("A") + ev("B"));
-  await Promise.all([replayRemoteSpool(h as any), replayRemoteSpool(h as any), replayRemoteSpool(h as any)]);
-  assert.deepEqual(calls, ["hook TF-1 A", "hook TF-1 B"]);
-});
-
 class FakeChild extends EventEmitter {
   killed = false;
   stderr = new EventEmitter();
@@ -305,7 +200,7 @@ class FakeChild extends EventEmitter {
   }
 }
 
-test("superviseTunnel restarts ssh after it exits and replays once the tunnel holds", async () => {
+test("superviseTunnel restarts ssh after it exits and calls onUp once the tunnel holds", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
     const spawned: { cmd: string; args: string[]; child: FakeChild }[] = [];
@@ -315,7 +210,7 @@ test("superviseTunnel restarts ssh after it exits and replays once the tunnel ho
       return child;
     }) as any;
     let ups = 0;
-    const t = superviseTunnel({ dest: "aw-dev.exe.xyz", agentPort: 7879, spawn, log: () => {}, onUp: async () => void ups++ });
+    const t = superviseTunnel({ dest: "aw-dev.exe.xyz", agentPort: 7879, runnerPort: 7880, spawn, log: () => {}, onUp: async () => void ups++ });
 
     assert.equal(spawned.length, 1);
     assert.equal(spawned[0].cmd, "ssh");
@@ -326,11 +221,13 @@ test("superviseTunnel restarts ssh after it exits and replays once the tunnel ho
       "-o", "ConnectTimeout=10",
       "-o", "BatchMode=yes",
       "-R", "127.0.0.1:7879:127.0.0.1:7879",
+      // the runner service on dev, reached from control on loopback only
+      "-L", "127.0.0.1:7880:127.0.0.1:7880",
       "aw-dev.exe.xyz",
     ]);
     assert.ok(!spawned[0].args.some((a) => /ControlMaster|ControlPath/.test(a)));
 
-    // Exits at once (forward refused): no replay, and a retry 5 s later.
+    // Exits at once (forward refused): no onUp, and a retry 5 s later.
     spawned[0].child.emit("exit", 255, null);
     mock.timers.tick(3000);
     assert.equal(ups, 0);
@@ -339,11 +236,11 @@ test("superviseTunnel restarts ssh after it exits and replays once the tunnel ho
     mock.timers.tick(1);
     assert.equal(spawned.length, 2);
 
-    // Still running 3 s after start: the tunnel is up, so replay the spool.
+    // Still running 3 s after start: the tunnel is up.
     mock.timers.tick(3000);
     assert.equal(ups, 1);
 
-    // Dropped later: restart, and replay again once it holds.
+    // Dropped later: restart, and onUp again once it holds.
     spawned[1].child.emit("exit", 255, null);
     mock.timers.tick(5000);
     assert.equal(spawned.length, 3);

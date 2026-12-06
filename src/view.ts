@@ -1,5 +1,5 @@
 import type { Ticket } from "./store.ts";
-import { AGENT_STOPPED_ALERT, SESSION_DOWN_ALERT, TRUST_PROMPT_ALERT, parseAsk, type Ask } from "./harness.ts";
+import { AGENT_STOPPED_ALERT, SESSION_DOWN_ALERT, parseAsk, type Ask } from "./harness.ts";
 
 /** Where a ticket stands on the production line in the web UI. */
 export type Stage = "building" | "deploying" | "review" | "shipping" | "done";
@@ -30,7 +30,10 @@ export interface TicketView {
   touched: string[];
   createdAt: number;
   updatedAt: number;
-  hasPane: boolean;
+  /** The ticket still has a Claude session (live or to be restarted). */
+  hasSession: boolean;
+  /** The agent is mid-turn: the board shows Stop. */
+  busy: boolean;
 }
 
 export const PROJECT_COLORS = ["#4fb3ff", "#c78bff", "#ffc21a", "#5fe0c0", "#ff8fa3", "#b6e35a", "#ff9f5a", "#9fb4ff"];
@@ -89,10 +92,6 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     face = "alert";
     status = "Session stopped";
     card = { kind: "trouble", message: "The Claude session for this ticket isn't running.", canRestart: true };
-  } else if (t.alert === TRUST_PROMPT_ALERT) {
-    face = "alert";
-    status = "Needs folder trust";
-    card = { kind: "trouble", message: "Claude is asking whether to trust this worktree folder. Accept it in the terminal.", canRestart: false };
   } else if (t.state === "failed") {
     face = "alert";
     status = "Failed to start";
@@ -174,6 +173,7 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     touched,
     createdAt: t.created_at,
     updatedAt: t.updated_at,
-    hasPane: !!t.pane_id,
+    hasSession: !["done", "abandoned", "failed"].includes(t.state),
+    busy: Boolean(t.busy),
   };
 }

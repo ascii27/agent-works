@@ -88,6 +88,8 @@ Verified against Claude Code 2.1.332:
 - **Files changed:** the ticket's touched files.
 - **Composer:** pastes a message into the pane.
 
+> **Superseded (ASC-122/123):** sessions now run through the Agent SDK, and the terminal (xterm.js, tmux keys, `/api/keys`, terminal fallbacks above) is gone. The Activity view replaces the Timeline and Terminal tabs; cards answer through the session runner.
+
 ### Out of scope for now
 
 - Eva integration.

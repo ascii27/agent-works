@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Set up the Agent Works "dev" VM (where the coding agents run). Run on dev as exedev. Idempotent.
-#   GIT_NAME="..." GIT_EMAIL="..." [AW_TRUST_REPOS="~/repo-a ~/repo-b"] bash dev-setup.sh
-# AW_TRUST_REPOS: the project repos (as in config.yaml's projects.*.repo). Claude asks to trust a worktree's
-# repository, not its folder, so each repo is pre-trusted here; re-run after cloning a new project.
+#   GIT_NAME="..." GIT_EMAIL="..." bash dev-setup.sh
 set -euo pipefail
 
 REPO_URL="${AW_REPO_URL:-https://github.com/ascii27/agent-works}"
@@ -49,7 +47,7 @@ done
 
 echo "== packages"
 need=()
-for p in tmux jq git; do command -v "$p" >/dev/null 2>&1 || need+=("$p"); done
+for p in jq git; do command -v "$p" >/dev/null 2>&1 || need+=("$p"); done
 if [ "${#need[@]}" -gt 0 ]; then
   sudo apt-get update -y
   sudo apt-get install -y "${need[@]}"
@@ -95,33 +93,41 @@ fi
 (cd "$AW_DIR" && npm ci)
 
 echo "== state directories"
-mkdir -p "$STATE"/{sessions,spool,worktrees,secrets}
+mkdir -p "$STATE"/{sessions,worktrees,secrets}
 chmod 700 "$STATE" "$STATE/secrets"
 mkdir -p "$WORKTREE_ROOT"
 
-echo "== claude onboarding and folder trust"
+echo "== claude onboarding (for resuming a session by hand; agent sessions run through the Agent SDK)"
 CJ="$HOME/.claude.json"
 [ -s "$CJ" ] || echo '{}' > "$CJ"
 tmp="$(mktemp)"
-# Each repo: "~/x" or "/abs/path", made absolute; a missing one is skipped with a note.
-repos_json="[]"
-for r in ${AW_TRUST_REPOS:-}; do
-  case "$r" in "~/"*) r="$HOME/${r#\~/}";; esac
-  if [ -d "$r/.git" ]; then repos_json="$(jq -c --arg r "$r" '. + [$r]' <<<"$repos_json")"; else echo "NOTE: $r is not a git repo yet; not trusted"; fi
-done
-jq --arg root "$WORKTREE_ROOT" --argjson repos "$repos_json" '
-  .hasCompletedOnboarding = true
-  | .theme = "dark"
-  | .projects = (.projects // {})
-  | .projects[$root] = ((.projects[$root] // {}) + {hasTrustDialogAccepted: true})
-  | reduce $repos[] as $r (.; .projects[$r] = ((.projects[$r] // {}) + {hasTrustDialogAccepted: true}))
-' "$CJ" > "$tmp"
+jq '.hasCompletedOnboarding = true | .theme = "dark"' "$CJ" > "$tmp"
 chmod 600 "$tmp"
 mv "$tmp" "$CJ"
 
 echo "== git identity"
 git config --global user.name "$GIT_NAME"
 git config --global user.email "$GIT_EMAIL"
+
+echo "== runner service (systemd user unit)"
+# Control's config (dev.runnerPort) is the source of truth for the port; keep AW_RUNNER_PORT equal to it.
+RUNNER_PORT="${AW_RUNNER_PORT:-7880}"
+case "$RUNNER_PORT" in ''|*[!0-9]*) echo "AW_RUNNER_PORT must be a port number" >&2; exit 1;; esac
+mkdir -p "$HOME/.config/systemd/user"
+NODE="$(readlink -f "$(command -v node)")"
+sed -e "s|@NODEDIR@|$(dirname "$NODE")|g" -e "s|@NODE@|$NODE|g" -e "s|@PORT@|$RUNNER_PORT|g" \
+  "$AW_DIR/deploy/vm/agent-works-runner.service" > "$HOME/.config/systemd/user/agent-works-runner.service"
+chmod 644 "$HOME/.config/systemd/user/agent-works-runner.service"
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable agent-works-runner.service
+if [ ! -f "$STATE/runner-token" ] || [ -n "$(find "$STATE/runner-token" -perm /077 2>/dev/null)" ]; then
+  echo "NOTE: $STATE/runner-token is missing or not mode 0600; the runner will not start until it is in place (docs/cloud-runbook.md step 5)."
+  echo "      Then: systemctl --user restart agent-works-runner"
+else
+  systemctl --user restart agent-works-runner.service
+  echo "runner restarted on 127.0.0.1:$RUNNER_PORT"
+fi
 
 if [ ! -s "$STATE/claude-oauth-token" ]; then
   echo "NOTE: $STATE/claude-oauth-token is missing; copy it from the Mac (see docs/cloud-runbook.md step 5)"

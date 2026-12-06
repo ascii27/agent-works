@@ -50,17 +50,14 @@ export interface HarnessConfig {
   pollIntervalSec: number;
   maxConcurrentAgents: number;
   maxLiveSessions: number;
-  /** Seconds a pane must be quiet before the harness types a nudge into it. */
-  nudgeQuietSec: number;
   worktreeRoot: string;
-  tmuxSession: string;
   claude: { permissionMode: string; extraArgs: string[] };
   linearStates: LinearStateNames;
   ciTimeoutMin: number;
   slack: SlackConfig;
   /** Remote dev VM the agents run on; null = agents run locally. */
-  dev: { ssh: string; userHome: string; node: string } | null;
-  /** Port of the agent-facing listener (hooks and agent commands). Default port + 1. */
+  dev: { ssh: string; userHome: string; node: string; runnerPort: number } | null;
+  /** Port of the agent-facing listener (agent commands). Default port + 1. */
   agentPort: number;
   /** Extra Host the board accepts (e.g. "aw-control.exe.xyz"); null = loopback only. */
   publicHost: string | null;
@@ -70,7 +67,7 @@ export interface HarnessConfig {
 type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] };
 /** Shape of config.yaml: `projects` maps Linear project name → { repo, baseBranch? }. */
 export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "publicHost">> & {
-  dev?: { ssh?: string; userHome?: string; node?: string } | null;
+  dev?: { ssh?: string; userHome?: string; node?: string; runnerPort?: number } | null;
   publicHost?: string | null;
   projects: Record<string, { repo: string; baseBranch?: string; github?: string }>;
 };
@@ -96,7 +93,11 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     const ssh = user.dev.ssh?.trim();
     const userHome = user.dev.userHome?.trim();
     if (!ssh || !userHome) throw new Error("harness config: dev needs ssh and userHome");
-    dev = { ssh, userHome, node: user.dev.node?.trim() || "node" };
+    const runnerPort = user.dev.runnerPort ?? 7880;
+    if (!Number.isInteger(runnerPort) || runnerPort < 1 || runnerPort > 65535) {
+      throw new Error("harness config: dev.runnerPort must be an integer port (1-65535)");
+    }
+    dev = { ssh, userHome, node: user.dev.node?.trim() || "node", runnerPort };
   }
   const home = dev ? dev.userHome : null;
   const port = user.port ?? 7878;
@@ -108,13 +109,11 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     pollIntervalSec: user.pollIntervalSec ?? 30,
     maxConcurrentAgents: user.maxConcurrentAgents ?? 3,
     maxLiveSessions: user.maxLiveSessions ?? 8,
-    nudgeQuietSec: user.nudgeQuietSec ?? 15,
     worktreeRoot: user.worktreeRoot
       ? expandPath(user.worktreeRoot, home)
       : dev
         ? `${dev.userHome.replace(/\/$/, "")}/.agent-works/worktrees`
         : resolve(join(HARNESS_HOME, "worktrees")),
-    tmuxSession: user.tmuxSession ?? "harness",
     claude: {
       permissionMode: user.claude?.permissionMode ?? "auto",
       extraArgs: (user.claude?.extraArgs as string[] | undefined) ?? [],

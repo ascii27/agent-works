@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { normalizeConfig, type HarnessConfig } from "../src/config.ts";
 import { Store } from "../src/store.ts";
-import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT, NO_DEPLOY_SECTION } from "../src/harness.ts";
+import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT, NO_DEPLOY_SECTION, SESSION_DOWN_ALERT } from "../src/harness.ts";
+import { kickoffPrompt } from "../src/brief.ts";
 import { runCommand } from "../src/daemon.ts";
 import { hasDeploySection } from "../src/deploy.ts";
 import { viewTicket } from "../src/view.ts";
@@ -14,7 +15,7 @@ import { parseTranscript, lastAssistantText, type TimelineEvent } from "../src/t
 import { webState, sameOrigin, readSettings, saveSettings, savedMessage } from "../src/web.ts";
 import { readForm } from "../src/settings.ts";
 import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
-import type { Tmux } from "../src/tmux.ts";
+import type { PermissionAnswer, SessionEvent, SessionStatus, Sessions, StartOpts } from "../src/sessions.ts";
 import { gh as realGh, parseSlug, type ChecksResult } from "../src/gh.ts";
 import { localHost, type Host } from "../src/host.ts";
 
@@ -44,59 +45,68 @@ class FakeLinear implements LinearApi {
   }
 }
 
-class FakeTmux implements Tmux {
-  panes = new Map<string, { name: string; cwd: string; command: string }>();
-  pasted: { name: string; text: string }[] = [];
-  screenText = "";
-  keys: { name: string; keys: string[] }[] = [];
-  typed: { name: string; text: string }[] = [];
-  gridded: string[] = [];
-  private next = 1;
-  get windows() {
-    return new Map([...this.panes.values()].map((p) => [p.name, p]));
+/** Records what the harness asks of the session runner; list() is settable. */
+class FakeSessions implements Sessions {
+  started: StartOpts[] = [];
+  sent: { id: string; text: string }[] = [];
+  answered: { id: string; requestId: string; answer: PermissionAnswer }[] = [];
+  interrupted: string[] = [];
+  stopped: string[] = [];
+  status = new Map<string, SessionStatus>();
+  /** When set, list() throws it (the runner is out of reach). */
+  listError: Error | null = null;
+  isLive(id: string) {
+    const s = this.status.get(id);
+    return s !== undefined && s !== "exited";
   }
-  async hasSession() {
-    return true;
+  async start(o: StartOpts) {
+    this.started.push(o);
+    this.status.set(o.id, "running");
   }
-  async windowExists() {
-    return false;
+  async send(id: string, text: string) {
+    if (!this.isLive(id)) throw new Error(`no live session for ${id}`);
+    this.sent.push({ id, text });
   }
-  async killWindow() {}
-  async newAgentPane(o: { name: string; cwd: string; command: string }) {
-    const id = `%${this.next++}`;
-    this.panes.set(id, o);
-    return id;
+  /** What answer() does: true/false like the runner (false = no such pending ask), or an error to throw (runner out of reach). */
+  answerResult: boolean | Error = true;
+  /** Runs while answer() is in flight, before it returns (e.g. a newer ask arriving through the pump). */
+  duringAnswer: (() => Promise<void>) | null = null;
+  async answer(id: string, requestId: string, answer: PermissionAnswer) {
+    if (this.answerResult instanceof Error) throw this.answerResult;
+    if (this.duringAnswer) await this.duringAnswer();
+    this.answered.push({ id, requestId, answer });
+    return this.answerResult;
   }
-  async paneStatus(pane: string) {
-    return this.panes.has(pane) ? ("alive" as const) : ("missing" as const);
+  async interrupt(id: string) {
+    this.interrupted.push(id);
   }
-  async activity() {
-    return 0;
+  async stop(id: string) {
+    this.stopped.push(id);
+    // Like the runner: stopping a live session logs its exit.
+    if (this.isLive(id)) this.emit(id, { kind: "exited" });
+    if (this.status.has(id)) this.status.set(id, "exited");
   }
-  async paste(pane: string, text: string) {
-    this.pasted.push({ name: this.panes.get(pane)!.name, text });
+  async list() {
+    if (this.listError) throw this.listError;
+    return Object.fromEntries(this.status);
   }
-  async capture() {
-    return this.screenText;
+  /** The runner's event log; events() serves it like the runner (seq > after), waiting briefly when there's nothing new. */
+  log: SessionEvent[] = [];
+  eventCalls: { after: number; waitMs: number }[] = [];
+  /** When set, events() throws it. */
+  eventsError: Error | null = null;
+  async events(after: number, waitMs: number): Promise<SessionEvent[]> {
+    this.eventCalls.push({ after, waitMs });
+    if (this.eventsError) throw this.eventsError;
+    const out = this.log.filter((e) => e.seq > after);
+    if (!out.length && waitMs > 0) await new Promise((r) => setTimeout(r, 2));
+    return out;
   }
-  async sendKeys(pane: string, keys: string[]) {
-    this.keys.push({ name: this.panes.get(pane)!.name, keys });
-  }
-  async sendText(pane: string, text: string) {
-    this.typed.push({ name: this.panes.get(pane)!.name, text });
-  }
-  async screen() {
-    return { text: this.screenText, cursorX: 0, cursorY: 0, width: 80, height: 24 };
-  }
-  async killPane(pane: string) {
-    this.panes.delete(pane);
-  }
-  async focus() {}
-  async grid(_s: string, panes: { pane: string; name: string }[]) {
-    this.gridded = panes.map((p) => p.name);
-  }
-  async ungrid() {
-    this.gridded = [];
+  /** Appends an event to the runner's log, numbered like the runner does. */
+  emit(id: string, body: Record<string, unknown>): SessionEvent {
+    const e = { seq: (this.log.at(-1)?.seq ?? 0) + 1, at: Date.now(), id, ...body } as SessionEvent;
+    this.log.push(e);
+    return e;
   }
 }
 
@@ -105,7 +115,7 @@ let remote: string;
 let repo: string;
 let cfg: HarnessConfig;
 let linear: FakeLinear;
-let tmuxF: FakeTmux;
+let sessF: FakeSessions;
 let h: Harness;
 let checks: ChecksResult;
 let merged: number[];
@@ -189,7 +199,8 @@ beforeEach(() => {
     projects: { "Tenant Fit": { repo, github: "o/tf" } },
   });
   linear = new FakeLinear();
-  tmuxF = new FakeTmux();
+  sessF = new FakeSessions();
+  fedUpTo = 0;
   checks = { status: "pass" };
   merged = [];
   ghSlugs = [];
@@ -239,7 +250,7 @@ beforeEach(() => {
   const store = new Store(":memory:");
   h = new Harness(cfg, store, {
     linear,
-    tmux: tmuxF,
+    sessions: sessF,
     gh: fakeGh,
     host: hostF,
     home: join(root, "home"),
@@ -269,6 +280,44 @@ test("ready fails when origin is not a GitHub remote and no github is configured
 
 const settle = () => new Promise((r) => setTimeout(r, 50));
 
+// Runner events, fed straight to the harness (the daemon's pump does this; see the pump tests).
+let fedUpTo = 0;
+const feed = (id: string, body: Record<string, unknown>) => {
+  const e = sessF.emit(id, body);
+  fedUpTo = e.seq;
+  return h.onSessionEvent(e);
+};
+const sdk = (id: string, msg: Record<string, unknown>) => feed(id, { kind: "sdk", msg });
+/** A turn starts: the SDK's init message, ahead of everything else in the turn. */
+const turnStart = (id: string) => sdk(id, { type: "system", subtype: "init", session_id: "s" });
+let toolN = 0;
+const toolUse = (id: string, name: string, input: Record<string, unknown>, tu = `tu${++toolN}`) =>
+  sdk(id, { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: tu, name, input }] } });
+/** The agent did some work: a tool call in an assistant message. */
+const toolWork = (id: string) => toolUse(id, "Bash", { command: "ls" });
+/** The turn ended: the SDK's result message. Waits for the stop's background follow-ups too. */
+const stop = async (id: string) => {
+  await sdk(id, { type: "result", subtype: "success", result: "" });
+  await h.settled();
+};
+/** Auto mode refused a Bash call: the tool_use, then the SDK's permission_denied for it. */
+async function deny(id: string, command: string, reason?: string) {
+  const tu = `tu${++toolN}`;
+  await toolUse(id, "Bash", { command }, tu);
+  await sdk(id, { type: "system", subtype: "permission_denied", tool_name: "Bash", tool_use_id: tu, message: "Permission denied", ...(reason ? { decision_reason: reason } : {}) });
+}
+/** The runner asks for permission (canUseTool); returns the ask's requestId. */
+async function ask(id: string, tool: string, input: Record<string, unknown>): Promise<string> {
+  const requestId = `req-${sessF.log.length + 1}`;
+  await feed(id, { kind: "ask", requestId, tool, input });
+  return requestId;
+}
+const resolved = (id: string, requestId: string) => feed(id, { kind: "ask-resolved", requestId });
+/** Hands the harness the runner events it hasn't been fed yet (e.g. the `exited` that stop logs), as the pump would. */
+async function deliverLogged() {
+  for (const e of sessF.log.filter((x) => x.seq > fedUpTo)) await h.onSessionEvent(e);
+}
+
 test("picks up Todo tickets, creates worktree + session, respects concurrency", async () => {
   linear.issues.push(issue(1, "one"), issue(2, "two"), issue(3, "three"));
   await h.pollOnce();
@@ -278,10 +327,10 @@ test("picks up Todo tickets, creates worktree + session, respects concurrency", 
   assert.equal(t.state, "working");
   assert.ok(existsSync(join(t.worktree, "README.md")));
   assert.equal(sh(t.worktree, "rev-parse", "--abbrev-ref", "HEAD"), "tf-1-branch");
-  assert.ok(tmuxF.windows.has("TF-1"));
+  assert.ok(sessF.isLive("TF-1"));
+  assert.equal(t.pane_id, null, "no tmux pane ids any more");
   const dir = h.sessionDir("TF-1");
   const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
-  assert.ok(settings.hooks.Stop[0].hooks[0].command.includes("HARNESS_TICKET=TF-1"));
   // The repo's documented deploy command is pre-approved, so auto mode never stops the deploy (ASC-109).
   assert.ok(settings.permissions.allow.includes("Bash(./scripts/sandbox-deploy.sh:*)"), JSON.stringify(settings.permissions));
   assert.ok(settings.permissions.allow.includes("Bash(harness ready:*)"));
@@ -289,11 +338,44 @@ test("picks up Todo tickets, creates worktree + session, respects concurrency", 
   const brief = readFileSync(join(dir, "brief.md"), "utf8");
   assert.match(brief, /Michael is needed only at ship/);
   assert.match(brief, /Decide, don't ask/);
-  assert.doesNotMatch(readFileSync(join(dir, "kickoff.txt"), "utf8"), /Ask me here if anything is unclear/);
-  assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /You are running inside Agent Works/);
-  assert.match(readFileSync(join(dir, "brief.md"), "utf8"), /TF-1 — one/);
-  assert.match(readFileSync(join(dir, "launch.sh"), "utf8"), /--session-id/);
+  assert.doesNotMatch(sessF.started[0].prompt!, /Ask me here if anything is unclear/);
+  assert.match(brief, /You are running inside Agent Works/);
+  assert.match(brief, /TF-1 — one/);
   assert.ok(linear.states.some((s) => s.id === "uuid-1" && s.key === "inProgress"));
+});
+
+test("start launches a session with the brief, kickoff and config", async () => {
+  cfg.claude.extraArgs = ["--model", "opus"];
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const t = h.store.getTicket("TF-1")!;
+  const dir = h.sessionDir("TF-1");
+  assert.equal(sessF.started.length, 1);
+  const s = sessF.started[0];
+  assert.equal(s.id, "TF-1");
+  assert.equal(s.sessionId, t.session_id);
+  assert.equal(s.resume, false);
+  assert.equal(s.cwd, t.worktree);
+  assert.equal(s.prompt, kickoffPrompt("TF-1"));
+  assert.equal(s.appendSystemPrompt, readFileSync(join(dir, "brief.md"), "utf8"));
+  assert.equal(s.model, "opus");
+  assert.equal(s.permissionMode, cfg.claude.permissionMode);
+  assert.equal(s.settingsPath, join(dir, "settings.json"));
+  assert.equal(s.env.HARNESS_TICKET, "TF-1");
+  assert.equal(s.env.HARNESS_PORT, String(cfg.agentPort));
+  const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+  assert.deepEqual(Object.keys(settings), ["permissions"], "no hooks: the runner reports what the session does");
+  assert.equal(h.store.recentEvents(50).filter((e) => e.kind === "config").length, 0, "--model is understood, nothing ignored");
+});
+
+test("claude.extraArgs: --model=X is used, other flags are dropped with one log", async () => {
+  cfg.claude.extraArgs = ["--verbose", "--model=sonnet", "--foo", "bar"];
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  assert.deepEqual(sessF.started.map((s) => s.model), ["sonnet", "sonnet"]);
+  const logs = h.store.recentEvents(50).filter((e) => e.kind === "config");
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].detail, "claude.extraArgs ignored: --verbose --foo bar");
 });
 
 test("session files land on the agent host", async () => {
@@ -301,38 +383,93 @@ test("session files land on the agent host", async () => {
   await h.pollOnce();
   const dir = join(root, "devhome", "sessions", "TF-1");
   assert.equal(h.sessionDir("TF-1"), dir);
-  const launch = readFileSync(join(dir, "launch.sh"), "utf8");
-  assert.match(launch, /--permission-mode auto/);
-  // Mac mode keeps Michael's own login, even if the token file exists here.
-  assert.doesNotMatch(launch, /CLAUDE_CODE_OAUTH_TOKEN/);
-  assert.ok(launch.includes(`export PATH='${localHost.paths.agentWorks}/bin':"$PATH"`), launch);
-  assert.ok(hostWrites.includes(join(dir, "launch.sh")) && hostWrites.includes(join(dir, "settings.json")), hostWrites.join("\n"));
-  const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
-  for (const ev of ["Stop", "PreToolUse", "PermissionDenied"]) {
-    const cmd: string = settings.hooks[ev][0].hooks[0].command;
-    assert.ok(cmd.includes(`HARNESS_PORT=${cfg.agentPort} `), cmd);
-    assert.ok(cmd.includes(`${localHost.paths.agentWorks}/bin/harness-hook.mjs`), cmd);
-  }
-  const pane = [...tmuxF.panes.values()][0] as any;
-  assert.equal(pane.env.HARNESS_PORT, String(cfg.agentPort));
-  assert.ok(pane.env.PATH.startsWith(`${localHost.paths.agentWorks}/bin:`));
+  assert.ok(hostWrites.includes(join(dir, "brief.md")) && hostWrites.includes(join(dir, "settings.json")), hostWrites.join("\n"));
+  const s = sessF.started[0];
+  assert.equal(s.permissionMode, "auto");
+  // Mac mode keeps Michael's own login: no token is ever passed to the session.
+  assert.equal(s.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(s.env.HARNESS_PORT, String(cfg.agentPort));
+  assert.equal(s.env.PATH, `${localHost.paths.agentWorks}/bin:${process.env.PATH ?? ""}`);
 });
 
-test("on the dev VM, launch.sh signs Claude in with the copied token", async () => {
-  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node" };
+test("on the dev VM, the session gets the harness CLI on a fixed PATH and no token from control", async () => {
+  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node", runnerPort: 7880 };
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  const launch = readFileSync(join(root, "devhome", "sessions", "TF-1", "launch.sh"), "utf8");
-  assert.match(launch, /export CLAUDE_CODE_OAUTH_TOKEN="\$\(cat ~\/\.agent-works\/claude-oauth-token\)"/);
-  assert.match(launch, /^if \[ -f ~\/\.agent-works\/claude-oauth-token \]; then$/m);
-  // tmux doesn't expand $PATH, so the harness CLI goes on PATH in launch.sh only.
-  assert.equal(([...tmuxF.panes.values()][0] as any).env.PATH, undefined);
+  const s = sessF.started[0];
+  assert.equal(s.env.PATH, `${localHost.paths.agentWorks}/bin:/usr/local/bin:/usr/bin:/bin`);
+  assert.equal(s.env.CLAUDE_CODE_OAUTH_TOKEN, undefined, "the dev runner reads its own token file");
+  assert.equal(s.env.HARNESS_TICKET, "TF-1");
+});
+
+test("restart resumes the same session id without a prompt", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const t = h.store.getTicket("TF-1")!;
+  const file = join(h.sessionDir("TF-1"), "settings.json");
+  writeFileSync(file, JSON.stringify({ hooks: {} }));
+  h.store.updateTicket("TF-1", { state: "paused", alert: "x" });
+  const r = await h.restart("TF-1");
+  assert.equal(r.ok, true, r.message);
+  assert.equal(sessF.started.length, 2);
+  const s = sessF.started[1];
+  assert.equal(s.resume, true);
+  assert.equal(s.sessionId, t.session_id);
+  assert.equal(s.prompt, undefined);
+  assert.equal(s.appendSystemPrompt, sessF.started[0].appendSystemPrompt, "the brief stays in the system prompt");
+  // Settings are rewritten on resume, permissions only.
+  const settings = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(Object.keys(settings), ["permissions"]);
+  assert.ok(settings.permissions.allow.includes("Bash(harness ready:*)"));
+  const after = h.store.getTicket("TF-1")!;
+  assert.equal(after.state, "working");
+  assert.equal(after.alert, null);
+});
+
+test("restart of a failed start stops its session and forgets the ticket", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.updateTicket("TF-1", { state: "failed" });
+  await h.restart("TF-1");
+  assert.deepEqual(sessF.stopped, ["TF-1"]);
+  assert.equal(h.store.getTicket("TF-1"), undefined);
+});
+
+test("tick alerts SESSION_DOWN_ALERT once when the runner no longer lists the session", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  await h.tick();
+  for (const id of ["TF-1", "TF-2"]) assert.equal(h.store.getTicket(id)!.alert, null, id);
+  sessF.status.set("TF-1", "exited");
+  await h.tick();
+  assert.equal(h.store.getTicket("TF-1")!.alert, SESSION_DOWN_ALERT);
+  assert.equal(h.store.getTicket("TF-2")!.alert, null);
+  const alerts = () => h.store.recentEvents(100).length;
+  const n = alerts();
+  await h.tick();
+  assert.equal(alerts(), n, "once: nothing new on the next tick");
+  // A restarted runner lists nothing: every live ticket, once each.
+  sessF.status.clear();
+  await h.tick();
+  await h.tick();
+  for (const id of ["TF-1", "TF-2"]) assert.equal(h.store.getTicket(id)!.alert, SESSION_DOWN_ALERT, id);
+  assert.equal(h.store.getTicket("TF-2")!.busy, 0);
+});
+
+test("tick lists sessions once per tick, not per ticket", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  let calls = 0;
+  const real = sessF.list.bind(sessF);
+  sessF.list = async () => (calls++, real());
+  await h.tick();
+  assert.equal(calls, 1);
 });
 
 test("on the dev VM, the base redeploy signs claude in from the token file, never with the token in argv", async () => {
   await h.releaseDeploy(repo);
   assert.match(deploys[0].cmd, /^claude -p /, "Mac mode keeps Michael's own login");
-  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node" };
+  cfg.dev = { ssh: "aw-dev", userHome: join(root, "devuser"), node: "node", runnerPort: 7880 };
   await h.releaseDeploy(repo);
   const cmd = deploys[1].cmd;
   assert.ok(
@@ -361,24 +498,22 @@ test("a base redeploy that ends DEPLOY FAILED is a failure, even with exit 0", a
   assert.ok(kinds.includes("deploy-main-failed") && !kinds.includes("deploy-main"), kinds.join());
 });
 
-test("an unreachable dev VM is one daemon-level log, not a session-down alert on every ticket", async () => {
+test("tick logs host-unreachable once when list() throws and changes no ticket", async () => {
   linear.issues.push(issue(1, "one"), issue(2, "two"));
   await h.pollOnce();
   h.store.updateTicket("TF-1", { busy: 1 });
-  const real = tmuxF.paneStatus.bind(tmuxF);
-  tmuxF.paneStatus = async () => {
-    throw new Error("aw-dev unreachable: Connection timed out");
-  };
+  sessF.listError = new Error("runner unreachable at http://127.0.0.1:7880: connect ECONNREFUSED");
   await h.tick();
   await h.tick();
   for (const id of ["TF-1", "TF-2"]) assert.equal(h.store.getTicket(id)!.alert, null, id);
   assert.equal(h.store.getTicket("TF-1")!.busy, 1);
   const down = h.store.recentEvents(50).filter((e) => e.kind === "host-unreachable");
   assert.equal(down.length, 1);
-  assert.match(down[0].detail ?? "", /unreachable/);
-  assert.equal(h.hostError, "aw-dev unreachable: Connection timed out");
+  assert.match(down[0].detail ?? "", /runner unreachable/);
+  assert.match(h.hostError ?? "", /runner unreachable/);
   // Back: logged once, and the ticks go on as before.
-  tmuxF.paneStatus = real;
+  sessF.listError = null;
+  await h.tick();
   await h.tick();
   assert.equal(h.hostError, null);
   assert.equal(h.store.recentEvents(50).filter((e) => e.kind === "host-reachable").length, 1);
@@ -409,20 +544,20 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
 
-  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await turnStart("TF-1");
   // A stop mid-work is first answered by the harness: decide and carry on (ASC-109).
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.alert, null);
-  assert.match(tmuxF.pasted.at(-1)!.text, /^\[harness\] You stopped before the work reached review\. Michael is needed only at ship/);
+  assert.match(sessF.sent.at(-1)!.text, /^\[harness\] You stopped before the work reached review\. Michael is needed only at ship/);
   // It did some work and stopped again: told once more.
-  await h.onHook("TF-1", "PostToolUse", {});
-  await h.onHook("TF-1", "Stop", {});
+  await toolWork("TF-1");
+  await stop("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.alert, null);
-  assert.equal(tmuxF.pasted.filter((p) => /You stopped before/.test(p.text)).length, 2);
+  assert.equal(sessF.sent.filter((p) => /You stopped before/.test(p.text)).length, 2);
   // Stopping again without doing anything is a real stop: flagged for Michael.
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
-  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await turnStart("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.alert, null);
 
   const wt = h.store.getTicket("TF-1")!.worktree;
@@ -434,7 +569,7 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
 
   sh(wt, "add", ".");
   sh(wt, "commit", "-qm", "work");
-  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await turnStart("TF-1");
   r = await h.ready("TF-1");
   assert.equal(r.ok, true, r.message);
   // The agent called ready itself, so the deploy instructions come back in the reply.
@@ -449,17 +584,17 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.equal(h.store.leaseHolder(repo), "TF-1");
   assert.equal(deploys.length, 0, "the harness runs no deploy itself");
   assert.ok(!linear.states.some((s) => s.key === "inReview"), "In Review waits for the deploy");
-  assert.match(readFileSync(join(root, "devhome", "sessions/TF-1/launch.sh"), "utf8"), /--permission-mode auto/);
+  assert.equal(sessF.started[0].permissionMode, "auto");
   assert.match(readFileSync(join(root, "devhome", "sessions/TF-1/brief.md"), "utf8"), /CLAUDE\.md has deploy instructions/);
   assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
 
   // Stopping without reporting the deploy: told to deploy (no asking first); stopping again is flagged.
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.alert, null);
-  assert.match(tmuxF.pasted.at(-1)!.text, /^\[harness\] You stopped without reporting the deploy\. Deploy now/);
-  await h.onHook("TF-1", "Stop", {});
+  assert.match(sessF.sent.at(-1)!.text, /^\[harness\] You stopped without reporting the deploy\. Deploy now/);
+  await stop("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.alert, DEPLOY_UNREPORTED_ALERT);
-  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await turnStart("TF-1");
 
   assert.equal((await h.deployed("TF-1", "not a url")).ok, false);
   r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/");
@@ -477,37 +612,37 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   assert.equal(t.last_deployed_sha, sh(wt, "rev-parse", "HEAD"));
   assert.ok(linear.states.some((s) => s.key === "inReview"));
   assert.ok(linear.comments_.some((c) => /Deployed .* https:\/\/tf-vm\.exe\.xyz\//.test(c.body)));
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.alert, null);
 
   // Feedback round: agent commits again, Stop → auto push + the agent is asked to redeploy, no alert.
-  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await turnStart("TF-1");
   writeFileSync(join(wt, "web/app.ts"), "y");
   sh(wt, "commit", "-qam", "feedback");
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   await settle();
   t = h.store.getTicket("TF-1")!;
   assert.equal(t.alert, null);
   assert.equal(t.state, "deploying");
   assert.equal(sh(remote, "rev-parse", "tf-1-branch"), sh(wt, "rev-parse", "HEAD"));
-  const told = [...h.store.pendingNudges("TF-1").map((n) => n.text), ...tmuxF.pasted.map((p) => p.text)].join("\n");
+  const told = [...h.store.pendingNudges("TF-1").map((n) => n.text), ...sessF.sent.map((p) => p.text)].join("\n");
   assert.match(told, /\[harness\] You now hold this repo's deploy slot\. Deploy stage for branch `tf-1-branch`/);
   r = await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
   assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
 
   // Ship (agent busy during the call, then Stop triggers merge).
-  await h.onHook("TF-1", "UserPromptSubmit", {});
+  await turnStart("TF-1");
   r = await h.ship("TF-1");
   assert.equal(r.ok, true);
   assert.equal(h.store.getTicket("TF-1")!.state, "merge_queued");
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   await settle();
   await h.processMergeQueue(repo);
   t = h.store.getTicket("TF-1")!;
   assert.equal(t.state, "done", t.note ?? "");
   assert.deepEqual(merged, [101]);
   assert.ok(ghSlugs.length >= 4 && ghSlugs.every((g) => g === "o/tf"), ghSlugs.join());
-  assert.ok(!tmuxF.windows.has("TF-1"));
+  assert.ok(sessF.stopped.includes("TF-1") && !sessF.isLive("TF-1"), "the finished session is stopped");
   assert.ok(!existsSync(t.worktree));
   assert.equal(h.store.leaseHolder(repo), null);
   // No agent is left after the merge, so a headless claude redeploys main from a scratch worktree.
@@ -536,14 +671,14 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
   assert.equal((await h.deployed("TF-2", "https://x/ healthz ok, tree matches")).ok, false, "only the slot holder can report a deploy");
 
   await h.ship("TF-1");
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   await h.processMergeQueue(repo);
   await settle();
   assert.equal(h.store.getTicket("TF-1")!.state, "done");
   assert.equal(h.store.leaseHolder(repo), "TF-2");
   assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
   assert.equal(deploys.length, 0, "slot went to TF-2, so main isn't redeployed");
-  const all = [...tmuxF.pasted.filter((p) => p.name === "TF-2").map((p) => p.text), ...h.store.pendingNudges("TF-2").map((n) => n.text)];
+  const all = [...sessF.sent.filter((p) => p.id === "TF-2").map((p) => p.text), ...h.store.pendingNudges("TF-2").map((n) => n.text)];
   assert.ok(all.some((t) => /TF-1 .*merged/.test(t)), JSON.stringify(all));
   assert.ok(all.some((t) => /deploy slot\. Deploy stage for branch `tf-2-branch`/.test(t)), JSON.stringify(all));
 
@@ -560,7 +695,7 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
   assert.equal(t2.state, "verifying");
   assert.equal(t2.alert, null);
 
-  // `harness deploy` from inside the agent's pane answers with the instructions directly.
+  // `harness deploy` from inside the agent's session answers with the instructions directly.
   const r = await runCommand(h, "deploy", "TF-2", [], true);
   assert.match(r.message, /Deploy stage for branch `tf-2-branch`/);
   assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
@@ -571,17 +706,17 @@ test("overlapping files nudge both agents once", async () => {
   await h.pollOnce();
   // Agents that already used up their carry-on (stopped twice while working) are alerted, so nudges stay queued.
   for (const id of ["TF-1", "TF-2"]) {
-    await h.onHook(id, "Stop", {});
-    await h.onHook(id, "Stop", {});
+    await stop(id);
+    await stop(id);
   }
   agentCommit("TF-1", "shared.ts", "a");
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   agentCommit("TF-2", "shared.ts", "b");
-  await h.onHook("TF-2", "Stop", {});
+  await stop("TF-2");
   assert.equal(h.store.pendingNudges("TF-1").length, 1);
   assert.equal(h.store.pendingNudges("TF-2").length, 1);
   assert.match(h.store.pendingNudges("TF-2")[0].text, /shared\.ts/);
-  await h.onHook("TF-2", "Stop", {});
+  await stop("TF-2");
   assert.equal(h.store.pendingNudges("TF-2").length, 1, "not re-nudged for the same overlap");
   assert.equal(await h.deliverNudges("TF-2", true), true);
   assert.equal(h.store.pendingNudges("TF-2").length, 0);
@@ -596,12 +731,12 @@ test("CI failure returns ticket to verifying and nudges the agent", async () => 
   assert.equal(h.store.getTicket("TF-1")!.state, "verifying");
   checks = { status: "fail", summary: "- test: link" };
   await h.ship("TF-1");
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   await h.processMergeQueue(repo);
   const t = h.store.getTicket("TF-1")!;
   assert.equal(t.state, "verifying");
   assert.equal(t.note, "CI failed");
-  assert.ok(tmuxF.pasted.some((p) => /CI failed/.test(p.text)) || h.store.pendingNudges("TF-1").some((n) => /CI failed/.test(n.text)));
+  assert.ok(sessF.sent.some((p) => /CI failed/.test(p.text)) || h.store.pendingNudges("TF-1").some((n) => /CI failed/.test(n.text)));
   assert.deepEqual(merged, []);
 });
 
@@ -612,17 +747,6 @@ test("canceled in Linear pauses the ticket", async () => {
   linear.issues[0].stateName = "Canceled";
   await h.pollOnce();
   assert.equal(h.store.getTicket("TF-1")!.state, "paused");
-});
-
-test("tick flags a folder-trust prompt that blocks before hooks fire", async () => {
-  linear.issues.push(issue(1, "one"));
-  await h.pollOnce();
-  tmuxF.screenText = "Quick safety check: Is this a project you created or one you trust?\n Yes, I trust this folder";
-  await h.tick();
-  assert.match(h.store.getTicket("TF-1")!.alert ?? "", /trust the worktree folder/);
-  await h.onHook("TF-1", "SessionStart", {});
-  await h.onHook("TF-1", "UserPromptSubmit", {});
-  assert.equal(h.store.getTicket("TF-1")!.alert, null);
 });
 
 test("repo without a Deploy section in CLAUDE.md skips deploy; YAML config parses", async () => {
@@ -679,7 +803,7 @@ test("deploy stage: the agent can say no deploy is needed, and new commits go th
 
   // The slot holder ships; TF-2 gets the slot, decides it needs no deploy, and the slot is freed without a main redeploy.
   await h.ship("TF-1");
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   await h.processMergeQueue(repo);
   await settle();
   assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
@@ -690,9 +814,9 @@ test("deploy stage: the agent can say no deploy is needed, and new commits go th
   assert.equal(deploys.length, 0, "nothing of TF-2 was live, so main needs no redeploy");
 
   // Feedback on TF-3 brings new commits: they go through the deploy stage again, not straight back to review.
-  await h.onHook("TF-3", "UserPromptSubmit", {});
+  await turnStart("TF-3");
   agentCommit("TF-3", "web.ts", "now it runs");
-  await h.onHook("TF-3", "Stop", {});
+  await stop("TF-3");
   await settle();
   t3 = h.store.getTicket("TF-3")!;
   assert.equal(t3.state, "deploying");
@@ -700,98 +824,202 @@ test("deploy stage: the agent can say no deploy is needed, and new commits go th
   assert.equal(h.store.leaseHolder(repo), "TF-3");
 });
 
-test("grid tiles live agent panes; panes are tracked by id", async () => {
-  linear.issues.push(issue(1, "one"), issue(2, "two"));
-  await h.pollOnce();
-  assert.match(h.store.getTicket("TF-1")!.pane_id ?? "", /^%\d+$/);
-  const r = await h.grid();
-  assert.equal(r.ok, true);
-  assert.deepEqual(tmuxF.gridded, ["TF-1", "TF-2"]);
-  await h.restart("TF-1"); // relaunch gets a fresh pane, old one killed
-  assert.equal(tmuxF.panes.size, 2);
-  await h.ungrid();
-  assert.deepEqual(tmuxF.gridded, []);
-});
-
-test("questions from Claude become cards and are answered by keystroke", async () => {
+test("questions from Claude become cards", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
   const questions = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red" }, { label: "Blue (Recommended)" }] }];
-  await h.onHook("TF-1", "PermissionRequest", { tool_name: "AskUserQuestion", tool_input: { questions }, transcript_path: "/tmp/x.jsonl" });
-  let t = h.store.getTicket("TF-1")!;
-  assert.equal(t.transcript_path, "/tmp/x.jsonl");
+  await ask("TF-1", "AskUserQuestion", { questions });
+  const t = h.store.getTicket("TF-1")!;
   assert.equal(t.alert, "Has a question");
   const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null });
   assert.equal(v.face, "alert");
   assert.equal(v.card?.kind, "question");
-  // A later Notification must not overwrite the detailed ask.
-  await h.onHook("TF-1", "Notification", { message: "Claude needs your permission" });
-  assert.equal(h.store.getTicket("TF-1")!.alert, "Has a question");
-
-  const r = await h.answerQuestion("TF-1", [{ option: 2 }]);
-  assert.equal(r.ok, true, r.message);
-  assert.deepEqual(tmuxF.keys.at(-1), { name: "TF-1", keys: ["2"] });
-  t = h.store.getTicket("TF-1")!;
-  assert.equal(t.ask, null);
-  assert.equal(t.alert, null);
-
-  // Free text picks "Type something." (options + 1), types, then Enter.
-  await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions } });
-  await h.answerQuestion("TF-1", [{ text: "green" }]);
-  assert.deepEqual(tmuxF.keys.slice(-2).map((k) => k.keys), [["3"], ["Enter"]]);
-  assert.deepEqual(tmuxF.typed.at(-1), { name: "TF-1", text: "green" });
-  // Answering again is refused rather than typing into whatever is on screen now.
-  assert.equal((await h.answerQuestion("TF-1", [{ option: 1 }])).ok, false);
 });
 
-test("permission prompts show the command and the on-screen options", async () => {
+const colours = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red" }, { label: "Blue (Recommended)" }] }];
+const toppings = [{ question: "Which toppings?", multiSelect: true, options: [{ label: "Cheese" }, { label: "Ham" }, { label: "Olives" }] }];
+
+test("a single-choice answer sends the option label", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  await h.onHook("TF-1", "PermissionRequest", { tool_name: "Bash", tool_input: { command: "npm install x", description: "Install x" } });
-  tmuxF.screenText = [
-    " Bash command",
-    "   npm install x",
-    " Do you want to proceed?",
-    " ❯ 1. Yes",
-    "   2. Yes, and always allow access to /very/long/path",
-    "      from this project",
-    "   3. No",
-    " Esc to cancel · Tab to amend",
-  ].join("\n");
-  const opts = await h.permissionChoices("TF-1");
-  assert.deepEqual(opts, [
-    { n: 1, label: "Yes" },
-    { n: 2, label: "Yes, and always allow access to /very/long/path from this project" },
-    { n: 3, label: "No" },
-  ]);
-  const v = viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: opts, deployHolder: null });
+  const rid = await ask("TF-1", "AskUserQuestion", { questions: colours });
+  const r = await h.answerQuestion("TF-1", [{ option: 2 }]);
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual(sessF.answered.at(-1), {
+    id: "TF-1",
+    requestId: rid,
+    answer: { behavior: "allow", updatedInput: { questions: colours, answers: { "Which colour?": "Blue (Recommended)" } } },
+  });
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+  assert.equal(t.alert, null);
+  assert.equal(t.busy, 1);
+  // The runner's ask-resolved for the cleared ask arrives later: nothing changes.
+  await resolved("TF-1", rid);
+  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+});
+
+test("a multi-select answer sends labels joined with \", \"", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: [...colours, ...toppings] });
+  assert.match((await h.answerQuestion("TF-1", [{ option: 1 }])).message, /No answer given for "Which toppings\?"/);
+  assert.equal(sessF.answered.length, 0, "nothing goes to the runner until every question has an answer");
+  assert.equal((await h.answerQuestion("TF-1", [{ option: 1 }, { options: [7] }])).ok, false, "no such option");
+  const r = await h.answerQuestion("TF-1", [{ option: 1 }, { options: [1, 3] }]);
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual((sessF.answered.at(-1)!.answer as any).updatedInput.answers, { "Which colour?": "Red", "Which toppings?": "Cheese, Olives" });
+});
+
+test("a typed answer sends the text", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  assert.equal((await h.answerQuestion("TF-1", [{ text: "   " }])).ok, false, "blank text is no answer");
+  assert.equal((await h.answerQuestion("TF-1", [{ text: "  green  " }])).ok, true);
+  assert.deepEqual((sessF.answered.at(-1)!.answer as any).updatedInput.answers, { "Which colour?": "green" });
+});
+
+test("an answer clears only the ask it answered: a newer ask that arrived meanwhile stays", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "Bash", { command: "ls" });
+  let newer = "";
+  sessF.duringAnswer = async () => {
+    sessF.duringAnswer = null;
+    newer = await ask("TF-1", "Bash", { command: "rm x" });
+  };
+  assert.equal((await h.answerPermission("TF-1", 1)).ok, true);
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(JSON.parse(t.ask!).requestId, newer);
+  assert.equal(t.alert, "Needs permission to use Bash");
+  assert.equal(t.busy, 1);
+});
+
+test("repeated picks count once", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: toppings });
+  assert.equal((await h.answerQuestion("TF-1", [{ options: [3, 1, 3, 1] }])).ok, true);
+  assert.deepEqual((sessF.answered.at(-1)!.answer as any).updatedInput.answers, { "Which toppings?": "Cheese, Olives" });
+});
+
+test("answering twice says already answered", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  assert.equal((await h.answerQuestion("TF-1", [{ option: 1 }])).ok, true);
+  const again = await h.answerQuestion("TF-1", [{ option: 1 }]);
+  assert.deepEqual(again, { ok: false, message: "That question has already been answered." });
+  assert.equal(sessF.answered.length, 1);
+});
+
+test("answering when the runner says no such ask returns ok:false \"already answered\"", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  sessF.answerResult = false;
+  assert.deepEqual(await h.answerQuestion("TF-1", [{ option: 1 }]), { ok: false, message: "That question has already been answered." });
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null, "the stale ask is cleared");
+  assert.equal(t.alert, null);
+  await ask("TF-1", "Bash", { command: "ls" });
+  assert.deepEqual(await h.answerPermission("TF-1", 1), { ok: false, message: "That request has already been answered." });
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+});
+
+test("answering with no running session returns ok:false \"no running Claude session\"", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  sessF.answerResult = new Error("no live session for TF-1");
+  const msg = "TF-1 has no running Claude session. Restart it first.";
+  assert.deepEqual(await h.answerQuestion("TF-1", [{ option: 1 }]), { ok: false, message: msg });
+  assert.ok(h.store.getTicket("TF-1")!.ask, "the ask stays");
+  await ask("TF-1", "Bash", { command: "ls" });
+  assert.deepEqual(await h.answerPermission("TF-1", 2), { ok: false, message: msg });
+  assert.ok(h.store.getTicket("TF-1")!.ask, "the ask stays");
+});
+
+test("permission prompts show the command", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "Bash", { command: "npm install x", description: "Install x" });
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, "Needs permission to use Bash");
+  const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null });
   assert.equal(v.status, "Wants to run a command");
   assert.equal(v.card?.kind, "permission");
+  assert.deepEqual(v.card?.kind === "permission" && v.card.input, { command: "npm install x", description: "Install x" });
+});
 
-  const r = await h.answerPermission("TF-1", 3, "use pnpm instead");
-  assert.equal(r.ok, true);
-  assert.deepEqual(tmuxF.keys.at(-1)!.keys, ["3"]);
-  assert.equal(tmuxF.pasted.at(-1)!.text, "use pnpm instead");
-  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+test("permission choices are Yes and No only", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "Bash", { command: "npm install x" });
+  assert.deepEqual(await h.permissionChoices("TF-1"), [{ n: 1, label: "Yes" }, { n: 2, label: "No" }]);
+  assert.equal((await h.answerPermission("TF-1", 3)).ok, false, "there is no option 3");
+  assert.equal(sessF.answered.length, 0);
+});
 
-  // PostToolUse clears a pending ask (e.g. answered in tmux directly).
-  await h.onHook("TF-1", "PermissionRequest", { tool_name: "Bash", tool_input: { command: "ls" } });
-  await h.onHook("TF-1", "PostToolUse", {});
+test("Yes allows with the original input", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const rid = await ask("TF-1", "Bash", { command: "npm install x" });
+  const r = await h.answerPermission("TF-1", 1);
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual(sessF.answered.at(-1), { id: "TF-1", requestId: rid, answer: { behavior: "allow" } });
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+  assert.equal(t.alert, null);
+  assert.equal(t.busy, 1);
+  assert.equal(sessF.sent.length, 0, "nothing is typed in");
+});
+
+test("No denies with the message", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const rid = await ask("TF-1", "Bash", { command: "npm install x" });
+  assert.equal((await h.answerPermission("TF-1", 2, "  use pnpm instead ")).ok, true);
+  assert.deepEqual(sessF.answered.at(-1), { id: "TF-1", requestId: rid, answer: { behavior: "deny", message: "use pnpm instead" } });
+  await ask("TF-1", "Bash", { command: "npm install y" });
+  await h.answerPermission("TF-1", 2);
+  assert.deepEqual(sessF.answered.at(-1)!.answer, { behavior: "deny", message: "Michael said no. Tell me what you'll do instead." });
   assert.equal(h.store.getTicket("TF-1")!.ask, null);
-  // Web terminal keys are allow-listed.
-  await h.sendKeys("TF-1", [{ text: "hi" }, { key: "Enter" }, { key: "kill-server" }]);
-  assert.deepEqual(tmuxF.keys.at(-1)!.keys, ["Enter"]);
-  assert.equal(tmuxF.typed.at(-1)!.text, "hi");
+});
+
+test("nudges wait while busy and go when idle", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const before = sessF.sent.length;
+  h.store.updateTicket("TF-1", { busy: 1, alert: null });
+  h.nudge("TF-1", "rebase please");
+  assert.equal(await h.deliverNudges("TF-1"), false);
+  assert.equal(sessF.sent.length, before);
+  h.store.updateTicket("TF-1", { busy: 0 });
+  assert.equal(await h.deliverNudges("TF-1"), true);
+  assert.equal(sessF.sent.at(-1)!.text, "[harness] rebase please");
+  assert.equal(h.store.getTicket("TF-1")!.busy, 1);
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+});
+
+test("interrupt calls the runner", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  assert.deepEqual(await h.interrupt("TF-1"), { ok: true, message: "Stopped." });
+  assert.deepEqual(sessF.interrupted, ["TF-1"]);
+  assert.ok(h.store.recentEvents(5).some((e) => e.kind === "interrupted"));
 });
 
 test("a call auto mode blocks becomes a permission prompt when the agent stops, answered by typing (ASC-104)", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  await h.onHook("TF-1", "UserPromptSubmit", {});
-  await h.onHook("TF-1", "PermissionDenied", { tool_name: "Bash", tool_input: { command: "npm run deploy" }, reason: "deploys to production" });
+  await turnStart("TF-1");
+  await deny("TF-1", "npm run deploy", "deploys to production");
   // Still mid-turn: nothing to answer yet.
   assert.equal(h.store.getTicket("TF-1")!.ask, null);
-  await h.onHook("TF-1", "Stop", {});
+  await stop("TF-1");
   let t = h.store.getTicket("TF-1")!;
   assert.equal(t.alert, "Auto mode blocked Bash; needs your OK");
   assert.equal(t.denied, null);
@@ -800,53 +1028,367 @@ test("a call auto mode blocks becomes a permission prompt when the agent stops, 
   assert.equal(ask.blocked, true);
   assert.equal(ask.reason, "deploys to production");
   // No dialog on screen; Yes/No still come from the harness, for the board and for Eva.
-  tmuxF.screenText = "› ";
   assert.deepEqual(await h.permissionChoices("TF-1"), [{ n: 1, label: "Yes" }, { n: 2, label: "No" }]);
   assert.equal((await h.answerPermission("TF-1", 1)).ok, true);
-  assert.match(tmuxF.pasted.at(-1)!.text, /^Yes, I approve: run `npm run deploy` now, this once\./);
+  assert.match(sessF.sent.at(-1)!.text, /^Yes, I approve: run `npm run deploy` now, this once\./);
   t = h.store.getTicket("TF-1")!;
   assert.equal(t.ask, null);
   assert.equal(t.alert, null);
   assert.equal((await h.answerPermission("TF-1", 1)).ok, false, "answered once only");
 
   // A no, with what to do instead.
-  await h.onHook("TF-1", "PermissionDenied", { tool_name: "Bash", tool_input: { command: "npm run deploy" } });
-  await h.onHook("TF-1", "Stop", {});
+  await deny("TF-1", "npm run deploy");
+  await stop("TF-1");
   await h.answerPermission("TF-1", 2, "Wait until tonight.");
-  assert.equal(tmuxF.pasted.at(-1)!.text, "No, don't run `npm run deploy`. Wait until tonight.");
+  assert.equal(sessF.sent.at(-1)!.text, "No, don't run `npm run deploy`. Wait until tonight.");
 
   // A new prompt from the user forgets a denial that never surfaced.
-  await h.onHook("TF-1", "PermissionDenied", { tool_name: "Bash", tool_input: { command: "rm -rf x" } });
-  await h.onHook("TF-1", "UserPromptSubmit", {});
-  await h.onHook("TF-1", "Stop", {});
+  await deny("TF-1", "rm -rf x");
+  await turnStart("TF-1");
+  await stop("TF-1");
   assert.equal(h.store.getTicket("TF-1")!.ask, null);
 });
 
-test("resumed sessions get the new hook settings, including PermissionRequest", async () => {
+// ------------------------------------------------------------------ session events (ASC-122: they replace Claude's hooks)
+
+test("events: the SDK's init starts a turn: session-start is logged, the agent is busy and its stop flag clears", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  const file = join(h.sessionDir("TF-1"), "settings.json");
-  writeFileSync(file, JSON.stringify({ hooks: {} }));
-  await h.restart("TF-1");
-  const s = JSON.parse(readFileSync(file, "utf8"));
-  assert.ok(s.hooks.PermissionRequest);
-  assert.ok(s.hooks.PermissionDenied);
-  assert.equal(s.hooks.PreToolUse[0].matcher, "AskUserQuestion");
+  h.store.updateTicket("TF-1", { busy: 0, alert: AGENT_STOPPED_ALERT });
+  await turnStart("TF-1");
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.busy, 1);
+  assert.equal(t.alert, null);
+  assert.ok(h.store.recentEvents(20).some((e) => e.kind === "session-start" && e.ticket === "TF-1"));
 });
 
-test("transcript parses into a readable timeline", () => {
+test("events: a tool_use or a tool_result is work: it clears a stop flag and earns another carry-on", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await stop("TF-1"); // carry-on #1
+  await stop("TF-1"); // nothing done since: flagged
+  assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
+  await toolWork("TF-1");
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null);
+  assert.equal(t.busy, 1);
+  await stop("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.alert, null, "it worked since, so it is told to carry on again");
+  assert.equal(sessF.sent.filter((p) => /You stopped before/.test(p.text)).length, 2);
+  // A user message carrying tool results counts too.
+  h.store.updateTicket("TF-1", { alert: AGENT_STOPPED_ALERT, busy: 0 });
+  await sdk("TF-1", { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "ok" }] }, parent_tool_use_id: null });
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null);
+  assert.equal(t.busy, 1);
+});
+
+test("events: permission_denied is kept with the denied call's input and reason until the turn ends", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await deny("TF-1", "npm run deploy", "deploys to production");
+  const t = h.store.getTicket("TF-1")!;
+  assert.deepEqual(JSON.parse(t.denied!), { tool: "Bash", input: { command: "npm run deploy" }, reason: "deploys to production" });
+  assert.equal(t.ask, null);
+});
+
+test("events: a result ends the turn (onStop): not busy, and a working agent is told to carry on", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await stop("TF-1");
+  const t = h.store.getTicket("TF-1")!;
+  assert.ok(t.last_stop_at);
+  assert.match(sessF.sent.at(-1)!.text, /You stopped before the work reached review/);
+  assert.equal(t.busy, 1, "the carry-on message started a new turn");
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+});
+
+test("events: an AskUserQuestion ask is a question; another tool's ask is a permission prompt", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.updateTicket("TF-1", { busy: 0 });
+  const questions = [{ question: "Which colour?", options: [{ label: "Red" }] }];
+  const q = await ask("TF-1", "AskUserQuestion", { questions });
+  let t = h.store.getTicket("TF-1")!;
+  let a = JSON.parse(t.ask!);
+  assert.equal(a.kind, "question");
+  assert.deepEqual(a.questions, questions);
+  assert.equal(a.requestId, q);
+  assert.equal(typeof a.at, "number");
+  assert.equal(t.alert, "Has a question");
+  assert.equal(t.busy, 1);
+
+  await resolved("TF-1", q);
+  h.store.updateTicket("TF-1", { busy: 0 });
+  const p = await ask("TF-1", "Bash", { command: "npm install x" });
+  t = h.store.getTicket("TF-1")!;
+  a = JSON.parse(t.ask!);
+  assert.deepEqual({ kind: a.kind, tool: a.tool, input: a.input, requestId: a.requestId }, { kind: "permission", tool: "Bash", input: { command: "npm install x" }, requestId: p });
+  assert.equal(t.alert, "Needs permission to use Bash");
+  assert.equal(t.busy, 1);
+});
+
+test("events: ask-resolved clears the ask it names, and only that one", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const p = await ask("TF-1", "Bash", { command: "npm install x" });
+  // Tool work elsewhere in the turn leaves the open ask alone: only the runner closes it.
+  await toolWork("TF-1");
+  assert.ok(h.store.getTicket("TF-1")!.ask);
+  await resolved("TF-1", "some-other-request");
+  assert.ok(h.store.getTicket("TF-1")!.ask);
+  assert.equal(h.store.getTicket("TF-1")!.alert, "Needs permission to use Bash");
+  await resolved("TF-1", p);
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+  assert.equal(t.alert, null);
+});
+
+test("events: exited raises SESSION_DOWN_ALERT once; a session the runner lists as live is not down", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  // A restart replaces the session: the old one's exit comes after the new one is running.
+  await feed("TF-1", { kind: "exited" });
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+  sessF.status.set("TF-1", "exited");
+  await feed("TF-1", { kind: "exited", error: "boom" });
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, SESSION_DOWN_ALERT);
+  assert.equal(t.busy, 0);
+  const n = h.store.recentEvents(100).length;
+  await feed("TF-1", { kind: "exited" });
+  assert.equal(h.store.recentEvents(100).length, n, "once");
+});
+
+test("events: every event of a known ticket goes to its activity log; unknown tickets are skipped", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await stop("TF-1");
+  await feed("ZZ-9", { kind: "exited" });
+  const file = join(h.home, "sessions", "TF-1", "activity.jsonl");
+  const lines = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((e) => e.seq), [1, 2]);
+  assert.equal(lines[0].kind, "sdk");
+  assert.equal(lines[0].msg.subtype, "init");
+  assert.equal(existsSync(join(h.home, "sessions", "ZZ-9")), false);
+});
+
+/** Runs the pump until it has read past the runner's newest event (or `until` holds), then stops it. */
+async function pumpUntil(until: () => boolean = () => Number(h.store.getKv("runner_cursor") ?? 0) >= (sessF.log.at(-1)?.seq ?? 0)) {
+  const ac = new AbortController();
+  const done = h.pumpEvents(ac.signal);
+  for (let i = 0; i < 500 && !until(); i++) await new Promise((r) => setTimeout(r, 2));
+  ac.abort();
+  await done;
+}
+
+test("pump: hands the runner's events to the harness in order and keeps its cursor", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  sessF.emit("TF-1", { kind: "sdk", msg: { type: "system", subtype: "init", session_id: "s" } });
+  sessF.emit("TF-1", { kind: "ask", requestId: "r1", tool: "Bash", input: { command: "ls" } });
+  await pumpUntil();
+  assert.equal(h.store.getKv("runner_cursor"), "2");
+  assert.equal(JSON.parse(h.store.getTicket("TF-1")!.ask!).requestId, "r1");
+  assert.ok(sessF.eventCalls.some((c) => c.after === 2 && c.waitMs === 25000), JSON.stringify(sessF.eventCalls));
+});
+
+test("pump: an event at or below the cursor is ignored", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.setKv("runner_cursor", "5");
+  const stale = { seq: 5, at: Date.now(), id: "TF-1", kind: "ask", requestId: "old", tool: "Bash", input: {} } as SessionEvent;
+  const fresh = { seq: 6, at: Date.now(), id: "TF-1", kind: "sdk", msg: { type: "system", subtype: "init", session_id: "s" } } as SessionEvent;
+  let served = false;
+  sessF.events = async () => (served ? (await new Promise((r) => setTimeout(r, 2)), []) : ((served = true), [stale, fresh]));
+  await pumpUntil(() => h.store.getKv("runner_cursor") === "6");
+  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+  assert.ok(h.store.recentEvents(20).some((e) => e.kind === "session-start"));
+});
+
+test("pump: pumping from 0 twice restores the same ask with no second alert, log or Slack post", async () => {
+  Object.assign(cfg.slack, { channel: "C1", eva: "UEVA", michael: "UMIKE" });
+  process.env.AGENT_WORKS_SLACK_BOT_TOKEN = "xoxb-test";
+  try {
+    linear.issues.push(issue(1, "one"));
+    await h.pollOnce();
+    sessF.emit("TF-1", { kind: "ask", requestId: "r1", tool: "AskUserQuestion", input: { questions: [{ question: "Which?", options: [{ label: "A" }] }] } });
+    await pumpUntil();
+    await h.eva.flush();
+    const ask1 = h.store.getTicket("TF-1")!.ask;
+    const logs = h.store.recentEvents(200).length;
+    const posts = slackPosts.length;
+    assert.ok(slackPosts.some((p) => /has a question/.test(p.text)));
+    h.store.setKv("runner_cursor", "0");
+    await pumpUntil();
+    await h.eva.flush();
+    assert.equal(h.store.getTicket("TF-1")!.ask, ask1, "the same ask, same time, same Slack ref");
+    assert.equal(h.store.recentEvents(200).length, logs);
+    assert.equal(slackPosts.length, posts);
+  } finally {
+    delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+  }
+});
+
+test("pump: a runner that throws is retried after 5 s, and a runner whose log was reset starts the cursor over", async () => {
+  const slept: number[] = [];
+  (h as any).sleep = async (ms: number) => {
+    slept.push(ms);
+    await new Promise((r) => setTimeout(r, 1));
+  };
+  sessF.eventsError = new Error("runner unreachable at http://127.0.0.1:7880");
+  const ac = new AbortController();
+  const done = h.pumpEvents(ac.signal);
+  for (let i = 0; i < 200 && !slept.length; i++) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(slept[0], 5000);
+  sessF.eventsError = null;
+
+  ac.abort();
+  await done;
+  // The runner's log was reset (a new log file): nothing at or after the cursor any more.
+  h.store.setKv("runner_cursor", "40");
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await pumpUntil(() => h.store.getKv("runner_cursor") === "0");
+  assert.equal(h.store.getKv("runner_cursor"), "0");
+  assert.ok(h.store.recentEvents(50).some((e) => e.kind === "runner-reset"));
+  // Then the new log's events are read from the start.
+  sessF.emit("TF-1", { kind: "sdk", msg: { type: "system", subtype: "init", session_id: "s" } });
+  await pumpUntil();
+  assert.equal(h.store.getKv("runner_cursor"), "1");
+  assert.ok(h.store.recentEvents(50).some((e) => e.kind === "session-start"));
+});
+
+test("pump: a stop whose push hangs doesn't hold up other tickets' events", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  // TF-1 is in review with new commits: its stop pushes them, and that push never returns.
+  agentCommit("TF-1", "a.ts", "a");
+  h.store.updateTicket("TF-1", { state: "verifying", busy: 1 });
+  let pushes = 0;
+  (h.git as any).pushBranch = () => (pushes++, new Promise<void>(() => {}));
+  sessF.emit("TF-1", { kind: "sdk", msg: { type: "result", subtype: "success", result: "" } });
+  sessF.emit("TF-2", { kind: "ask", requestId: "r2", tool: "Bash", input: { command: "ls" } });
+  await pumpUntil();
+  assert.equal(h.store.getKv("runner_cursor"), "2");
+  assert.equal(JSON.parse(h.store.getTicket("TF-2")!.ask!).requestId, "r2", "TF-2's ask is applied while TF-1's push hangs");
+  assert.equal(h.store.getTicket("TF-1")!.busy, 0, "TF-1's stop itself is applied at once");
+  for (let i = 0; i < 100 && !pushes; i++) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(pushes, 1);
+});
+
+test("a stop's follow-up decides nothing for a ticket that resumed meanwhile", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await stop("TF-1"); // carry-on #1, delivered
+  // The second stop's follow-up is slow (touched files over SSH); meanwhile the agent starts a new turn and works.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const realTouched = h.git.touchedFiles.bind(h.git);
+  (h.git as any).touchedFiles = async (...a: Parameters<typeof realTouched>) => (await gate, realTouched(...a));
+  await sdk("TF-1", { type: "result", subtype: "success", result: "" });
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  const nudgesBefore = sessF.sent.length + h.store.pendingNudges("TF-1").length;
+  release();
+  await h.settled();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null, "no AGENT_STOPPED_ALERT over a busy agent");
+  assert.equal(sessF.sent.length + h.store.pendingNudges("TF-1").length, nudgesBefore, "no stale carry-on");
+  assert.ok(!h.store.recentEvents(50).some((e) => e.kind === "carry-on" && e.detail === "working #2"));
+  // With nothing in between, a stop with no work since the carry-on is still flagged.
+  (h.git as any).touchedFiles = realTouched;
+  await stop("TF-1"); // worked since #1: carry-on #2
+  await stop("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
+});
+
+test("pump: the cursor is saved after each event", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  sessF.emit("TF-1", { kind: "sdk", msg: { type: "system", subtype: "init", session_id: "s" } });
+  sessF.emit("TF-1", { kind: "ask", requestId: "r1", tool: "Bash", input: {} });
+  const saved: string[] = [];
+  const real = h.store.setKv.bind(h.store);
+  h.store.setKv = (k: string, v: string) => (k === "runner_cursor" && saved.push(v), real(k, v));
+  await pumpUntil();
+  assert.deepEqual(saved, ["1", "2"]);
+});
+
+test("events: exited re-reads the ticket after asking the runner", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  sessF.status.set("TF-1", "exited");
+  const real = sessF.list.bind(sessF);
+  sessF.list = async () => {
+    h.store.updateTicket("TF-1", { state: "merging" }); // changed while the runner answered
+    return real();
+  };
+  await feed("TF-1", { kind: "exited" });
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+});
+
+test("tick leaves a starting ticket alone, and a successful start clears a stale alert", async () => {
+  linear.issues.push(issue(1, "one"));
+  // The session isn't listed until start finishes: a tick in between must not call it down.
+  const realStart = sessF.start.bind(sessF);
+  sessF.start = async (o) => {
+    await h.tick();
+    assert.equal(h.store.getTicket("TF-1")!.alert, null, "no SESSION_DOWN while starting");
+    h.store.updateTicket("TF-1", { alert: SESSION_DOWN_ALERT }); // as if a tick raced in anyway
+    return realStart(o);
+  };
+  await h.pollOnce();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "working");
+  assert.equal(t.alert, null);
+});
+
+test("store: kv values persist and overwrite", () => {
+  assert.equal(h.store.getKv("events.after"), null);
+  h.store.setKv("events.after", "12");
+  h.store.setKv("events.after", "13");
+  assert.equal(h.store.getKv("events.after"), "13");
+});
+
+test("view: a ticket has a session until it is done, abandoned or failed", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const view = () => viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  assert.equal(view().hasSession, true);
+  for (const state of ["done", "abandoned", "failed"] as const) {
+    h.store.updateTicket("TF-1", { state });
+    assert.equal(view().hasSession, false, state);
+  }
+});
+
+test("view: busy says whether the agent is mid-turn (the board's Stop button)", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const view = () => viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  h.store.updateTicket("TF-1", { busy: 1 });
+  assert.equal(view().busy, true);
+  h.store.updateTicket("TF-1", { busy: 0 });
+  assert.equal(view().busy, false);
+});
+
+test("activity log parses into a readable timeline", () => {
   const cwd = "/wt/TF-1";
-  const lines = [
-    { type: "user", timestamp: "t1", cwd, message: { content: "Work on TF-1" } },
-    { type: "assistant", timestamp: "t2", cwd, message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text: "Plan: do it." }] } },
-    { type: "assistant", timestamp: "t3", cwd, message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: `cd ${cwd} && npm test`, description: "Run tests" } }] } },
-    { type: "assistant", timestamp: "t3", cwd, message: { content: [{ type: "tool_use", id: "b", name: "Edit", input: { file_path: `${cwd}/src/a.ts` } }] } },
-    { type: "user", timestamp: "t4", cwd, message: { content: [{ type: "tool_result", tool_use_id: "a", is_error: false }, { type: "tool_result", tool_use_id: "b", is_error: true }] } },
-    { type: "user", timestamp: "t5", cwd, message: { content: "<system-reminder>noise</system-reminder>" } },
-    { type: "user", timestamp: "t6", cwd, message: { content: "[harness] Deployed abc to https://x/" } },
-    { type: "assistant", timestamp: "t7", cwd, isSidechain: true, message: { content: [{ type: "text", text: "subagent chatter" }] } },
-    { type: "assistant", timestamp: "t8", cwd, message: { content: [{ type: "text", text: "It's live at https://x/." }] } },
+  const msgs = [
+    { type: "system", subtype: "init", cwd },
+    { type: "user", message: { content: "Work on TF-1" } },
+    { type: "assistant", message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text: "Plan: do it." }] } },
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: `cd ${cwd} && npm test`, description: "Run tests" } }] } },
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "b", name: "Edit", input: { file_path: `${cwd}/src/a.ts` } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "a", is_error: false }, { type: "tool_result", tool_use_id: "b", is_error: true }] } },
+    { type: "user", message: { content: "<system-reminder>noise</system-reminder>" } },
+    { type: "user", message: { content: "[harness] Deployed abc to https://x/" } },
+    { type: "assistant", parent_tool_use_id: "task-1", message: { content: [{ type: "text", text: "subagent chatter" }] } },
+    { type: "assistant", message: { content: [{ type: "text", text: "It's live at https://x/." }] } },
   ];
+  const lines = msgs.map((msg, i) => ({ seq: i + 1, at: 1000 * i, id: "TF-1", kind: "sdk", msg }));
   const ev = parseTranscript(lines.map((l) => JSON.stringify(l)).join("\n") + "\nnot json\n");
   assert.deepEqual(
     ev.map((e) => e.kind),
@@ -978,18 +1520,19 @@ test("settings: bad values and removing a project with work in progress are refu
 });
 
 test("eva over Slack: a question goes to the ticket's thread, Michael answers there, a review follows", async () => {
-  const colour = { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] } };
+  const colour = { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] };
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  await h.onHook("TF-1", "PreToolUse", colour);
+  const first = await ask("TF-1", "AskUserQuestion", colour);
+  await resolved("TF-1", first);
   await h.eva.flush();
   assert.equal(slackPosts.length, 0, "off by default");
 
   Object.assign(cfg.slack, { channel: "C1", eva: "UEVA", michael: "UMIKE" });
   process.env.AGENT_WORKS_SLACK_BOT_TOKEN = "xoxb-test";
   try {
-    await h.onHook("TF-1", "UserPromptSubmit", {});
-    await h.onHook("TF-1", "PreToolUse", colour);
+    await turnStart("TF-1");
+    const q = await ask("TF-1", "AskUserQuestion", colour);
     await h.eva.flush();
     assert.equal(slackPosts.length, 2);
     assert.match(slackPosts[0].text, /^\*TF-1\* · one \(Tenant Fit\) · <https:\/\/linear\.app\/x\/TF-1\|Linear>/);
@@ -1000,24 +1543,25 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     assert.match(slackPosts[1].text, /Q: Which colour\?\n\s+1\. Red\n\s+2\. Blue/);
     const ref = slackPosts[1].text.match(/#(q[0-9a-f]+)/)![1];
 
-    // Michael answers in the thread: the option is picked in the pane and confirmed in Slack.
+    // Michael answers in the thread: the answer goes to the session and is confirmed there.
     await h.evaInbox.handle({ channel: "C1", user: "UMIKE", text: `[[answer 2 #${ref}]]`, ts: "2000", thread_ts: thread });
-    assert.deepEqual(tmuxF.keys.at(-1), { name: "TF-1", keys: ["2"] });
-    assert.equal(h.store.getTicket("TF-1")!.ask, null);
     assert.equal(slackPosts.at(-1)!.text, "✓ Answered TF-1 for Michael: 2. Blue");
-    // Clearing the question is not news.
+    assert.deepEqual(sessF.answered.at(-1), { id: "TF-1", requestId: q, answer: { behavior: "allow", updatedInput: { ...colour, answers: { "Which colour?": "Blue" } } } });
+    // The runner closes the ask afterwards: clearing the question is not news.
+    await resolved("TF-1", q);
+    assert.equal(h.store.getTicket("TF-1")!.ask, null);
     await h.eva.flush();
     assert.equal(slackPosts.length, 3);
 
     // A message from Eva is typed in, labelled, and never counts as ship approval.
     await h.evaInbox.handle({ channel: "C1", user: "UEVA", text: "[[tell: also add a test]]", ts: "2001", thread_ts: thread });
-    assert.equal(tmuxF.pasted.at(-1)!.text, "[slack · Eva, for Michael] also add a test");
+    assert.equal(sessF.sent.at(-1)!.text, "[slack · Eva, for Michael] also add a test");
     await h.evaInbox.handle({ channel: "C1", user: "UEVA", text: "[[ship]]", ts: "2002", thread_ts: thread });
     assert.equal(h.store.getTicket("TF-1")!.state, "working");
 
     // A question answered before anything goes out is never posted.
-    await h.onHook("TF-1", "PreToolUse", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Again?", options: [{ label: "Yes" }] }] } });
-    await h.onHook("TF-1", "PostToolUse", {});
+    const again = await ask("TF-1", "AskUserQuestion", { questions: [{ question: "Again?", options: [{ label: "Yes" }] }] });
+    await resolved("TF-1", again);
     const before = slackPosts.length;
     await h.eva.flush();
     assert.equal(slackPosts.length, before);
@@ -1026,14 +1570,14 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     agentCommit("TF-1", "a.txt", "a");
     assert.equal((await h.ready("TF-1")).ok, true);
     await settle();
-    await h.onHook("TF-1", "UserPromptSubmit", {});
+    await turnStart("TF-1");
     assert.equal((await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches")).ok, true);
     await settle();
     // The agent is still writing its review message: the review post waits for it (ASC-109).
     const posted = slackPosts.length;
     await h.eva.flush();
     assert.equal(slackPosts.length, posted);
-    await h.onHook("TF-1", "Stop", {});
+    await stop("TF-1");
     await h.eva.flush();
     assert.equal(slackPosts.at(-1)!.thread, thread);
     assert.match(slackPosts.at(-1)!.text, /^<@UEVA> \*TF-1\* ready for Michael to verify — deployed at https:\/\/tf-vm\.exe\.xyz\//);
@@ -1066,9 +1610,9 @@ test("eva over Slack: a new ticket's start post, the agent's progress, and [[sta
     assert.equal(linear.comments_.filter((c) => /PR next/.test(c.body)).length, 0);
 
     // Eva asks for a status: a snapshot at once, and the busy agent is asked for its own update.
-    await h.onHook("TF-1", "UserPromptSubmit", {});
+    await turnStart("TF-1");
     await h.evaInbox.handle({ channel: "C1", user: "UEVA", text: "[[status]]", ts: "3000", thread_ts: thread });
-    assert.match(tmuxF.pasted.at(-1)!.text, /^\[slack · Eva\] Status check from Eva/);
+    assert.match(sessF.sent.at(-1)!.text, /^\[slack · Eva\] Status check from Eva/);
     assert.match(slackPosts.at(-1)!.text, /^✓ TF-1 is working\.\nAsked the agent for a fresh update/);
   } finally {
     delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
@@ -1107,7 +1651,7 @@ test("applyConfig: a port-only change reports port, not agentPort", () => {
 });
 
 test("settings message names every restart-only key readably", () => {
-  for (const k of ["port", "agentPort", "publicHost", "dev", "projects", "tmuxSession", "worktreeRoot"]) {
+  for (const k of ["port", "agentPort", "publicHost", "dev", "projects", "worktreeRoot"]) {
     const m = savedMessage([k]);
     assert.doesNotMatch(m, /undefined|Saved\.\s+(and|changes)/, `${k}: ${m}`);
     assert.match(m, /^Saved\. The [A-Za-z ]+ changes the next time/, `${k}: ${m}`);
@@ -1128,27 +1672,220 @@ test("parseSlug reads owner/name from remote URLs", () => {
   assert.equal(parseSlug("garbage"), null);
 });
 
-test("transcriptFile: Mac mode reads Claude's own file, dev mode reads the mirror", async () => {
+test("transcriptFile is the control-side activity log of the ticket's session events", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  const own = join(root, "own.jsonl");
-  h.store.updateTicket("TF-1", { transcript_path: own });
-  assert.equal(h.transcriptFile(h.store.getTicket("TF-1")!), own);
-  h.cfg.dev = { ssh: "a@b", userHome: "/home/a" } as never;
-  assert.equal(h.transcriptFile(h.store.getTicket("TF-1")!), join(root, "home", "transcripts", "TF-1.jsonl"));
+  assert.equal(h.transcriptFile(h.store.getTicket("TF-1")!), join(root, "home", "sessions", "TF-1", "activity.jsonl"));
 });
 
-test("dev mode: a hook mirrors the transcript and a mirror failure never throws out of onHook", async () => {
+test("ship and abandon stop the session without a SESSION_DOWN alert or a Slack attention post", async () => {
+  Object.assign(cfg.slack, { channel: "C1", eva: "UEVA", michael: "UMIKE" });
+  process.env.AGENT_WORKS_SLACK_BOT_TOKEN = "xoxb-test";
+  try {
+    linear.issues.push(issue(1, "one"), issue(2, "two"));
+    await h.pollOnce();
+    // TF-1 ships.
+    execFileSync("mkdir", ["-p", join(h.store.getTicket("TF-1")!.worktree, "web")]);
+    agentCommit("TF-1", "web/a.ts", "a");
+    await h.ready("TF-1");
+    await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
+    await h.ship("TF-1");
+    await stop("TF-1");
+    await h.processMergeQueue(repo);
+    await settle();
+    assert.equal(h.store.getTicket("TF-1")!.state, "done");
+    // TF-2 is abandoned.
+    await h.abandon("TF-2");
+    assert.ok(sessF.log.some((e) => e.kind === "exited" && e.id === "TF-1"), "stop logged TF-1's exit");
+    assert.ok(sessF.log.some((e) => e.kind === "exited" && e.id === "TF-2"), "stop logged TF-2's exit");
+    await h.eva.flush();
+    const posts = slackPosts.length;
+    await deliverLogged();
+    await h.eva.flush();
+    for (const id of ["TF-1", "TF-2"]) assert.equal(h.store.getTicket(id)!.alert, null, id);
+    assert.equal(slackPosts.length, posts, slackPosts.slice(posts).map((p) => p.text).join("\n"));
+    assert.ok(!slackPosts.some((p) => p.text.includes(SESSION_DOWN_ALERT)));
+  } finally {
+    delete process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
+  }
+});
+
+test("the board's Stop is not undone: the turn's result gets no carry-on, nudge or alert", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  h.cfg.dev = { ssh: "a@b", userHome: "/home/a" } as never;
-  const own = join(root, "own.jsonl");
-  writeFileSync(own, JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "héllo" }] } }) + "\n");
-  await h.onHook("TF-1", "Stop", { transcript_path: own });
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  assert.equal((await h.interrupt("TF-1")).ok, true);
+  const sent = sessF.sent.length;
+  await sdk("TF-1", { type: "result", subtype: "error_during_execution", is_error: true, errors: ["Request was aborted"] });
+  await h.settled();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null);
+  assert.equal(t.busy, 0);
+  assert.equal(t.note, "Stopped from the board");
+  assert.equal(sessF.sent.length, sent, "nothing sent");
+  assert.equal(h.store.pendingNudges("TF-1").length, 0, "nothing queued");
+  // The next turn's stop is an ordinary one again.
+  await h.sendMessage("TF-1", "carry on please");
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await stop("TF-1");
+  assert.ok(sessF.sent.some((p) => /You stopped before the work reached review/.test(p.text)), "carry-on again after a message");
+});
+
+test("Stop while deploying: no deploy carry-on and no unreported-deploy alert", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  execFileSync("mkdir", ["-p", join(h.store.getTicket("TF-1")!.worktree, "web")]);
+  agentCommit("TF-1", "web/a.ts", "a");
+  await h.ready("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.state, "deploying");
+  await turnStart("TF-1");
+  await h.interrupt("TF-1");
+  const sent = sessF.sent.length;
+  await stop("TF-1");
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, null);
+  assert.equal(sessF.sent.length, sent);
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+  assert.ok(!sessF.sent.some((p) => /You stopped without reporting the deploy/.test(p.text)));
+});
+
+test("a result that is an error raises an alert with the error, and no carry-on", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  const sent = sessF.sent.length;
+  await sdk("TF-1", { type: "result", subtype: "error_max_turns", is_error: true, errors: ["Reached maximum number of turns (50)"] });
+  await h.settled();
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.alert, "Claude stopped with an error: Reached maximum number of turns (50)");
+  assert.equal(t.busy, 0);
+  assert.equal(sessF.sent.length, sent);
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+  // A "success" result flagged is_error (an API error) carries its text in `result`, clipped.
+  await turnStart("TF-1");
+  await sdk("TF-1", { type: "result", subtype: "success", is_error: true, result: "API Error: " + "x".repeat(400) });
+  await h.settled();
+  t = h.store.getTicket("TF-1")!;
+  assert.match(t.alert!, /^Claude stopped with an error: API Error: x+…?$/);
+  assert.ok(t.alert!.length <= "Claude stopped with an error: ".length + 201, String(t.alert!.length));
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+});
+
+test("an unreachable runner is told apart from a session that isn't running", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const requestId = await ask("TF-1", "Bash", { command: "ls" });
+  sessF.answerResult = new Error("runner unreachable at http://127.0.0.1:7781: connect ECONNREFUSED");
+  const r = await h.answerPermission("TF-1", 1);
+  assert.deepEqual(r, { ok: false, message: "Can't reach the agents' VM right now; try again in a moment." });
+  assert.equal(JSON.parse(h.store.getTicket("TF-1")!.ask!).requestId, requestId, "the ask stays");
+  sessF.answerResult = new Error("no live session for TF-1");
+  assert.match((await h.answerPermission("TF-1", 1)).message, /no running Claude session\. Restart it first/);
+
+  const realSend = sessF.send.bind(sessF);
+  sessF.send = async () => { throw new Error("runner unreachable at http://127.0.0.1:7781: timeout"); };
+  await assert.rejects(h.sendMessage("TF-1", "hi"), /^Error: Can't reach the agents' VM right now; try again in a moment\.$/);
+  sessF.send = realSend;
+  sessF.status.set("TF-1", "exited");
+  await assert.rejects(h.sendMessage("TF-1", "hi"), /no running Claude session .*Restart it first/);
+});
+
+test("events: a failed activity-log append is logged once and the event is still handled", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  // The activity file's place is taken by a directory: every append fails.
+  mkdirSync(join(h.home, "sessions", "TF-1", "activity.jsonl"), { recursive: true });
+  await ask("TF-1", "Bash", { command: "ls" });
+  assert.equal(h.store.getTicket("TF-1")!.alert, "Needs permission to use Bash");
+  await turnStart("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.busy, 1);
+  const errs = h.store.recentEvents(100).filter((e) => e.kind === "activity-error");
+  assert.equal(errs.length, 1, "once per ticket per message");
+});
+
+test("Stop, then deploy slot granted: the deploy instructions are delivered", async () => {
+  linear.issues.push(issue(1, "one"), issue(2, "two"));
+  await h.pollOnce();
+  for (const id of ["TF-1", "TF-2"]) {
+    execFileSync("mkdir", ["-p", join(h.store.getTicket(id)!.worktree, "web")]);
+    agentCommit(id, `web/${id}.ts`, id);
+  }
+  await h.ready("TF-1");
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
+  await h.ready("TF-2");
+  assert.equal(h.store.getTicket("TF-2")!.state, "waiting_deploy");
+  // Michael stops TF-2's turn while it waits for the slot.
+  await turnStart("TF-2");
+  await h.interrupt("TF-2");
+  await stop("TF-2");
+  assert.equal(h.store.getTicket("TF-2")!.note, "Stopped from the board");
+  // TF-1 ships; the slot goes to TF-2, whose agent must hear the deploy instructions.
+  await h.ship("TF-1");
+  await stop("TF-1");
+  await h.processMergeQueue(repo);
   await settle();
-  assert.match(readFileSync(h.mirror.localPath("TF-1"), "utf8"), /héllo/);
-  const bad = join(root, "bad");
-  mkdirSync(bad);
-  await h.onHook("TF-1", "Stop", { transcript_path: bad }); // a directory: reading fails
+  assert.equal(h.store.leaseHolder(repo), "TF-2");
+  assert.equal(h.store.getTicket("TF-2")!.state, "deploying");
+  assert.ok(sessF.sent.some((p) => p.id === "TF-2" && /deploy slot\. Deploy stage for branch `tf-2-branch`/.test(p.text)), JSON.stringify(sessF.sent));
+  assert.equal(h.store.pendingNudges("TF-2").length, 0);
+});
+
+test("Stop, then ship with a dirty tree: the commit nudge is delivered", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  execFileSync("mkdir", ["-p", join(h.store.getTicket("TF-1")!.worktree, "web")]);
+  agentCommit("TF-1", "web/a.ts", "a");
+  await h.ready("TF-1");
+  await h.deployed("TF-1", "https://tf-vm.exe.xyz/ healthz ok, tree matches");
+  await turnStart("TF-1");
+  await h.interrupt("TF-1");
+  await stop("TF-1");
+  writeFileSync(join(h.store.getTicket("TF-1")!.worktree, "web/dirty.ts"), "x");
+  await h.ship("TF-1");
+  await h.processMergeQueue(repo);
   await settle();
+  assert.equal(h.store.getTicket("TF-1")!.note, "waiting for clean tree");
+  assert.ok(sessF.sent.some((p) => p.id === "TF-1" && /uncommitted changes and the user asked to ship/.test(p.text)), JSON.stringify(sessF.sent));
+});
+
+test("a message sent right after Stop doesn't lose the Stop; its own turn's stop is ordinary", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await h.interrupt("TF-1");
+  await h.sendMessage("TF-1", "actually, do X instead"); // before the interrupted turn's result arrives
+  const sent = sessF.sent.length;
+  await stop("TF-1"); // the interrupted turn ends
+  assert.equal(sessF.sent.length, sent, "no carry-on for the interrupted turn");
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+  assert.equal(h.store.getTicket("TF-1")!.alert, null);
+  // The message's turn runs and stops on its own: the usual carry-on.
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await stop("TF-1");
+  assert.ok(sessF.sent.slice(sent).some((p) => /You stopped before the work reached review/.test(p.text)));
+});
+
+test("Stop while idle holds nudges until a message, and the message's turn stop is ordinary", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await turnStart("TF-1");
+  await stop("TF-1");
+  await stop("TF-1"); // the carry-on's turn ends too, with nothing done: flagged
+  assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
+  h.store.updateTicket("TF-1", { alert: null }); // as if Michael read it; the agent is idle
+  assert.equal(h.store.getTicket("TF-1")!.busy, 0);
+  const sent = sessF.sent.length;
+  await h.interrupt("TF-1"); // nothing running: no result will come
+  h.nudge("TF-1", "something");
+  assert.equal(await h.deliverNudges("TF-1"), false, "held");
+  await h.sendMessage("TF-1", "go on");
+  await turnStart("TF-1");
+  await toolWork("TF-1");
+  await stop("TF-1");
+  assert.ok(sessF.sent.slice(sent).some((p) => /You stopped before the work reached review/.test(p.text)), JSON.stringify(sessF.sent.slice(sent)));
 });

@@ -208,7 +208,7 @@ function render() {
   const f = S.form;
   const d = S.data;
   const pending = d.restartNeeded.length
-    ? `<p class="pending">Waiting for <code>harness start</code>: ${d.restartNeeded.map((k) => `${k === "port" ? "port" : k === "tmuxSession" ? "tmux session" : "worktree folder"} is still ${esc(d.running[k])}`).join(", ")}.</p>`
+    ? `<p class="pending">Waiting for <code>harness start</code>: ${d.restartNeeded.map((k) => `${k === "port" ? "port" : "worktree folder"} is still ${esc(d.running[k])}`).join(", ")}.</p>`
     : "";
   $("#set-file").textContent = d.file;
   $("#set-body").innerHTML = `
@@ -255,7 +255,6 @@ function render() {
     <section class="set-sec">
       <h3>Timing</h3>
       <div class="grid2">
-        ${num("nudgeQuietSec", "Quiet time before the harness types", "seconds", "So it never types over you in a session.", 0, 600)}
         ${num("ciTimeoutMin", "Give up waiting for CI after", "minutes", "", 1, 600)}
       </div>
     </section>
@@ -264,9 +263,8 @@ function render() {
       <h3>Startup</h3>
       <p class="intro">These take effect the next time you run <code>harness start</code>.</p>
       ${pending}
-      <div class="grid3">
+      <div class="grid2">
         ${num("port", "Port", "", "", 1024, 65535)}
-        <label class="field"><span class="lbl">tmux session</span><input data-k="tmuxSession" value="${esc(f.tmuxSession)}" spellcheck="false"></label>
         <label class="field"><span class="lbl">Worktree folder</span><input data-k="worktreeRoot" value="${esc(f.worktreeRoot)}" spellcheck="false"></label>
       </div>
     </section>`;

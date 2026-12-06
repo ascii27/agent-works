@@ -253,13 +253,13 @@ repos' own GitHub CI keeps running as today and is still what the merge waits fo
 
 ### The board without the terminal
 
-- Each card shows the agent's live timeline (from its Claude transcript, read from dev; today's
-  `readTimeline`), the current screen (`capture-pane` from dev), and the existing prompt controls
-  (answer, allow/deny, message), which still work by typing into the tmux pane.
+- Each card shows the agent's live activity (Phase 2: from the session's structured events, see
+  "Phase 2 design") and the prompt controls (answer, allow/deny, message, stop), which go to the
+  session as structured messages.
 - Each ticket shows its reviewers as rows: running/pass/fail, live stream while running, findings
   when done.
-- The Ink dashboard, `grid`/`ungrid`, and "jump into the pane" are removed. An escape hatch stays:
-  Michael can still `ssh dev` and `tmux attach` himself.
+- The Ink dashboard, `grid`/`ungrid`, and "jump into the pane" are removed. The escape hatch is
+  `ssh dev` and `claude --resume <session id>` in the worktree after stopping the session.
 
 ### Eva
 
@@ -301,6 +301,42 @@ format go to both repos together, as today.
 
 The ASC-111 sub-issues are re-cut to match: ASC-113 (local VM runtime) is dropped; the rest are
 rewritten for this layout.
+
+### Phase 2 design: structured sessions (Michael, Dec 6)
+
+Verified on aw-dev before planning (Claude Code 2.1.336): stream-json mode signs in with
+`CLAUDE_CODE_OAUTH_TOKEN` (model `claude-opus-5-5`, `apiKeySource: none`); `--permission-mode auto`
+holds; permission asks arrive as `can_use_tool` requests that an allow or a deny answers; one process
+takes several turns; `--resume <session id>` in a new process keeps the conversation.
+
+- **Runner on dev.** A small service (`agent-works-runner`, a systemd user unit on dev) owns one
+  Claude session per ticket through the Agent SDK (`@anthropic-ai/claude-agent-sdk`, its bundled
+  Claude executable, so agents no longer pick up Claude Code self-updates). It listens on
+  127.0.0.1:7880 on dev only and needs a token (`~/.agent-works/runner-token`, 0600, the same file on
+  control and dev). Control reaches it through a forward on the existing tunnel's SSH connection
+  (`-L 127.0.0.1:7880:127.0.0.1:7880`). Without a `dev:` block the daemon runs the same runner class
+  in-process.
+- **Events.** The runner appends every SDK message, plus its own `ask`, `ask-resolved` and `exited`
+  events, to one log on dev with a global sequence number, and serves `GET /events?after=N` as a long
+  poll. Control keeps the cursor in its store, so an SSH drop or a control restart loses nothing: it
+  catches up from the log. Pending asks are still pending after a catch-up.
+- **What it replaces.** `can_use_tool` replaces the PermissionRequest/PreToolUse hooks and reading
+  options off the screen; `system/permission_denied` replaces the PermissionDenied hook; a `result`
+  message is the Stop; tool results are PostToolUse; the runner's session list replaces `paneStatus`
+  and the session-down check. Messages, nudges and carry-ons are user messages sent to the session.
+  Questions are answered with `answers` in the tool input, so multi-select questions are answered on
+  the board too. Permission choices are Yes / No (with a message); "always allow" is never offered.
+  Folder trust prompts don't exist in this mode. The carry-on policy itself is unchanged.
+- **Same trust boundary as today.** Agents on dev run as the same user as the runner, so a hostile
+  agent could answer its own asks, exactly as it could type into its own tmux pane today. The
+  boundary stays dev vs control/orbit: ship and deploy are never runner operations. The token keeps
+  out accidental and cross-process access, nothing more.
+- **Lifetime.** Sessions are children of the runner. A runner restart (dev reboot, an update) ends
+  them; control raises the session-down alert as today and Restart resumes with the same session id.
+- **Activity view.** Control writes each ticket's events to `sessions/<id>/activity.jsonl` on
+  control, which `readTimeline` reads (no transcript mirror). The board's terminal tab, `/api/screen`,
+  `/api/keys`, xterm.js, the Ink dashboard, grid/ungrid and the session hooks are removed. The
+  activity view adds asks and answers inline and a Stop button (interrupt).
 
 ## Left to the builder
 

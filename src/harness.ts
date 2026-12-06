@@ -4,13 +4,12 @@ import { basename, dirname, join } from "node:path";
 import { HARNESS_HOME, projectFor, type HarnessConfig, type ProjectConfig } from "./config.ts";
 import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts";
 import type { LinearApi, LinearIssue } from "./linear.ts";
-import type { PaneStatus, Tmux } from "./tmux.ts";
+import type { PermissionAnswer, SessionEvent, SessionStatus, Sessions, StartOpts } from "./sessions.ts";
 import { makeGit } from "./git.ts";
 import type { Git } from "./git.ts";
 import { gh as realGh, parseSlug } from "./gh.ts";
 import { buildBrief, formatSiblings, kickoffPrompt, type SiblingInfo } from "./brief.ts";
 import { KeyedMutex } from "./mutex.ts";
-import { TranscriptMirror } from "./mirror.ts";
 import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
 import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
@@ -20,8 +19,9 @@ import { localHost, shq, type Host } from "./host.ts";
 
 export interface Deps {
   linear: LinearApi;
-  tmux: Tmux;
-  /** The machine the agents run on: worktrees, sessions, tmux. Defaults to this one. */
+  /** The session runner the agents run in: in-process on the Mac, over the tunnel on the dev VM. */
+  sessions: Sessions;
+  /** The machine the agents run on: worktrees and session files. Defaults to this one. */
   host?: Host;
   git?: Git;
   gh?: typeof realGh;
@@ -58,6 +58,17 @@ export interface Snapshot {
 }
 
 export { AGENT_STOPPED_ALERT };
+/** How a turn ended: on its own, by the board's Stop, or with an error result. */
+type StopKind = "normal" | "interrupted" | "error";
+
+/** The error text of an SDK result that failed: its `result`, else its `errors`, else its subtype; clipped. */
+function resultError(msg: any): string {
+  const errors = Array.isArray(msg?.errors) ? msg.errors.filter((x: unknown) => typeof x === "string" && x).join("; ") : "";
+  const text = (typeof msg?.result === "string" && msg.result.trim()) || errors || String(msg?.subtype ?? "unknown error");
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 200 ? `${flat.slice(0, 200)}…` : flat;
+}
+
 /** How many times per stage an agent that stopped is told to carry on before the stop is flagged. */
 const CARRY_ON_MAX = 2;
 
@@ -78,7 +89,14 @@ export const DEPLOY_UNREPORTED_ALERT = "Stopped without reporting the deploy (ha
 export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
 /** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
 export const NO_DEPLOY_SECTION = "Not deployed: this repo's CLAUDE.md has no Deploy section, so there is nothing to deploy. Verify from the PR or locally.";
-export const SESSION_DOWN_ALERT = "Claude session is not running (r to restart)";
+export const SESSION_DOWN_ALERT = "Claude session is not running (Restart on the board)";
+/** States whose session is stopped on purpose (or never matters): its `exited` raises nothing. */
+const NO_SESSION_STATES: TicketState[] = ["done", "abandoned", "failed", "merging"];
+/** The note on a ticket whose turn the board's Stop ended. */
+export const STOPPED_FROM_BOARD = "Stopped from the board";
+/** What a failed agent/sendMessage says when the runner (the agents' VM) is out of reach. */
+export const RUNNER_UNREACHABLE = "Can't reach the agents' VM right now; try again in a moment.";
+const unreachable = (e: unknown) => /runner unreachable/.test((e as Error)?.message ?? "");
 
 export interface AskQuestion {
   question: string;
@@ -87,13 +105,13 @@ export interface AskQuestion {
   options: { label: string; description?: string }[];
 }
 /**
- * A prompt Claude is blocked on in the pane, captured from PermissionRequest / PreToolUse hooks.
- * A `blocked` permission is one auto mode denied (PermissionDenied hook, ASC-104): there is no
- * dialog on screen, the agent stopped instead, so the answer is typed in as Michael's message.
+ * A prompt the agent is blocked on: the runner's open ask (`requestId`, answered through sessions.answer).
+ * A `blocked` permission is one auto mode denied (the SDK's permission_denied, ASC-104): there is no
+ * open ask, the agent stopped instead, so the answer is typed in as Michael's message.
  */
 export type Ask =
-  | { kind: "question"; questions: AskQuestion[]; at: number }
-  | { kind: "permission"; tool: string; input: Record<string, unknown>; at: number; blocked?: boolean; reason?: string };
+  | { kind: "question"; questions: AskQuestion[]; requestId: string; at: number }
+  | { kind: "permission"; tool: string; input: Record<string, unknown>; requestId?: string; at: number; blocked?: boolean; reason?: string };
 
 /** The choices for a blocked permission, shaped like a dialog's so the board and Eva answer it the same way. */
 export const BLOCKED_CHOICES = [
@@ -103,7 +121,13 @@ export const BLOCKED_CHOICES = [
 
 export const blockedAlert = (tool: string) => `Auto mode blocked ${tool}; needs your OK`;
 
-/** What is typed into the pane when Michael answers a blocked permission. */
+/** The alert an ask raises. */
+function askAlert(ask: Ask): string {
+  if (ask.kind === "question") return "Has a question";
+  return ask.blocked ? blockedAlert(ask.tool) : `Needs permission to use ${ask.tool}`;
+}
+
+/** What is sent to the session when Michael answers a blocked permission. */
 export function blockedAnswer(ask: { tool: string; input: Record<string, unknown> }, allow: boolean, message?: string): string {
   const cmd = ask.tool === "Bash" && typeof ask.input.command === "string" ? `\`${ask.input.command.trim()}\`` : `the ${ask.tool} call auto mode blocked`;
   if (allow) return `Yes, I approve: run ${cmd} now, this once. (Auto mode blocked it and I have reviewed it.) Then carry on.`;
@@ -119,42 +143,21 @@ export function parseAsk(t: Pick<Ticket, "ask">): Ask | null {
   }
 }
 
-/** Options of a permission dialog as shown in the pane ("1. Yes", "2. Yes, and always allow …", "3. No"). */
-export function permissionOptions(screen: string): { n: number; label: string }[] {
-  const lines = screen.split("\n");
-  let start = -1;
-  lines.forEach((l, i) => {
-    if (/Do you want to/i.test(l)) start = i;
-  });
-  if (start < 0) return [];
-  const out: { n: number; label: string }[] = [];
-  for (const l of lines.slice(start + 1)) {
-    const m = l.match(/^\s*(?:[❯>]\s*)?(\d)\.\s+(.*)$/);
-    if (m) out.push({ n: Number(m[1]), label: m[2].trim() });
-    else if (out.length && /^\s{4,}\S/.test(l) && !/Esc to/i.test(l)) out[out.length - 1].label += " " + l.trim();
-    else if (out.length && /Esc to|^\s*$/.test(l)) break;
+/** PATH on the dev VM after the harness CLI: the harness doesn't know the runner's own PATH there (node is /bin/node). */
+const DEV_PATH = "/usr/local/bin:/usr/bin:/bin";
+
+/** The model named in claude.extraArgs (`--model X` or `--model=X`), and the flags a session can't take. */
+export function claudeArgs(extraArgs: string[]): { model?: string; ignored: string[] } {
+  let model: string | undefined;
+  const ignored: string[] = [];
+  for (let i = 0; i < extraArgs.length; i++) {
+    const a = extraArgs[i];
+    if (a === "--model" && i + 1 < extraArgs.length) model = extraArgs[++i];
+    else if (a.startsWith("--model=")) model = a.slice("--model=".length);
+    else ignored.push(a);
   }
-  return out;
+  return { model, ignored };
 }
-
-/** tmux key names the web terminal may send (besides literal text). */
-export const ALLOWED_KEYS = new Set([
-  "Enter", "Escape", "Tab", "BTab", "BSpace", "DC", "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown", "Space",
-  "C-c", "C-d", "C-l", "C-u", "C-r", "C-o", "C-t", "C-a", "C-e", "C-k", "C-w", "M-Enter", "S-Tab",
-]);
-export const TRUST_PROMPT_ALERT = "Claude is asking whether to trust the worktree folder — jump in (enter) and accept";
-
-/** Blocking prompts Claude can show before any hook fires. */
-const BLOCKING_PROMPTS: [RegExp, string][] = [[/trust this folder/i, TRUST_PROMPT_ALERT]];
-
-/**
- * launch.sh on the dev VM: Claude signs in with the token Agent Works copied there. Never on the Mac, where the
- * same file can exist but the session must keep Michael's own login.
- */
-const DEV_TOKEN = `if [ -f ~/.agent-works/claude-oauth-token ]; then
-  export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"
-fi
-`;
 
 /** The same sign-in on one line, for the headless base redeploy on the dev VM. The token is read there, never sent. */
 const DEV_TOKEN_LINE = `if [ -f ~/.agent-works/claude-oauth-token ]; then export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"; fi; `;
@@ -194,7 +197,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0
 
 export class Harness {
   readonly linear: LinearApi;
-  readonly tmux: Tmux;
+  readonly sessions: Sessions;
   /** The agents' machine: every worktree, session file and agent command goes through it. */
   readonly host: Host;
   readonly git: Git;
@@ -203,8 +206,6 @@ export class Harness {
   readonly home: string;
   readonly sleep: (ms: number) => Promise<void>;
   private locks = new KeyedMutex();
-  /** Local copy of dev-VM transcripts (unused in Mac mode). */
-  readonly mirror: TranscriptMirror;
   nextPollAt = 0;
   lastPollError: string | null = null;
   /** Set while the agents' machine can't be reached (last tick's error); null when it can. */
@@ -221,13 +222,12 @@ export class Harness {
     deps: Deps,
   ) {
     this.linear = deps.linear;
-    this.tmux = deps.tmux;
+    this.sessions = deps.sessions;
     this.host = deps.host ?? localHost;
     this.git = deps.git ?? makeGit(this.host);
     this.gh = deps.gh ?? realGh;
     this.shell = deps.shell ?? ((cmd, cwd, logFile, env) => hostShell(this.host, cmd, cwd, logFile, env));
     this.home = deps.home ?? HARNESS_HOME;
-    this.mirror = new TranscriptMirror(this.host, join(this.home, "transcripts"));
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     const botToken = () => process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
     const evaDeps: EvaDeps = {
@@ -252,8 +252,8 @@ export class Harness {
       ship: (id) => this.ship(id),
       sendMessage: (id, text) => this.sendMessage(id, text),
       live: async (id) => {
-        const t = this.store.getTicket(id);
-        return !!t?.pane_id && (await this.tmux.paneStatus(t.pane_id)) === "alive";
+        const status = (await this.sessions.list())[id];
+        return status !== undefined && status !== "exited";
       },
     });
   }
@@ -294,7 +294,7 @@ export class Harness {
    * updated in place because the poll loop and the Linear client hold references to them.
    */
   applyConfig(next: HarnessConfig): string[] {
-    const restart: string[] = (["port", "publicHost", "tmuxSession", "worktreeRoot"] as const).filter(
+    const restart: string[] = (["port", "publicHost", "worktreeRoot"] as const).filter(
       (k) => next[k] !== this.cfg[k],
     );
     // agentPort defaults to port + 1; when it only follows a port change, `port` already says restart.
@@ -303,12 +303,12 @@ export class Harness {
     const devChanged = JSON.stringify(next.dev) !== JSON.stringify(this.cfg.dev);
     if (devChanged) restart.push("dev", "projects");
     const runningProjects = this.cfg.projects;
-    const { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot } = this.cfg;
+    const { port, agentPort, publicHost, dev, worktreeRoot } = this.cfg;
     Object.assign(this.cfg.claude, next.claude);
     Object.assign(this.cfg.linearStates, next.linearStates);
     Object.assign(this.cfg.slack, next.slack);
     const { claude: _c, linearStates: _l, slack: _s, ...rest } = next;
-    Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, tmuxSession, worktreeRoot });
+    Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, worktreeRoot });
     if (devChanged) this.cfg.projects = runningProjects;
     return restart;
   }
@@ -376,36 +376,13 @@ export class Harness {
       .map((s) => ({ identifier: s.identifier, title: s.title, state: s.state, branch: s.branch, touched: JSON.parse(s.touched) }));
   }
 
-  /** The agent's tmux pane id, or null if it has none / it's gone. */
-  private async pane(t: Ticket): Promise<string | null> {
-    if (!t.pane_id) return null;
-    return (await this.tmux.paneStatus(t.pane_id)) === "missing" ? null : t.pane_id;
-  }
-
-  private async killAgentPane(t: Ticket) {
-    if (t.pane_id) await this.tmux.killPane(t.pane_id);
-  }
-
-  /** Agent panes that currently exist, for grid/ungrid. */
-  private async livePanes(): Promise<{ pane: string; name: string }[]> {
-    const out: { pane: string; name: string }[] = [];
-    for (const t of this.store.activeTickets()) {
-      const p = await this.pane(t);
-      if (p) out.push({ pane: p, name: t.identifier });
+  /** Stops the ticket's session; a runner out of reach is logged, never thrown. */
+  private async stopSession(t: Ticket) {
+    try {
+      await this.sessions.stop(t.identifier);
+    } catch (e) {
+      this.store.log(t.identifier, "session-stop-failed", (e as Error).message);
     }
-    return out;
-  }
-
-  async grid(): Promise<CmdResult> {
-    const panes = await this.livePanes();
-    if (!panes.length) return { ok: false, message: "No agent sessions to tile." };
-    await this.tmux.grid(this.cfg.tmuxSession, panes);
-    return { ok: true, message: `Tiled ${panes.length} agent(s) into the "agents" window.` };
-  }
-
-  async ungrid(): Promise<CmdResult> {
-    await this.tmux.ungrid(this.cfg.tmuxSession, await this.livePanes());
-    return { ok: true, message: "Agents are back in their own windows." };
   }
 
   // ------------------------------------------------------------------ polling
@@ -520,8 +497,9 @@ export class Harness {
       this.store.updateTicket(id, { deployable: hasDeploy ? 1 : 0 });
       const comments = await this.linear.comments(issue.id).catch(() => []);
       await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null }), mds);
-      await this.launchWindow(t, false);
-      this.set(id, { state: "working", note: null });
+      await this.launchSession(t, false);
+      // A tick that raced the start may have flagged the session down before it was listed.
+      this.set(id, { state: "working", note: null, alert: null });
       await this.linearSafe("set In Progress", id, () => this.linear.setState(issue.id, issue.teamId, "inProgress"));
       await this.linearSafe("comment", id, () =>
         this.linear.comment(issue.id, `🤖 Picked up by Agent Works. Working on branch \`${t.branch}\`.`),
@@ -532,68 +510,54 @@ export class Harness {
     return this.ticket(id);
   }
 
-  /** Claude Code hook settings for a session. Rewritten on every launch so resumed sessions get new hooks too. */
-  private async writeHookSettings(t: Ticket, claudeMds?: string[]) {
-    const dir = this.sessionDir(t.identifier);
-    const { node, agentWorks } = this.host.paths;
-    const hook = (event: string) => ({
-      type: "command",
-      command: `HARNESS_TICKET=${t.identifier} HARNESS_PORT=${this.cfg.agentPort} ${JSON.stringify(node)} ${JSON.stringify(join(agentWorks, "bin", "harness-hook.mjs"))} ${event}`,
-      timeout: 10,
-    });
-    const all = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PermissionRequest", "PermissionDenied"];
-    const hooks: Record<string, unknown[]> = Object.fromEntries(all.map((ev) => [ev, [{ matcher: "", hooks: [hook(ev)] }]]));
-    // Questions also show up here, even in modes that skip the permission dialog.
-    hooks.PreToolUse = [{ matcher: "AskUserQuestion", hooks: [hook("PreToolUse")] }];
-    // The repo's documented deploy and check commands are pre-approved, so auto mode never stops the agent on them (ASC-109).
+  /**
+   * The session's settings.json: the repo's documented deploy and check commands are pre-approved, so auto mode never
+   * stops the agent on them (ASC-109). Rewritten on every launch, so resumed sessions pick up CLAUDE.md changes. No
+   * hooks: the runner reports what the session does.
+   */
+  private async writeSettings(t: Ticket, claudeMds?: string[]) {
     const permissions = { allow: sessionAllowRules(claudeMds ?? (await readClaudeMds(this.host, t.worktree))) };
-    await this.host.writeFile(join(dir, "settings.json"), JSON.stringify({ permissions, hooks }, null, 2));
+    await this.host.writeFile(join(this.sessionDir(t.identifier), "settings.json"), JSON.stringify({ permissions }, null, 2));
   }
 
   private async writeSessionFiles(t: Ticket, brief: string, claudeMds: string[]) {
-    const dir = this.sessionDir(t.identifier);
-    await this.writeHookSettings(t, claudeMds);
-    await this.host.writeFile(join(dir, "brief.md"), brief);
-    await this.host.writeFile(join(dir, "kickoff.txt"), kickoffPrompt(t.identifier));
-    const common = [
-      `--settings ${JSON.stringify(join(dir, "settings.json"))}`,
-      `--permission-mode ${this.cfg.claude.permissionMode}`,
-      ...this.cfg.claude.extraArgs,
-    ].join(" ");
-    await this.host.writeFile(
-      join(dir, "launch.sh"),
-      `#!/bin/bash
-# Generated by Agent Works for ${t.identifier}
-${this.cfg.dev ? DEV_TOKEN : ""}export PATH=${shq(join(this.host.paths.agentWorks, "bin"))}:"$PATH"
-cd ${JSON.stringify(t.worktree)} || exit 1
-DIR=${JSON.stringify(dir)}
-if [ "$1" = "resume" ]; then
-  exec claude --resume ${t.session_id} ${common}
-fi
-exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
-  --append-system-prompt "$(cat "$DIR/brief.md")" "$(cat "$DIR/kickoff.txt")"
-`,
-      0o755,
-    );
+    await this.writeSettings(t, claudeMds);
+    await this.host.writeFile(join(this.sessionDir(t.identifier), "brief.md"), brief);
   }
 
-  private async launchWindow(t: Ticket, resume: boolean) {
-    await this.killAgentPane(t);
-    if (resume) await this.writeHookSettings(t);
-    const script = join(this.sessionDir(t.identifier), "launch.sh");
-    const pane = await this.tmux.newAgentPane({
-      session: this.cfg.tmuxSession,
-      name: t.identifier,
+  /** claude.extraArgs whose ignored flags were last logged, so each set is logged once. */
+  private ignoredArgsLogged: string | null = null;
+
+  /** Starts the ticket's session in the runner (a live one is replaced), or resumes it: same session id, no new prompt. */
+  private async launchSession(t: Ticket, resume: boolean): Promise<void> {
+    const dir = this.sessionDir(t.identifier);
+    if (resume) await this.writeSettings(t);
+    // The brief is the system prompt on every launch; a resumed session doesn't keep it.
+    const brief = (await this.host.readFile(join(dir, "brief.md")).catch(() => null)) ?? undefined;
+    const { model, ignored } = claudeArgs(this.cfg.claude.extraArgs);
+    const ignoredText = ignored.join(" ");
+    if (ignored.length && ignoredText !== this.ignoredArgsLogged) this.store.log(null, "config", `claude.extraArgs ignored: ${ignoredText}`);
+    this.ignoredArgsLogged = ignored.length ? ignoredText : null;
+    const bin = join(this.host.paths.agentWorks, "bin");
+    const opts: StartOpts = {
+      id: t.identifier,
+      sessionId: t.session_id,
+      resume,
       cwd: t.worktree,
-      command: `${JSON.stringify(script)}${resume ? " resume" : ""}`,
+      ...(resume ? {} : { prompt: kickoffPrompt(t.identifier) }),
+      ...(brief !== undefined ? { appendSystemPrompt: brief } : {}),
+      settingsPath: join(dir, "settings.json"),
+      permissionMode: this.cfg.claude.permissionMode,
+      ...(model ? { model } : {}),
       env: {
         HARNESS_TICKET: t.identifier,
         HARNESS_PORT: String(this.cfg.agentPort),
-        // tmux doesn't expand $PATH, so on the dev VM launch.sh puts the harness CLI on it instead.
-        ...(this.cfg.dev ? {} : { PATH: `${join(this.host.paths.agentWorks, "bin")}:${process.env.PATH ?? ""}` }),
+        // The runner merges its own environment first; on the dev VM the harness doesn't know that PATH, so it sends a fixed one.
+        PATH: `${bin}:${this.cfg.dev ? DEV_PATH : (process.env.PATH ?? "")}`,
       },
-    });
-    this.store.updateTicket(t.identifier, { pane_id: pane });
+    };
+    await this.sessions.start(opts);
+    this.boardStops.delete(t.identifier); // a new or resumed session: no Stop of the board's applies to it
   }
 
   async restart(id: string): Promise<CmdResult> {
@@ -601,89 +565,253 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     if (t.state === "failed") {
       // Clean up the partial start; next poll picks it up again from Todo.
       await this.git.removeWorktree(t.repo, t.worktree, t.branch).catch(() => {});
-      await this.killAgentPane(t);
+      await this.stopSession(t);
       this.store.db.prepare("DELETE FROM tickets WHERE identifier = ?").run(id);
       this.store.log(id, "retry", "will be picked up again on next poll if still in Todo");
       return { ok: true, message: `${id} reset; it will be picked up again if it is still in Todo.` };
     }
-    await this.launchWindow(t, true);
+    await this.launchSession(t, true);
     const state: TicketState = t.state === "paused" ? (t.ready ? "verifying" : "working") : t.state;
     this.set(id, { alert: null, busy: 0, state });
     return { ok: true, message: `Resumed claude session for ${id}.` };
   }
 
-  // ------------------------------------------------------------------ hooks
+  // ------------------------------------------------------------------ session events
 
-  /** The file readTimeline should read: Claude's own transcript on this Mac, else the local mirror of the dev VM's. */
-  transcriptFile(t: Ticket): string | null {
-    if (!this.cfg.dev) return t.transcript_path;
-    return t.transcript_path ? this.mirror.localPath(t.identifier) : null;
+  /** The ticket's activity log on this machine: every runner event of its session, one JSON line each. */
+  transcriptFile(t: Ticket): string {
+    return join(this.home, "sessions", t.identifier, "activity.jsonl");
   }
 
-  /** Copy new transcript lines from the dev VM; failures are logged, never thrown. */
-  private async syncTranscript(id: string): Promise<void> {
-    if (!this.cfg.dev) return;
-    try {
-      await this.mirror.sync(id, this.store.getTicket(id)?.transcript_path ?? null);
-    } catch (e) {
-      this.store.log(id, "mirror-error", e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  async onHook(id: string, event: string, payload: any): Promise<void> {
-    const t = this.store.getTicket(id);
-    if (!t) return;
-    if (payload?.transcript_path && payload.transcript_path !== t.transcript_path) {
-      this.store.updateTicket(id, { transcript_path: payload.transcript_path });
-    }
-    void this.syncTranscript(id);
-    switch (event) {
-      case "PreToolUse":
-      case "PermissionRequest": {
-        const tool: string | undefined = payload?.tool_name;
-        const input = payload?.tool_input ?? {};
-        let ask: Ask | null = null;
-        let alert = "";
-        if (tool === "AskUserQuestion" && Array.isArray(input.questions)) {
-          ask = { kind: "question", questions: input.questions, at: Date.now() };
-          alert = "Has a question";
-        } else if (event === "PermissionRequest" && tool) {
-          ask = { kind: "permission", tool, input, at: Date.now() };
-          alert = `Needs permission to use ${tool}`;
+  /**
+   * Reads the runner's events for as long as `signal` allows and hands each to onSessionEvent, in order.
+   * The cursor (the last seq handled) is kept in kv `runner_cursor`, so a restarted daemon carries on where it left off.
+   */
+  async pumpEvents(signal: AbortSignal): Promise<void> {
+    let cursor = Number(this.store.getKv("runner_cursor") ?? 0) || 0;
+    let failing: string | null = null;
+    while (!signal.aborted) {
+      let batch: SessionEvent[];
+      try {
+        batch = await this.sessions.events(cursor, 25_000);
+        if (!batch.length && cursor > 0 && !signal.aborted && !(await this.sessions.events(Math.max(0, cursor - 1), 0)).length) {
+          // Not even the event at the cursor is there: the runner's log was reset. Start over from its beginning.
+          this.store.log(null, "runner-reset", `the runner's event log no longer reaches #${cursor}; reading it from the start`);
+          cursor = 0;
+          this.store.setKv("runner_cursor", "0");
+          continue;
         }
-        if (ask) this.set(id, { ask: JSON.stringify(ask), alert, busy: 1 });
-        break;
+      } catch (e) {
+        if (signal.aborted) break;
+        const msg = (e as Error).message;
+        if (failing !== msg) this.store.log(null, "runner-events-error", msg);
+        failing = msg;
+        await this.sleep(5000);
+        continue;
       }
-      case "PermissionDenied": {
-        // Auto mode refused a call; Claude carries on (usually to stop and ask). Kept until it stops.
-        const tool: string | undefined = payload?.tool_name;
-        if (tool) this.set(id, { denied: JSON.stringify({ tool, input: payload?.tool_input ?? {}, reason: payload?.reason ?? null }) });
-        break;
+      if (failing !== null) this.store.log(null, "runner-events", "reading events again");
+      failing = null;
+      for (const e of batch) {
+        if (signal.aborted) break;
+        if (e.seq <= cursor) continue;
+        try {
+          await this.onSessionEvent(e);
+        } catch (err) {
+          this.store.log(e.id ?? null, "event-error", `#${e.seq} ${e.kind}: ${(err as Error).message}`);
+        }
+        cursor = e.seq;
+        // Saved per event: a crash mid-batch handles at most this one again.
+        try {
+          this.store.setKv("runner_cursor", String(cursor));
+        } catch (err) {
+          this.store.log(null, "runner-cursor-error", (err as Error).message);
+        }
       }
-        this.store.log(id, "session-start", payload?.source ?? "");
-        break;
-      case "UserPromptSubmit":
-        this.set(id, { busy: 1, alert: null, ask: null, denied: null });
-        break;
-      case "PostToolUse":
-        { const c = this.carriedOn.get(id); if (c) c.worked = true; }
-        if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
-        break;
-      case "Notification": {
-        const msg: string = payload?.message ?? "Claude needs your attention";
-        if (t.ask) break; // already captured in detail by PermissionRequest
-        const isPermission = /permission/i.test(msg);
-        // After the agent is done coding, idle reminders are noise; only permission prompts are alerts.
-        if (t.state === "working" || t.state === "starting" || isPermission) this.set(id, { alert: msg });
-        break;
-      }
-      case "Stop":
-        await this.onStop(id);
-        break;
     }
   }
 
-  private async onStop(id: string) {
+  /** Tool calls seen in assistant messages, by tool_use id, so a permission_denied can say what was denied. */
+  private toolUses = new Map<string, { tool: string; input: Record<string, unknown> }>();
+
+  /** The last activity-log append error per ticket, so each is logged once. */
+  private activityErrors = new Map<string, string>();
+
+  /** One event from the session runner: what Claude's hooks used to report. Events of unknown tickets are skipped. */
+  async onSessionEvent(e: SessionEvent): Promise<void> {
+    const t = this.store.getTicket(e.id);
+    if (!t) return;
+    const id = t.identifier;
+    // The activity log is for the board; a failed append must not cost the event itself.
+    try {
+      const file = this.transcriptFile(t);
+      mkdirSync(dirname(file), { recursive: true });
+      appendFileSync(file, JSON.stringify(e) + "\n");
+      this.activityErrors.delete(id);
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (this.activityErrors.get(id) !== msg) this.store.log(id, "activity-error", msg);
+      this.activityErrors.set(id, msg);
+    }
+    switch (e.kind) {
+      case "sdk":
+        return this.onSdkMessage(t, e.msg);
+      case "ask": {
+        const current = parseAsk(t);
+        // Already the ticket's ask (the same event read again): nothing new to tell anyone.
+        if (current && "requestId" in current && current.requestId === e.requestId) return;
+        const at = e.at ?? Date.now();
+        if (e.tool === "AskUserQuestion") {
+          const questions = Array.isArray(e.input?.questions) ? (e.input.questions as AskQuestion[]) : [];
+          const ask: Ask = { kind: "question", questions, requestId: e.requestId, at };
+          this.set(id, { ask: JSON.stringify(ask), alert: "Has a question", busy: 1 });
+        } else {
+          const ask: Ask = { kind: "permission", tool: e.tool, input: e.input ?? {}, requestId: e.requestId, at };
+          this.set(id, { ask: JSON.stringify(ask), alert: `Needs permission to use ${e.tool}`, busy: 1 });
+        }
+        return;
+      }
+      case "ask-resolved": {
+        const current = parseAsk(t);
+        if (!current || !("requestId" in current) || current.requestId !== e.requestId) return;
+        this.set(id, { ask: null, ...(t.alert === askAlert(current) ? { alert: null } : {}) });
+        return;
+      }
+      case "exited": {
+        // A finished, failed or merging ticket's session is stopped on purpose (ship, abandon): that isn't "down".
+        const quiet = (x: Ticket | undefined) => !x || NO_SESSION_STATES.includes(x.state) || x.alert === SESSION_DOWN_ALERT;
+        if (quiet(t)) return;
+        // A replaced session exits after its successor started: only a ticket with no live session is down.
+        const status = (await this.sessions.list().catch(() => ({}) as Record<string, SessionStatus>))[id];
+        if (status === "running" || status === "idle") return;
+        const now = this.store.getTicket(id); // it may have changed while the runner answered
+        if (quiet(now)) return;
+        this.set(id, { alert: SESSION_DOWN_ALERT, busy: 0 });
+        return;
+      }
+    }
+  }
+
+  private async onSdkMessage(t: Ticket, msg: any): Promise<void> {
+    const id = t.identifier;
+    const content: any[] = Array.isArray(msg?.message?.content) ? msg.message.content : [];
+    switch (msg?.type) {
+      case "system":
+        if (msg.subtype === "init") {
+          // A turn starts (the SDK sends init ahead of each turn): what UserPromptSubmit and SessionStart reported.
+          this.store.log(id, "session-start", msg.session_id ?? "");
+          this.set(id, { busy: 1, alert: null, ask: null, denied: null });
+        } else if (msg.subtype === "permission_denied" && typeof msg.tool_name === "string") {
+          // Auto mode refused a call; Claude carries on (usually to stop and ask). Kept until it stops.
+          const call = this.toolUses.get(msg.tool_use_id);
+          const reason = typeof msg.decision_reason === "string" && msg.decision_reason ? msg.decision_reason : null;
+          this.set(id, { denied: JSON.stringify({ tool: msg.tool_name, input: call?.input ?? {}, reason }) });
+        }
+        return;
+      case "assistant": {
+        const uses = content.filter((b) => b?.type === "tool_use");
+        for (const b of uses) this.rememberToolUse(b.id, b.name, b.input);
+        if (uses.length) this.didWork(id);
+        return;
+      }
+      case "user":
+        if (content.some((b) => b?.type === "tool_result")) {
+          for (const b of content) if (b?.type === "tool_result") this.toolUses.delete(b.tool_use_id);
+          this.didWork(id);
+        }
+        return;
+      case "result": {
+        // The board's Stop ended this turn: no carry-on, no flag (the user stopped it on purpose).
+        const mark = this.boardStops.get(id);
+        if (mark === "pending" || mark === "resumed") {
+          if (mark === "pending") this.boardStops.set(id, "stopped");
+          else this.boardStops.delete(id);
+          this.onStop(id, "interrupted");
+          return;
+        }
+        if (msg.is_error === true || (typeof msg.subtype === "string" && msg.subtype !== "success")) {
+          this.onStop(id, "error", resultError(msg));
+          return;
+        }
+        this.onStop(id);
+        return;
+      }
+    }
+  }
+
+  private rememberToolUse(toolUseId: unknown, tool: unknown, input: unknown) {
+    if (typeof toolUseId !== "string") return;
+    this.toolUses.set(toolUseId, { tool: String(tool ?? ""), input: input && typeof input === "object" ? (input as Record<string, unknown>) : {} });
+    // Results normally remove them; keep the map small whatever happens.
+    if (this.toolUses.size > 500) this.toolUses.delete(this.toolUses.keys().next().value!);
+  }
+
+  /** The agent used a tool (what PostToolUse reported): it is working, and a carry-on since then was heeded. */
+  private didWork(id: string) {
+    const c = this.carriedOn.get(id);
+    if (c) c.worked = true;
+    const t = this.ticket(id);
+    const ask = parseAsk(t);
+    // An open runner ask stays until the runner closes it (ask-resolved); a blocked one is over once the agent works again.
+    if (ask && "requestId" in ask && ask.requestId) {
+      if (!t.busy) this.set(id, { busy: 1 });
+      return;
+    }
+    if (t.alert || !t.busy || t.ask) this.set(id, { busy: 1, alert: null, ask: null });
+  }
+
+  /** Follow-ups of stops still running (git over SSH, nudges, merges), so tests and shutdown can wait for them. */
+  private followUps = new Set<Promise<void>>();
+
+  /** For tests: resolves once every stop follow-up started so far has finished. */
+  async settled(): Promise<void> {
+    while (this.followUps.size) await Promise.all([...this.followUps]);
+  }
+
+  /**
+   * The agent's turn ended. The ticket's state changes now; the follow-ups that reach the network (touched files, push
+   * after feedback, nudges, the merge queue) run in the background, one ticket's in order, so a slow push never holds
+   * up the events of other tickets.
+   */
+  private onStop(id: string, kind: StopKind = "normal", error?: string): void {
+    const stop = this.stopState(id);
+    if (kind === "interrupted") this.set(id, { note: STOPPED_FROM_BOARD });
+    if (kind === "error") this.set(id, { alert: `Claude stopped with an error: ${error}` });
+    const job = this.locks
+      .run(`stop:${id}`, () => this.afterStop(id, stop, kind))
+      .catch((e) => this.store.log(id, "stop-error", (e as Error).message))
+      .finally(() => this.followUps.delete(job));
+    this.followUps.add(job);
+  }
+
+  /**
+   * Tickets the board's Stop interrupted: "pending" until the interrupted turn's result arrives, then "stopped"
+   * ("stopped" at once if no turn was running). "resumed": a message went in before that result arrived, so the
+   * result is still the Stop's, but nothing is held after it. Meanwhile queued nudges wait (the user said stop).
+   */
+  private boardStops = new Map<string, "pending" | "resumed" | "stopped">();
+
+  /** Something was sent to the session: a Stop whose turn already ended no longer holds; one still ending is "resumed". */
+  private afterSend(id: string) {
+    if (this.boardStops.get(id) === "pending") this.boardStops.set(id, "resumed");
+    else this.boardStops.delete(id);
+  }
+
+  /**
+   * The harness starts a stage for the user (deploy slot granted, ship needs a commit, ship halted): its instructions
+   * go through whatever the board's Stop held. Carry-ons stay held.
+   */
+  private releaseBoardStop(id: string) {
+    if (this.boardStops.get(id) === "stopped") this.boardStops.delete(id);
+    else if (this.boardStops.get(id) === "pending") this.boardStops.set(id, "resumed");
+  }
+
+  /** Each ticket's stops, counted, so a stop's follow-up can tell whether a later turn has begun since. */
+  private stops = new Map<string, number>();
+
+  /** Applies a stop's state changes; returns the stop's number. */
+  private stopState(id: string): number {
+    const stop = (this.stops.get(id) ?? 0) + 1;
+    this.stops.set(id, stop);
     const before = this.ticket(id);
     // Auto mode denied a call this turn: the agent stopped for want of it, so it becomes a permission prompt.
     const denied = before.denied ? (JSON.parse(before.denied) as { tool: string; input: Record<string, unknown>; reason: string | null }) : null;
@@ -698,10 +826,31 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       ...(blocked ? { alert: blockedAlert(blocked.tool) } : {}),
     });
     if (t.state === "starting") t = this.set(id, { state: "working" });
+    return stop;
+  }
+
+  private async afterStop(id: string, stop: number, kind: StopKind = "normal") {
+    // The agent took up work again (a message, a new turn) or stopped again while this ran: what to tell it or flag
+    // is no longer this stop's to decide.
+    const resumed = () => this.stops.get(id) !== stop || !!this.ticket(id).busy;
+    let t = this.ticket(id);
     await this.refreshTouched(t).catch(() => {});
     t = this.ticket(id);
 
-    if (t.state === "working" && !t.alert) {
+    if (kind !== "normal") {
+      // Stopped from the board, or by an error (flagged in onStop): nobody tells it to carry on. New commits still go up.
+      if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
+        await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
+      }
+      void this.processMergeQueue(t.repo);
+      return;
+    }
+    if (resumed()) {
+      // Only the follow-ups that don't judge the stop: a push of new commits, and the merge queue.
+      if (["verifying", "waiting_deploy", "deploying"].includes(t.state)) {
+        await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
+      }
+    } else if (t.state === "working" && !t.alert) {
       // Mid-ticket stops are usually an offer or a question the agent can settle itself; it is told once to decide
       // and carry on. Stopping again without doing anything in between is a real stop (ASC-109).
       if (!this.carryOn(id, t.state, CARRY_ON_WORKING)) this.set(id, { alert: AGENT_STOPPED_ALERT });
@@ -709,7 +858,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       await this.syncAfterFeedback(id).catch((e) => this.set(id, { note: `push failed: ${(e as Error).message}` }));
       // Asked to deploy but stopped without reporting back (and no deploy request is still waiting to be delivered).
       t = this.ticket(id);
-      if (t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length && !this.carryOn(id, t.state, CARRY_ON_DEPLOYING)) {
+      if (!resumed() && t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length && !this.carryOn(id, t.state, CARRY_ON_DEPLOYING)) {
         this.set(id, { alert: DEPLOY_UNREPORTED_ALERT });
       }
     }
@@ -776,12 +925,15 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     const pending = this.store.pendingNudges(id);
     if (!pending.length) return false;
     if (!force) {
-      if (t.busy || t.alert || t.state === "merging") return false;
+      if (t.busy || t.alert || t.state === "merging" || this.boardStops.has(id)) return false;
     }
-    const pane = await this.pane(t);
-    if (!pane) return false;
-    if (!force && Date.now() / 1000 - (await this.tmux.activity(pane)) < this.cfg.nudgeQuietSec) return false;
-    await this.tmux.paste(pane, pending.map((n) => n.text).join("\n\n"));
+    // No terminal to type over any more, so no quiet wait; a session that isn't live refuses the message.
+    try {
+      await this.sessions.send(id, pending.map((n) => n.text).join("\n\n"));
+    } catch {
+      return false;
+    }
+    this.afterSend(id);
     this.store.markNudgesDelivered(pending.map((n) => n.id));
     this.set(id, { busy: 1, alert: null });
     this.store.log(id, "nudge-delivered", `${pending.length} message(s)`);
@@ -912,6 +1064,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
       const text = deployInstructions(t.branch, head);
       if (opts.reply) return { ok: true, message: text };
       this.nudge(id, text);
+      this.releaseBoardStop(id);
       void this.deliverNudges(id);
       return { ok: true, message: `${id}'s agent has been asked to deploy ${head.slice(0, 7)}.` };
     });
@@ -1084,6 +1237,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
           if (head.note !== "waiting for clean tree") {
             this.set(head.identifier, { note: "waiting for clean tree" });
             this.nudge(head.identifier, "You have uncommitted changes and the user asked to ship. Commit them (or discard if they're junk), then stop.");
+            this.releaseBoardStop(head.identifier);
             await this.deliverNudges(head.identifier);
           }
           return;
@@ -1100,6 +1254,7 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     const fail = async (note: string, nudge: string, back: TicketState) => {
       this.set(id, { state: back, note, queued_at: null });
       this.nudge(id, nudge);
+      this.releaseBoardStop(id);
       await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Ship halted: ${note}`));
     };
     try {
@@ -1162,11 +1317,11 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
     }
   }
 
-  /** Close out a ticket: release the deploy slot, kill window, remove worktree. */
+  /** Close out a ticket: release the deploy slot, stop the session, remove worktree. */
   private async finish(id: string, state: "done" | "abandoned") {
     const t = this.ticket(id);
     this.set(id, { state, alert: null, busy: 0, note: null, queued_at: null });
-    await this.killAgentPane(t);
+    await this.stopSession(t);
     if (state === "done") {
       await this.git.removeWorktree(t.repo, t.worktree, t.branch).catch(() => {});
       await this.git.deleteRemoteBranch(t.repo, t.branch).catch(() => {});
@@ -1238,146 +1393,155 @@ exec claude --session-id ${t.session_id} --name ${t.identifier} ${common} \\
   }
 
   async tick(): Promise<void> {
+    let sessions: Record<string, SessionStatus>;
+    try {
+      sessions = await this.sessions.list();
+    } catch (e) {
+      // The runner is out of reach (tunnel or dev VM down): say so once, and leave every ticket as it is until it's back.
+      const msg = (e as Error).message;
+      if (this.hostError === null) this.store.log(null, "host-unreachable", msg);
+      this.hostError = msg;
+      return;
+    }
+    if (this.hostError !== null) {
+      this.store.log(null, "host-reachable", this.host.name);
+      this.hostError = null;
+    }
     const repos = new Set<string>();
     for (const t of this.store.activeTickets()) {
-      if (t.state === "failed") continue;
-      const pane = t.pane_id;
-      let status: PaneStatus | null = null;
-      try {
-        status = pane ? await this.tmux.paneStatus(pane) : null;
-      } catch (e) {
-        // The agents' machine is out of reach (SSH): say so once, and leave every ticket as it is until it's back.
-        const msg = (e as Error).message;
-        if (this.hostError === null) this.store.log(null, "host-unreachable", msg);
-        this.hostError = msg;
-        return;
-      }
-      if (pane && this.hostError !== null) {
-        this.store.log(null, "host-reachable", this.host.name);
-        this.hostError = null;
-      }
-      if (!pane || status !== "alive") {
+      // A starting ticket's session isn't listed until its start finishes.
+      if (t.state === "failed" || t.state === "starting") continue;
+      const status = sessions[t.identifier];
+      if (status === undefined || status === "exited") {
         const msg = SESSION_DOWN_ALERT;
         if (t.alert !== msg && t.state !== "merging") this.set(t.identifier, { alert: msg, busy: 0 });
         continue;
       }
-      if (!t.alert && t.busy) {
-        // Some prompts (e.g. folder trust) block before any hook fires; spot them on screen.
-        const screen = await this.tmux.capture(pane).catch(() => "");
-        const hit = BLOCKING_PROMPTS.find(([re]) => re.test(screen));
-        if (hit) {
-          this.set(t.identifier, { alert: hit[1] });
-          continue;
-        }
-      }
       await this.deliverNudges(t.identifier).catch(() => {});
-      if (CODING_STATES.includes(t.state) || t.state === "verifying" || t.state === "deploying") void this.syncTranscript(t.identifier);
       if (t.state === "merge_queued") repos.add(t.repo);
     }
     this.eva.heartbeats();
     for (const r of repos) void this.processMergeQueue(r);
   }
 
-  // ------------------------------------------------------------------ talking to the pane (web UI)
+  // ------------------------------------------------------------------ talking to the session (web UI, Eva)
 
-  private async livePane(id: string): Promise<string> {
-    const t = this.ticket(id);
-    const pane = await this.pane(t);
-    if (!pane || (await this.tmux.paneStatus(pane)) !== "alive") throw new Error(`${id} has no running Claude session. Restart it first.`);
-    return pane;
+  /** Sends a user message into the ticket's live session. */
+  private async sendToSession(id: string, text: string): Promise<void> {
+    this.ticket(id);
+    try {
+      await this.sessions.send(id, text);
+    } catch (e) {
+      if (unreachable(e)) throw new Error(RUNNER_UNREACHABLE);
+      throw new Error(`${id} has no running Claude session (${(e as Error).message}). Restart it first.`);
+    }
+    this.afterSend(id); // a new turn: its stop is an ordinary one
   }
 
-  /** Answer a pending AskUserQuestion by picking options (1-based) or typing text, one answer per question. */
-  async answerQuestion(id: string, answers: { option?: number; text?: string }[]): Promise<CmdResult> {
+  /**
+   * Hands Michael's answer to the runner's open ask, then clears the ask itself (a later ask-resolved
+   * for it is a no-op). False from the runner: the ask is gone (answered elsewhere), so the stale card
+   * goes too. A throw: no live session to answer, so the ask stays for after a restart.
+   */
+  private async answerAsk(id: string, ask: Ask, a: PermissionAnswer, gone: string): Promise<CmdResult | null> {
+    let found: boolean;
+    try {
+      found = await this.sessions.answer(id, ask.requestId!, a);
+    } catch (e) {
+      if (unreachable(e)) return { ok: false, message: RUNNER_UNREACHABLE };
+      return { ok: false, message: `${id} has no running Claude session. Restart it first.` };
+    }
+    // Only the ask that was answered is cleared: a newer one may have arrived while the runner answered.
+    const t = this.ticket(id);
+    const same = parseAsk(t)?.requestId === ask.requestId;
+    const clear = same ? { ask: null, ...(t.alert === askAlert(ask) ? { alert: null } : {}) } : {};
+    if (!found) {
+      if (same) this.set(id, clear);
+      return { ok: false, message: gone };
+    }
+    this.set(id, { ...clear, busy: 1 });
+    return null;
+  }
+
+  /**
+   * Answer a pending AskUserQuestion, one answer per question: an option (1-based), several options
+   * for a multi-select question, or text. Claude gets them keyed by the question text.
+   */
+  async answerQuestion(id: string, answers: { option?: number; options?: number[]; text?: string }[]): Promise<CmdResult> {
     const ask = parseAsk(this.ticket(id));
-    if (!ask || ask.kind !== "question") return { ok: false, message: "That question has already been answered." };
-    if (ask.questions.some((q) => q.multiSelect)) return { ok: false, message: "Multi-select questions need the terminal tab." };
-    const pane = await this.livePane(id);
+    const gone = "That question has already been answered.";
+    if (!ask || ask.kind !== "question") return { ok: false, message: gone };
+    const out: Record<string, string> = {};
     for (const [i, q] of ask.questions.entries()) {
-      const a = answers[i];
-      if (a?.text?.trim()) {
-        await this.tmux.sendKeys(pane, [String(q.options.length + 1)]); // "Type something."
-        await this.sleep(250);
-        await this.tmux.sendText(pane, a.text.trim());
-        await this.sleep(100);
-        await this.tmux.sendKeys(pane, ["Enter"]);
-      } else if (a?.option && a.option >= 1 && a.option <= q.options.length) {
-        await this.tmux.sendKeys(pane, [String(a.option)]);
-      } else {
-        return { ok: false, message: `No answer given for "${q.question}".` };
-      }
-      await this.sleep(400);
+      const a = answers[i] ?? {};
+      // Each option once, in the question's order.
+      const picks = [...new Set(a.options?.length ? a.options : a.option !== undefined ? [a.option] : [])].sort((x, y) => x - y);
+      if (picks.length) {
+        if (picks.length > 1 && !q.multiSelect) return { ok: false, message: `"${q.question}" takes one answer.` };
+        const bad = picks.find((n) => !q.options[n - 1]);
+        if (bad !== undefined) return { ok: false, message: `"${q.question}" has no option ${bad}.` };
+        out[q.question] = picks.map((n) => q.options[n - 1].label).join(", ");
+      } else if (a.text?.trim()) out[q.question] = a.text.trim();
+      else return { ok: false, message: `No answer given for "${q.question}".` };
     }
-    if (ask.questions.length > 1) {
-      // Multi-question forms end on a review step.
-      if (/submit/i.test(await this.tmux.capture(pane))) await this.tmux.sendKeys(pane, ["Enter"]);
-    }
-    this.set(id, { ask: null, alert: null, busy: 1 });
-    this.store.log(id, "answered", ask.questions.map((q) => q.header ?? q.question).join(", "));
-    return { ok: true, message: "Answered." };
+    const failed = await this.answerAsk(id, ask, { behavior: "allow", updatedInput: { questions: ask.questions, answers: out } }, gone);
+    if (failed) return failed;
+    const said = Object.values(out).join("; ");
+    this.store.log(id, "answered", said.slice(0, 200));
+    return { ok: true, message: `Answered: ${said}` };
   }
 
-  /** Current options of the permission dialog on screen. */
-  async permissionChoices(id: string): Promise<{ n: number; label: string }[]> {
-    const t = this.ticket(id);
-    const ask = parseAsk(t);
-    if (ask?.kind === "permission" && ask.blocked) return BLOCKED_CHOICES;
-    if (!t.pane_id) return [];
-    return permissionOptions(await this.tmux.capture(t.pane_id).catch(() => ""));
+  /** The choices for a permission ask: Yes (this once) or No, for the runner's asks and blocked calls alike. */
+  async permissionChoices(_id: string): Promise<{ n: number; label: string }[]> {
+    return BLOCKED_CHOICES;
   }
 
-  /** Pick a permission dialog option; for a "No", an optional message tells Claude what to do instead. */
+  /** Answer a permission ask; for a "No", an optional message tells Claude what to do instead. */
   async answerPermission(id: string, option: number, message?: string): Promise<CmdResult> {
     const ask = parseAsk(this.ticket(id));
-    if (!ask || ask.kind !== "permission") return { ok: false, message: "That request has already been answered." };
-    const pane = await this.livePane(id);
+    const gone = "That request has already been answered.";
+    if (!ask || ask.kind !== "permission") return { ok: false, message: gone };
+    const choice = BLOCKED_CHOICES.find((c) => c.n === option);
+    if (!choice) return { ok: false, message: "Pick Yes or No." };
     if (ask.blocked) {
-      const choice = BLOCKED_CHOICES.find((c) => c.n === option);
-      if (!choice) return { ok: false, message: "Pick Yes or No." };
-      await this.tmux.paste(pane, blockedAnswer(ask, option === 1, message));
+      await this.sendToSession(id, blockedAnswer(ask, option === 1, message));
       this.set(id, { ask: null, alert: null, busy: 1 });
       this.store.log(id, "permission", `${ask.tool} (blocked by auto mode): ${choice.label}`);
       return { ok: true, message: choice.label };
     }
-    const choices = permissionOptions(await this.tmux.capture(pane));
-    const choice = choices.find((c) => c.n === option);
-    if (!choice) return { ok: false, message: "The permission prompt is no longer on screen. Check the terminal tab." };
-    await this.tmux.sendKeys(pane, [String(option)]);
-    if (message?.trim()) {
-      await this.sleep(600);
-      await this.tmux.paste(pane, message.trim());
-    }
-    this.set(id, { ask: null, alert: null, busy: 1 });
+    // Never updatedPermissions: a yes is for this call only.
+    const answer: PermissionAnswer =
+      option === 1 ? { behavior: "allow" } : { behavior: "deny", message: message?.trim() || "Michael said no. Tell me what you'll do instead." };
+    const failed = await this.answerAsk(id, ask, answer, gone);
+    if (failed) return failed;
     this.store.log(id, "permission", `${ask.tool}: ${choice.label}`);
     return { ok: true, message: choice.label };
   }
 
-  /** Type a message into the agent's pane now (the user is talking, so no idle/quiet checks). */
+  /** Send a message to the agent now (the user is talking, so no idle checks). */
   async sendMessage(id: string, text: string): Promise<CmdResult> {
     if (!text.trim()) return { ok: false, message: "Nothing to send." };
-    const pane = await this.livePane(id);
-    await this.tmux.paste(pane, text.trim());
+    await this.sendToSession(id, text.trim());
     this.set(id, { alert: null, busy: 1 });
     this.store.log(id, "message", text.trim().slice(0, 120));
     return { ok: true, message: "Sent." };
   }
 
-  /** Raw keystrokes from the web terminal: literal text or allow-listed tmux key names. */
-  async sendKeys(id: string, keys: { text?: string; key?: string }[]): Promise<CmdResult> {
-    const pane = await this.livePane(id);
-    for (const k of keys.slice(0, 200)) {
-      if (typeof k.text === "string" && k.text) await this.tmux.sendText(pane, k.text);
-      else if (k.key && ALLOWED_KEYS.has(k.key)) await this.tmux.sendKeys(pane, [k.key]);
-    }
-    return { ok: true, message: "" };
-  }
-
-  async screen(id: string) {
+  /** Stop the agent's current turn (the board's Stop); the session stays up for the next message. */
+  async interrupt(id: string): Promise<CmdResult> {
     const t = this.ticket(id);
-    if (!t.pane_id) return null;
-    const status = await this.tmux.paneStatus(t.pane_id);
-    if (status === "missing") return null;
-    return { ...(await this.tmux.screen(t.pane_id)), alive: status === "alive" };
+    // Marked first: the interrupted turn's result can arrive before the runner answers. No turn running: no result comes.
+    const before = this.boardStops.get(id);
+    this.boardStops.set(id, t.busy ? "pending" : "stopped");
+    try {
+      await this.sessions.interrupt(id);
+    } catch (e) {
+      if (before) this.boardStops.set(id, before); else this.boardStops.delete(id);
+      if (unreachable(e)) return { ok: false, message: RUNNER_UNREACHABLE };
+      return { ok: false, message: `${id} has no running Claude session (${(e as Error).message}).` };
+    }
+    this.store.log(id, "interrupted", "");
+    return { ok: true, message: "Stopped." };
   }
 
   snapshot(): Snapshot {

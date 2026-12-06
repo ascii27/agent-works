@@ -1,19 +1,19 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, readFileSync, renameSync, unlinkSync, watchFile, writeFileSync } from "node:fs";
+import { readFileSync, watchFile, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { configPath, HARNESS_HOME, loadConfig } from "./config.ts";
 import { Store } from "./store.ts";
 import { Linear } from "./linear.ts";
-import { makeTmux } from "./tmux.ts";
+import { SessionRunner } from "./sessions.ts";
+import { remoteSessions } from "./runner-http.ts";
 import { makeGit } from "./git.ts";
 import { localHost, sshHost } from "./host.ts";
 import { Harness, type CmdResult, type Deps } from "./harness.ts";
 import { slackEnabled } from "./eva.ts";
 import { handleWeb, sameOrigin, webKey, webUrl } from "./web.ts";
-import { agentHandler, replayRemoteSpool, serveHook } from "./agentport.ts";
+import { agentHandler } from "./agentport.ts";
 import { superviseTunnel } from "./tunnel.ts";
 
-export const SPOOL_FILE = join(HARNESS_HOME, "spool", "events.jsonl");
 export const PID_FILE = join(HARNESS_HOME, "daemon.pid");
 
 export function readBody(req: IncomingMessage, maxBytes = Infinity): Promise<any> {
@@ -42,10 +42,10 @@ export function send(res: ServerResponse, code: number, body: unknown) {
   res.end(typeof body === "string" ? body : JSON.stringify(body));
 }
 
-/** `fromAgent`: the command came from inside the ticket's own agent pane (the CLI defaulted to $HARNESS_TICKET). */
+/** `fromAgent`: the command came from inside the ticket's own agent session (the CLI defaulted to $HARNESS_TICKET). */
 export async function runCommand(h: Harness, cmd: string, ticket: string | undefined, args: string[], fromAgent = false): Promise<CmdResult> {
   const need = () => {
-    if (!ticket) throw new Error("no ticket given (pass one, or run inside an agent pane where HARNESS_TICKET is set)");
+    if (!ticket) throw new Error("no ticket given (pass one, or run inside an agent session where HARNESS_TICKET is set)");
     return ticket;
   };
   switch (cmd) {
@@ -82,10 +82,6 @@ export async function runCommand(h: Harness, cmd: string, ticket: string | undef
       const sent = await h.deliverNudges(need(), true);
       return { ok: true, message: sent ? "Delivered pending messages." : "Nothing delivered." };
     }
-    case "grid":
-      return h.grid();
-    case "ungrid":
-      return h.ungrid();
     case "poll":
       await h.pollOnce();
       return { ok: true, message: "Polled Linear." };
@@ -94,40 +90,37 @@ export async function runCommand(h: Harness, cmd: string, ticket: string | undef
   }
 }
 
-async function replaySpool(h: Harness) {
-  if (!existsSync(SPOOL_FILE)) return;
-  const tmp = SPOOL_FILE + ".replaying";
-  renameSync(SPOOL_FILE, tmp);
-  const lines = readFileSync(tmp, "utf8").split("\n").filter(Boolean);
-  for (const line of lines) {
-    try {
-      const ev = JSON.parse(line);
-      await h.onHook(ev.ticket, ev.event, ev.payload);
-    } catch {
-      /* ignore malformed */
-    }
-  }
-  unlinkSync(tmp);
-  h.store.log(null, "spool-replayed", `${lines.length} event(s)`);
-}
-
 export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harness> {
   const cfg = await loadConfig();
   const apiKey = process.env.LINEAR_API_KEY;
   if (!apiKey && !overrides.linear) throw new Error("LINEAR_API_KEY is not set (create a personal API key in Linear → Settings → API)");
   const store = new Store(join(HARNESS_HOME, "state.db"));
-  // With a dev VM, the agents (worktrees, tmux, claude) live there and the daemon reaches it over SSH.
+  // With a dev VM, the agents (worktrees, sessions) live there: the daemon reaches its files over SSH and its
+  // session runner through the tunnel. The runner reads Claude's token from its own file; control never sends it.
   const host = cfg.dev ? sshHost({ dest: cfg.dev.ssh, userHome: cfg.dev.userHome, node: cfg.dev.node }) : localHost;
+  const sessions = cfg.dev
+    ? remoteSessions({ baseUrl: "http://127.0.0.1:" + cfg.dev.runnerPort, tokenFile: join(HARNESS_HOME, "runner-token") })
+    : new SessionRunner({ logFile: join(HARNESS_HOME, "runner", "events.jsonl") }); // Mac: Claude's own login, no token file
   const h = new Harness(cfg, store, {
     linear: overrides.linear ?? new Linear(apiKey!, cfg.linearStates),
     host,
     git: makeGit(host),
-    tmux: makeTmux(host),
+    sessions,
     ...overrides,
   });
 
   await h.recover();
-  await replaySpool(h);
+  // What the sessions do (turns, tool calls, asks, denials, exits) comes from the runner's events.
+  const pump = new AbortController();
+  h.pumpEvents(pump.signal).catch((e) => {
+    console.error(`Agent Works: the session event pump stopped: ${(e as Error).message}`);
+    try {
+      store.log(null, "pump-error", (e as Error).message);
+    } catch {
+      /* the store is what failed */
+    }
+  });
+  process.on("exit", () => pump.abort());
   const key = webKey(HARNESS_HOME);
 
   const server = createServer(boardHandler(h, key));
@@ -135,7 +128,7 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
   // Behind exe.dev's HTTPS proxy the board must be reachable from outside; otherwise it stays on loopback.
   const boardAddr = cfg.publicHost ? "0.0.0.0" : "127.0.0.1";
   await listen(server, cfg.port, boardAddr);
-  // The agents' hook and CLI: always loopback. Remote agents reach it through the reverse SSH tunnel.
+  // The agents' CLI: always loopback. Remote agents reach it through the reverse SSH tunnel.
   await listen(createServer(agentHandler(h)), cfg.agentPort, "127.0.0.1");
   writeFileSync(PID_FILE, String(process.pid));
   console.log(`Agent Works daemon listening on ${boardAddr}:${cfg.port} (agents on 127.0.0.1:${cfg.agentPort}); polling every ${cfg.pollIntervalSec}s`);
@@ -144,7 +137,8 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
     const tunnel = superviseTunnel({
       dest: cfg.dev.ssh,
       agentPort: cfg.agentPort,
-      onUp: () => replayRemoteSpool(h),
+      runnerPort: cfg.dev.runnerPort,
+      onUp: async () => {}, // the tunnel logs that it is up; the event pump reconnects on its own
       log: (s) => store.log(null, "tunnel", s),
     });
     process.on("exit", () => tunnel.stop()); // don't leave ssh holding the dev VM's agent port
@@ -181,12 +175,12 @@ export async function startDaemon(overrides: Partial<Deps> = {}): Promise<Harnes
 
 /**
  * The board: the web page (behind the web key) and this machine's own `harness` CLI. Agents on the dev VM never
- * come here (see agentport.ts). In Mac mode, sessions started before the agent port existed still post hooks here.
+ * come here (see agentport.ts).
  */
 export function boardHandler(h: Harness, key: string): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req, res) => {
     try {
-      const { cfg, store } = h;
+      const { cfg } = h;
       const url = new URL(req.url ?? "/", "http://localhost");
       // Only this machine's own tools and our own web page may talk to the daemon.
       if (!sameOrigin(req, cfg.port, cfg.publicHost)) return send(res, 403, { ok: false, message: "forbidden" });
@@ -194,15 +188,6 @@ export function boardHandler(h: Harness, key: string): (req: IncomingMessage, re
       // The routes below have no web key: only this machine's own CLI, never the public host.
       if (!fromThisMachine(req, cfg.port)) return send(res, 403, { ok: false, message: "forbidden" });
       if (req.method === "GET" && url.pathname === "/state") return send(res, 200, h.snapshot());
-      if (req.method === "GET" && url.pathname === "/alerts") {
-        const n = store.activeTickets().filter((t) => t.alert).length;
-        return send(res, 200, n ? `⚠ ${n} need you` : "");
-      }
-      if (req.method === "POST" && url.pathname === "/hook" && cfg.dev === null) {
-        // Same rule as the agent port: the hook script never sends Origin; a browser page always does.
-        if (req.headers.origin !== undefined) return send(res, 403, { ok: false, message: "forbidden" });
-        return serveHook(h, req, res);
-      }
       if (req.method === "POST" && url.pathname === "/cmd") {
         const body = await readBody(req);
         const r = await runCommand(h, body.cmd, body.ticket, body.args ?? [], body.fromAgent === true);

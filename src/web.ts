@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Harness } from "./harness.ts";
-import { readTimeline, lastAssistantText } from "./transcript.ts";
+import { readTimeline, lastAssistantText, timelineSig } from "./transcript.ts";
 import { PROJECT_COLORS, viewTicket } from "./view.ts";
 import { runCommand } from "./daemon.ts";
 import { configPath, loadConfig } from "./config.ts";
@@ -25,11 +25,6 @@ import { checkSlack } from "./slack.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB_DIR = join(ROOT, "web");
-/** Third-party browser files served from node_modules (path under /vendor/ → file). */
-const VENDOR: Record<string, string> = {
-  "xterm.js": join(ROOT, "node_modules/@xterm/xterm/lib/xterm.js"),
-  "xterm.css": join(ROOT, "node_modules/@xterm/xterm/css/xterm.css"),
-};
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -149,8 +144,8 @@ export async function webState(h: Harness) {
   };
 }
 
-/** Commands the web UI may run through /api/act (a subset of the CLI's, plus pane interaction). */
-const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll", "grid", "ungrid"]);
+/** Commands the web UI may run through /api/act: a subset of the CLI's, plus Stop (interrupt the agent's turn). */
+const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll", "interrupt"]);
 
 async function act(h: Harness, body: any) {
   const id: string | undefined = body.ticket;
@@ -165,10 +160,9 @@ async function act(h: Harness, body: any) {
       return h.answerPermission(need(), Number(body.option), body.message);
     case "send":
       return h.sendMessage(need(), String(body.text ?? ""));
-    case "keys":
-      return h.sendKeys(need(), Array.isArray(body.keys) ? body.keys : []);
     case "cmd":
       if (!WEB_CMDS.has(body.cmd)) return { ok: false, message: `not allowed: ${body.cmd}` };
+      if (body.cmd === "interrupt") return h.interrupt(need());
       return runCommand(h, body.cmd, id, []);
     default:
       return { ok: false, message: `unknown action ${body.action}` };
@@ -248,7 +242,6 @@ const FIELD_NAMES: Record<string, string> = {
   publicHost: "The public host",
   dev: "The dev VM",
   projects: "The project repos",
-  tmuxSession: "The tmux session name",
   worktreeRoot: "The worktree folder",
 };
 
@@ -266,7 +259,7 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
   const isApi = path.startsWith("/api/");
-  const isPage = path === "/" || path.startsWith("/web/") || path.startsWith("/vendor/");
+  const isPage = path === "/" || path.startsWith("/web/");
   if (!isApi && !isPage) return false;
 
   // Opening the URL with ?key= logs the browser in (cookie), then drops the key from the address bar.
@@ -297,22 +290,15 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
       if (!file.startsWith(WEB_DIR + "/")) return json(res, 404, { ok: false }), true;
       return serveFile(res, file), true;
     }
-    if (req.method === "GET" && path.startsWith("/vendor/")) {
-      const file = VENDOR[path.slice(8)];
-      return file ? serveFile(res, file) : json(res, 404, { ok: false }), true;
-    }
     if (req.method === "GET" && path === "/api/state") return json(res, 200, await webState(h)), true;
     let m = path.match(/^\/api\/timeline\/([A-Z][A-Z0-9]*-\d+)$/);
     if (req.method === "GET" && m) {
       const t = h.store.getTicket(m[1]);
       if (!t) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
-      const events = readTimeline(h.transcriptFile(t));
-      return json(res, 200, { events: events.slice(-400), total: events.length }), true;
-    }
-    m = path.match(/^\/api\/screen\/([A-Z][A-Z0-9]*-\d+)$/);
-    if (req.method === "GET" && m) {
-      if (!h.store.getTicket(m[1])) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
-      return json(res, 200, { screen: await h.screen(m[1]) }), true;
+      const file = h.transcriptFile(t);
+      const events = readTimeline(file);
+      // sig changes on every new line, even when the step count doesn't (a tool result, text merged into a bubble).
+      return json(res, 200, { events: events.slice(-400), total: events.length, sig: timelineSig(file) }), true;
     }
     if (req.method === "GET" && path === "/api/settings") return json(res, 200, await readSettings(h)), true;
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;

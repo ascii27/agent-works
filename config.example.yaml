@@ -12,10 +12,8 @@ projects:
 # Everything below is optional (defaults shown).
 # pollIntervalSec: 30
 # maxConcurrentAgents: 3      # agents actively coding
-# maxLiveSessions: 8          # all open claude windows, incl. ones waiting on you
-# nudgeQuietSec: 15           # pane must be quiet this long before the harness types into it
+# maxLiveSessions: 8          # all open Claude sessions, incl. ones waiting on you
 # port: 7878
-# tmuxSession: harness
 # worktreeRoot: ~/.agent-works/worktrees
 # ciTimeoutMin: 60
 # claude:

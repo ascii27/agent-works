@@ -43,13 +43,13 @@ export interface Ticket {
   deploy_url: string | null;
   /** What the deploy stage concluded, for the review post: the agent's deploy checks, why no deploy was needed, or why none ran (ASC-107). */
   deploy_result: string | null;
-  /** tmux pane id of the agent claude session (e.g. "%12"). */
+  /** Unused since ASC-122 (sessions run in the runner, keyed by ticket id); the column stays for old databases. */
   pane_id: string | null;
-  /** Claude Code transcript (JSONL) for this session, reported by hooks. */
+  /** Unused since session events (ASC-122); kept so old databases still load. */
   transcript_path: string | null;
   /** JSON of a pending question/permission prompt (see Ask in harness.ts), or null. */
   ask: string | null;
-  /** JSON of the last tool call auto mode denied this turn (PermissionDenied hook); becomes a permission ask when the agent stops (ASC-104). */
+  /** JSON of the last tool call auto mode denied this turn (the SDK's permission_denied); becomes a permission ask when the agent stops (ASC-104). */
   denied: string | null;
   /** ts of the message that opens this ticket's Slack thread, once one was posted. */
   slack_ts: string | null;
@@ -150,6 +150,10 @@ export class Store {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ticket TEXT, kind TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
     this.migrate();
   }
@@ -173,6 +177,16 @@ export class Store {
       this.db.exec("DROP TABLE leases; CREATE TABLE leases (repo TEXT PRIMARY KEY, holder TEXT, updated_at INTEGER NOT NULL);");
     }
     this.db.exec("UPDATE tickets SET state = 'waiting_deploy' WHERE state = 'waiting_vm'");
+  }
+
+  // ---- kv: small daemon state (e.g. how far the runner's event log has been read) ----
+  getKv(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM kv WHERE key = ?").get(key) as { value: string } | undefined;
+    return row ? row.value : null;
+  }
+
+  setKv(key: string, value: string): void {
+    this.db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
   }
 
   // ---- tickets ----
