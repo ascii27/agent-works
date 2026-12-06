@@ -149,8 +149,8 @@ export async function webState(h: Harness) {
   };
 }
 
-/** Commands the web UI may run through /api/act (a subset of the CLI's, plus pane interaction). */
-const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll"]);
+/** Commands the web UI may run through /api/act: a subset of the CLI's, plus Stop (interrupt the agent's turn). */
+const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll", "interrupt"]);
 
 async function act(h: Harness, body: any) {
   const id: string | undefined = body.ticket;
@@ -165,10 +165,9 @@ async function act(h: Harness, body: any) {
       return h.answerPermission(need(), Number(body.option), body.message);
     case "send":
       return h.sendMessage(need(), String(body.text ?? ""));
-    case "keys":
-      return h.sendKeys(need(), Array.isArray(body.keys) ? body.keys : []);
     case "cmd":
       if (!WEB_CMDS.has(body.cmd)) return { ok: false, message: `not allowed: ${body.cmd}` };
+      if (body.cmd === "interrupt") return h.interrupt(need());
       return runCommand(h, body.cmd, id, []);
     default:
       return { ok: false, message: `unknown action ${body.action}` };
@@ -312,7 +311,8 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     m = path.match(/^\/api\/screen\/([A-Z][A-Z0-9]*-\d+)$/);
     if (req.method === "GET" && m) {
       if (!h.store.getTicket(m[1])) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
-      return json(res, 200, { screen: await h.screen(m[1]) }), true;
+      // No terminal any more (the agent is a runner session); the board's terminal tab goes in Task 7.
+      return json(res, 200, { screen: null }), true;
     }
     if (req.method === "GET" && path === "/api/settings") return json(res, 200, await readSettings(h)), true;
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;

@@ -322,16 +322,6 @@ function optionLabel(label) {
 function questionCard(t) {
   const qs = t.card.questions;
   const id = t.identifier;
-  if (qs.some((q) => q.multiSelect)) {
-    const el = cardShell(
-      t,
-      `${qs.map((q) => `<p class="q">${esc(q.question)}</p>`).join("")}
-      <p class="note">This one lets you pick several answers, which needs the terminal.</p>
-      <div class="row"><button class="btn warn" data-term>Answer in the terminal</button></div>`,
-    );
-    $("[data-term]", el).onclick = () => openDrawer(id, "terminal");
-    return el;
-  }
   const opts = (q, qi) =>
     q.options
       .map((o, i) => {
@@ -339,7 +329,7 @@ function questionCard(t) {
         return `<button class="opt${rec ? " rec" : ""}" data-q="${qi}" data-o="${i + 1}" aria-pressed="false"><b>${esc(label)}</b>${o.description ? `<span>${esc(o.description)}</span>` : ""}</button>`;
       })
       .join("");
-  if (qs.length === 1) {
+  if (qs.length === 1 && !qs[0].multiSelect) {
     const el = cardShell(
       t,
       `<p class="q">${esc(qs[0].question)}</p><div class="opts">${opts(qs[0], 0)}</div>
@@ -355,26 +345,29 @@ function questionCard(t) {
     wireReply($(".reply", el), `${id}:question`, (text) => act({ action: "answer", ticket: id, answers: [{ text }] }, { quiet: true }));
     return el;
   }
-  // Several questions: pick one option each, then send them together.
+  // Several questions, or one that takes several answers: pick (one option each, or any number for
+  // a multi-select question, which toggle like checkboxes), then send them together.
   const el = cardShell(
     t,
-    `${qs.map((q, qi) => `${q.header ? `<p class="qh">${esc(q.header)}</p>` : ""}<p class="q">${esc(q.question)}</p><div class="opts">${opts(q, qi)}</div>`).join("")}
-    <p class="note">To type an answer instead, use the terminal tab.</p>
+    `${qs.map((q, qi) => `${q.header ? `<p class="qh">${esc(q.header)}</p>` : ""}<p class="q">${esc(q.question)}</p>${q.multiSelect ? `<p class="note">Pick any number.</p>` : ""}<div class="opts">${opts(q, qi)}</div>`).join("")}
     <div class="row"><button class="btn go" data-send disabled>Send answers</button></div>`,
   );
-  const picks = new Array(qs.length).fill(null);
+  const picks = qs.map(() => []);
   const send = $("[data-send]", el);
   el.querySelectorAll(".opt").forEach((b) => {
     b.onclick = () => {
       const qi = Number(b.dataset.q);
-      picks[qi] = Number(b.dataset.o);
-      el.querySelectorAll(`.opt[data-q="${qi}"]`).forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
-      send.disabled = picks.some((p) => p === null);
+      const o = Number(b.dataset.o);
+      if (qs[qi].multiSelect) picks[qi] = picks[qi].includes(o) ? picks[qi].filter((x) => x !== o) : [...picks[qi], o].sort((a, c) => a - c);
+      else picks[qi] = [o];
+      el.querySelectorAll(`.opt[data-q="${qi}"]`).forEach((x) => x.setAttribute("aria-pressed", String(picks[qi].includes(Number(x.dataset.o)))));
+      send.disabled = picks.some((p) => !p.length);
     };
   });
   send.onclick = async () => {
     send.disabled = true;
-    const r = await act({ action: "answer", ticket: id, answers: picks.map((option) => ({ option })) }, { quiet: true });
+    const answers = picks.map((p, qi) => (qs[qi].multiSelect ? { options: p } : { option: p[0] }));
+    const r = await act({ action: "answer", ticket: id, answers }, { quiet: true });
     if (!r.ok) send.disabled = false;
   };
   return el;

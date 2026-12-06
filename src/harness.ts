@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { HARNESS_HOME, projectFor, type HarnessConfig, type ProjectConfig } from "./config.ts";
 import { Store, CODING_STATES, type Ticket, type TicketState } from "./store.ts";
 import type { LinearApi, LinearIssue } from "./linear.ts";
-import type { SessionEvent, SessionStatus, Sessions, StartOpts } from "./sessions.ts";
+import type { PermissionAnswer, SessionEvent, SessionStatus, Sessions, StartOpts } from "./sessions.ts";
 import { makeGit } from "./git.ts";
 import type { Git } from "./git.ts";
 import { gh as realGh, parseSlug } from "./gh.ts";
@@ -125,29 +125,6 @@ export function parseAsk(t: Pick<Ticket, "ask">): Ask | null {
   }
 }
 
-/** Options of a permission dialog as shown in the pane ("1. Yes", "2. Yes, and always allow …", "3. No"). */
-export function permissionOptions(screen: string): { n: number; label: string }[] {
-  const lines = screen.split("\n");
-  let start = -1;
-  lines.forEach((l, i) => {
-    if (/Do you want to/i.test(l)) start = i;
-  });
-  if (start < 0) return [];
-  const out: { n: number; label: string }[] = [];
-  for (const l of lines.slice(start + 1)) {
-    const m = l.match(/^\s*(?:[❯>]\s*)?(\d)\.\s+(.*)$/);
-    if (m) out.push({ n: Number(m[1]), label: m[2].trim() });
-    else if (out.length && /^\s{4,}\S/.test(l) && !/Esc to/i.test(l)) out[out.length - 1].label += " " + l.trim();
-    else if (out.length && /Esc to|^\s*$/.test(l)) break;
-  }
-  return out;
-}
-
-/** tmux key names the web terminal may send (besides literal text). */
-export const ALLOWED_KEYS = new Set([
-  "Enter", "Escape", "Tab", "BTab", "BSpace", "DC", "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown", "Space",
-  "C-c", "C-d", "C-l", "C-u", "C-r", "C-o", "C-t", "C-a", "C-e", "C-k", "C-w", "M-Enter", "S-Tab",
-]);
 export const TRUST_PROMPT_ALERT = "Claude is asking whether to trust the worktree folder — jump in (enter) and accept";
 
 /** PATH on the dev VM after the harness CLI: the harness doesn't know the runner's own PATH there (node is /bin/node). */
@@ -1380,34 +1357,79 @@ export class Harness {
     }
   }
 
-  /** Answer a pending AskUserQuestion by picking options (1-based) or typing text, one answer per question. */
-  async answerQuestion(id: string, _answers: { option?: number; text?: string }[]): Promise<CmdResult> {
-    const ask = parseAsk(this.ticket(id));
-    if (!ask || ask.kind !== "question") return { ok: false, message: "That question has already been answered." };
-    // Task 5: questions become the runner's asks, answered with sessions.answer.
-    return { ok: false, message: "Answering questions is not available yet: the agent runs as a runner session now." };
+  /**
+   * Hands Michael's answer to the runner's open ask, then clears the ask itself (a later ask-resolved
+   * for it is a no-op). False from the runner: the ask is gone (answered elsewhere), so the stale card
+   * goes too. A throw: no live session to answer, so the ask stays for after a restart.
+   */
+  private async answerAsk(id: string, ask: Ask, a: PermissionAnswer, gone: string): Promise<CmdResult | null> {
+    let found: boolean;
+    try {
+      found = await this.sessions.answer(id, ask.requestId!, a);
+    } catch {
+      return { ok: false, message: `${id} has no running Claude session. Restart it first.` };
+    }
+    const t = this.ticket(id);
+    const clear = { ask: null, ...(t.alert === askAlert(ask) ? { alert: null } : {}) };
+    if (!found) {
+      if (t.ask && parseAsk(t)?.requestId === ask.requestId) this.set(id, clear);
+      return { ok: false, message: gone };
+    }
+    this.set(id, { ...clear, busy: 1 });
+    return null;
   }
 
-  /** The choices for the pending permission ask. */
-  async permissionChoices(id: string): Promise<{ n: number; label: string }[]> {
+  /**
+   * Answer a pending AskUserQuestion, one answer per question: an option (1-based), several options
+   * for a multi-select question, or text. Claude gets them keyed by the question text.
+   */
+  async answerQuestion(id: string, answers: { option?: number; options?: number[]; text?: string }[]): Promise<CmdResult> {
     const ask = parseAsk(this.ticket(id));
-    if (ask?.kind === "permission" && ask.blocked) return BLOCKED_CHOICES;
-    return []; // Task 5: the runner's permission asks bring their own choices.
+    const gone = "That question has already been answered.";
+    if (!ask || ask.kind !== "question") return { ok: false, message: gone };
+    const out: Record<string, string> = {};
+    for (const [i, q] of ask.questions.entries()) {
+      const a = answers[i] ?? {};
+      const picks = a.options?.length ? a.options : a.option !== undefined ? [a.option] : [];
+      if (picks.length) {
+        if (picks.length > 1 && !q.multiSelect) return { ok: false, message: `"${q.question}" takes one answer.` };
+        const bad = picks.find((n) => !q.options[n - 1]);
+        if (bad !== undefined) return { ok: false, message: `"${q.question}" has no option ${bad}.` };
+        out[q.question] = picks.map((n) => q.options[n - 1].label).join(", ");
+      } else if (a.text?.trim()) out[q.question] = a.text.trim();
+      else return { ok: false, message: `No answer given for "${q.question}".` };
+    }
+    const failed = await this.answerAsk(id, ask, { behavior: "allow", updatedInput: { questions: ask.questions, answers: out } }, gone);
+    if (failed) return failed;
+    const said = Object.values(out).join("; ");
+    this.store.log(id, "answered", said.slice(0, 200));
+    return { ok: true, message: `Answered: ${said}` };
+  }
+
+  /** The choices for a permission ask: Yes (this once) or No, for the runner's asks and blocked calls alike. */
+  async permissionChoices(_id: string): Promise<{ n: number; label: string }[]> {
+    return BLOCKED_CHOICES;
   }
 
   /** Answer a permission ask; for a "No", an optional message tells Claude what to do instead. */
   async answerPermission(id: string, option: number, message?: string): Promise<CmdResult> {
     const ask = parseAsk(this.ticket(id));
-    if (!ask || ask.kind !== "permission") return { ok: false, message: "That request has already been answered." };
-    if (!ask.blocked) {
-      // Task 5: dialog permissions become the runner's asks, answered with sessions.answer.
-      return { ok: false, message: "Answering permission prompts is not available yet: the agent runs as a runner session now." };
-    }
+    const gone = "That request has already been answered.";
+    if (!ask || ask.kind !== "permission") return { ok: false, message: gone };
     const choice = BLOCKED_CHOICES.find((c) => c.n === option);
     if (!choice) return { ok: false, message: "Pick Yes or No." };
-    await this.sendToSession(id, blockedAnswer(ask, option === 1, message));
-    this.set(id, { ask: null, alert: null, busy: 1 });
-    this.store.log(id, "permission", `${ask.tool} (blocked by auto mode): ${choice.label}`);
+    if (ask.blocked) {
+      await this.sendToSession(id, blockedAnswer(ask, option === 1, message));
+      this.set(id, { ask: null, alert: null, busy: 1 });
+      this.store.log(id, "permission", `${ask.tool} (blocked by auto mode): ${choice.label}`);
+      return { ok: true, message: choice.label };
+    }
+    // Never updatedPermissions: a yes is for this call only.
+    const answer: PermissionAnswer =
+      option === 1 ? { behavior: "allow" } : { behavior: "deny", message: message?.trim() || "Michael said no. Tell me what you'll do instead." };
+    const failed = await this.answerAsk(id, ask, answer, gone);
+    if (failed) return failed;
+    this.store.log(id, "permission", `${ask.tool}: ${choice.label}`);
     return { ok: true, message: choice.label };
   }
 
@@ -1420,16 +1442,16 @@ export class Harness {
     return { ok: true, message: "Sent." };
   }
 
-  /** Raw keystrokes from the web terminal. Task 6: the terminal is replaced by the session view. */
-  async sendKeys(id: string, _keys: { text?: string; key?: string }[]): Promise<CmdResult> {
+  /** Stop the agent's current turn (the board's Stop); the session stays up for the next message. */
+  async interrupt(id: string): Promise<CmdResult> {
     this.ticket(id);
-    return { ok: false, message: "The terminal is not available: the agent runs as a runner session now." };
-  }
-
-  /** The agent's terminal screen. Task 6: there is no terminal any more; the session view replaces it. */
-  async screen(id: string): Promise<{ text: string; cursorX: number; cursorY: number; width: number; height: number; alive: boolean } | null> {
-    this.ticket(id);
-    return null;
+    try {
+      await this.sessions.interrupt(id);
+    } catch (e) {
+      return { ok: false, message: `${id} has no running Claude session (${(e as Error).message}).` };
+    }
+    this.store.log(id, "interrupted", "");
+    return { ok: true, message: "Stopped." };
   }
 
   snapshot(): Snapshot {

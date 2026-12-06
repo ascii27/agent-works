@@ -4,8 +4,8 @@
 // #agent-works, @mentioning Eva so hermes wakes up. Her eva-agent-works skill (in the eva repo,
 // hermes/skills/eva-agent-works/) decides whether to reach Michael, at the desk or in Slack.
 // Michael's answers come back the same way: he, or Eva relaying what he told her, replies in the
-// ticket's thread with a directive such as [[answer 2 #q1a2b]], and Agent Works types it into the
-// agent's pane and confirms in the thread.
+// ticket's thread with a directive such as [[answer 2 #q1a2b]], and Agent Works hands it to the
+// agent's session and confirms in the thread.
 //
 // The policy is pure and tested; the timers and the Slack calls live in `EvaNotifier` and
 // `EvaInbox` with everything injected, like the wallboard's chore reactor.
@@ -17,10 +17,10 @@
 // - **Fire and forget.** Nothing in the harness waits on Slack; a failed post is logged, not
 //   retried. The board still shows everything.
 // - **Only Michael decides.** Directives are accepted from Michael's Slack user and from Eva's
-//   (who only relays what he confirmed), and only for the prompt that is on screen now: each prompt
+//   (who only relays what he confirmed), and only for the prompt that is open now: each prompt
 //   carries a ref, and an answer to an older one is refused. Permissions can be allowed once or
 //   denied, never "always allowed". A call auto mode blocked (a deploy, say) is a permission prompt
-//   too, answered by typing Michael's yes or no into the pane (ASC-104).
+//   too, answered by sending Michael's yes or no to the agent as a message (ASC-104).
 // - **Shipping takes an explicit yes (ASC-104).** A ticket in review carries a ship ref tied to the
 //   commit Michael was shown. `[[ship #s…]]` ships it, through the same call as the board's `s`;
 //   no ref, an old ref (new commits since), or an agent still at work is refused. Eva relays it only
@@ -41,8 +41,8 @@ import { decodeSlackText, escapeSlackText, type SlackMessage } from "./slack.ts"
 export const AGENT_STOPPED_ALERT = "Agent stopped — waiting for you";
 
 export type EvaKind =
-  | "question" // AskUserQuestion is on screen
-  | "permission" // a permission prompt is on screen
+  | "question" // the agent asked a question (AskUserQuestion) and waits for the answer
+  | "permission" // the agent waits for permission to use a tool
   | "waiting" // the agent stopped mid-ticket and is waiting for Michael
   | "attention" // any other alert (session down, ticket paused, blocking prompt…)
   | "review" // pushed (and deployed, if the repo deploys): Michael should verify
@@ -160,7 +160,7 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
   if (ask?.kind === "question" && Array.isArray(ask.questions)) {
     const detail: string[] = [];
     for (const q of ask.questions) {
-      detail.push(`Q: ${clip(String(q.question ?? ""), 400)}`);
+      detail.push(`Q: ${clip(String(q.question ?? ""), 400)}${q.multiSelect ? " (pick several)" : ""}`);
       (q.options ?? []).forEach((o: any, i: number) => detail.push(`   ${i + 1}. ${clip(String(o.label ?? ""), 80)}${o.description ? ` — ${clip(String(o.description), 160)}` : ""}`));
     }
     return ev("question", "has a question and is blocked until it's answered", detail);
@@ -291,7 +291,7 @@ export const STATUS_REQUEST =
 // ---- prompts and their refs ------------------------------------------------
 
 /**
- * A short id for the prompt on screen (q… for a question, p… for a permission). Eva quotes it back
+ * A short id for the open prompt (q… for a question, p… for a permission). Eva quotes it back
  * in her directive, so an answer meant for one prompt can never land on the next one.
  */
 export function askRef(ask: string | null): string | null {
@@ -342,6 +342,9 @@ export function ticketMessage({ ticket: t, events: all, lastWords, eva }: Ticket
   }
   if (kinds.has("question") && ref?.startsWith("q")) {
     lines.push(`To answer, reply in this thread: \`[[answer N #${ref}]]\` to pick option N, or \`[[answer #${ref}: your words]]\`. One per question, in order.`);
+    if (parseAskJson(t.ask)?.questions?.some((q: any) => q.multiSelect)) {
+      lines.push(`A question marked "(pick several)" takes several options: \`[[answer 1,3 #${ref}]]\`.`);
+    }
   } else if (kinds.has("permission") && ref?.startsWith("p")) {
     lines.push(`To answer, reply in this thread: \`[[allow #${ref}]]\` (this once only), or \`[[deny #${ref}: what to do instead]]\`.`);
   } else if (wake && events.every((e) => STATUS_ONLY.includes(e.kind))) {
@@ -371,7 +374,7 @@ export function fullLastWords({ ticket: t, events, lastWords }: TicketMessageInp
 // ---- what comes back from Slack --------------------------------------------
 
 export type Directive =
-  | { kind: "answer"; option?: number; text?: string; ref?: string }
+  | { kind: "answer"; option?: number; options?: number[]; text?: string; ref?: string }
   | { kind: "allow"; ref?: string }
   | { kind: "deny"; text?: string; ref?: string }
   | { kind: "tell"; text: string }
@@ -384,10 +387,11 @@ export type Directive =
  * (the desk's, say), is conversation and ignored.
  *
  *   [[answer 2 #q1a2b3]]          pick option 2 of the next unanswered question
+ *   [[answer 1,3 #q1a2b3]]        pick options 1 and 3 (a question that takes several)
  *   [[answer #q1a2b3: blue]]      answer it in words
  *   [[allow #p1a2b3]]             approve the permission prompt once
  *   [[deny #p1a2b3: use pnpm]]    refuse it, optionally saying what to do instead
- *   [[tell: retry the CI fix]]    type a message into the agent's pane
+ *   [[tell: retry the CI fix]]    send the agent a message
  *   [[status]]                    where is it? (Agent Works answers, and asks a busy agent too)
  *   [[ship #s1a2b3]]              ship the ticket in review, on Michael's explicit yes
  */
@@ -396,13 +400,15 @@ export function parseDirectives(text: string): Directive[] {
   for (const m of text.matchAll(/\[\[\s*(answer|allow|deny|tell|status|ship)\b([\s\S]*?)\]\]/gi)) {
     const kind = m[1].toLowerCase();
     const rest = m[2].trim();
-    const a = rest.match(/^(\d+)?\s*(?:#([a-z0-9]+))?\s*(?::\s*([\s\S]*))?$/i);
-    const option = a?.[1] ? Number(a[1]) : undefined;
+    const a = rest.match(/^(\d+(?:\s*,\s*\d+)*)?\s*(?:#([a-z0-9]+))?\s*(?::\s*([\s\S]*))?$/i);
+    const picks = a?.[1] ? a[1].split(",").map((n) => Number(n.trim())) : [];
+    const several = picks.length > 1;
+    const option = picks.length === 1 ? picks[0] : undefined;
     const ref = a?.[2]?.toLowerCase();
     const words = a?.[3]?.trim() || undefined;
     const bad = () => out.push({ kind: "malformed", token: m[0] });
     if (kind === "ship") {
-      if (option !== undefined || words !== undefined || !a) bad();
+      if (picks.length || words !== undefined || !a) bad();
       else out.push({ kind: "ship", ref });
     }
     else if (kind === "status") {
@@ -415,20 +421,21 @@ export function parseDirectives(text: string): Directive[] {
       else bad();
     } else if (!a) bad();
     else if (kind === "answer") {
-      if ((option === undefined) === (words === undefined)) bad();
+      if (!picks.length === (words === undefined)) bad();
+      else if (several) out.push({ kind: "answer", options: picks, text: undefined, ref });
       else out.push({ kind: "answer", option, text: words, ref });
     } else if (kind === "allow") {
-      if (option !== undefined || words !== undefined) bad();
+      if (picks.length || words !== undefined) bad();
       else out.push({ kind: "allow", ref });
     } else {
-      if (option !== undefined) bad();
+      if (picks.length) bad();
       else out.push({ kind: "deny", text: words, ref });
     }
   }
   return out;
 }
 
-/** "ship it", "harness ship" … — never typed into a pane from Slack; shipping is [[ship #ref]]. */
+/** "ship it", "harness ship" … — never sent to an agent from Slack; shipping is [[ship #ref]]. */
 const SHIP_WORDS = /\bship\b|\bharness\s+ship\b|\bsquash-?merge\b/i;
 
 /** The permission-dialog option that allows this one call and nothing more. */
@@ -576,7 +583,7 @@ export class EvaNotifier {
 
 /** What the inbox may do to an agent: the same calls the board's cards make. */
 export interface AgentControls {
-  answerQuestion: (id: string, answers: { option?: number; text?: string }[]) => Promise<{ ok: boolean; message: string }>;
+  answerQuestion: (id: string, answers: { option?: number; options?: number[]; text?: string }[]) => Promise<{ ok: boolean; message: string }>;
   answerPermission: (id: string, option: number, message?: string) => Promise<{ ok: boolean; message: string }>;
   permissionChoices: (id: string) => Promise<{ n: number; label: string }[]>;
   /** Queue the ticket to ship (rebase, CI, squash-merge): the board's `s`. */
@@ -588,7 +595,7 @@ export interface AgentControls {
 
 /**
  * Replies in the tickets' threads. A directive acts only if it comes from Michael or Eva, in a
- * ticket's thread, for the prompt on screen now. Every directive gets a one-line reply in the
+ * ticket's thread, for the prompt open now. Every directive gets a one-line reply in the
  * thread saying what happened, so the record in Slack is complete.
  */
 export class EvaInbox {
@@ -697,7 +704,7 @@ export class EvaInbox {
     return { ok: true, text: `Shipping ${t.identifier} for ${who}: rebase, CI, then squash-merge. Progress follows in this thread.` };
   }
 
-  /** Null if the ref (or, without one, the prompt last posted) matches the prompt on screen now. */
+  /** Null if the ref (or, without one, the prompt last posted) matches the prompt open now. */
   private stale(t: Ticket, ref: string | undefined): string | null {
     const now = askRef(t.ask);
     if (!now) return `${t.identifier} isn't waiting on a prompt any more (answered elsewhere?). Nothing was sent.`;
@@ -715,13 +722,16 @@ export class EvaInbox {
     const qs: any[] = ask.questions ?? [];
     if (answers.length !== qs.length) return { ok: false, text: `${t.identifier} asked ${qs.length} question(s) and the reply answers ${answers.length}. Nothing was sent.` };
     for (const [i, a] of answers.entries()) {
-      if (a.option !== undefined && (a.option < 1 || a.option > (qs[i].options ?? []).length)) {
-        return { ok: false, text: `Question ${i + 1} has no option ${a.option}. Nothing was sent.` };
-      }
+      if (a.options && !qs[i].multiSelect) return { ok: false, text: `Question ${i + 1} takes one answer, not several. Nothing was sent.` };
+      const bad = (a.options ?? (a.option !== undefined ? [a.option] : [])).find((n) => n < 1 || n > (qs[i].options ?? []).length);
+      if (bad !== undefined) return { ok: false, text: `Question ${i + 1} has no option ${bad}. Nothing was sent.` };
     }
-    const r = await this.agent.answerQuestion(t.identifier, answers.map((a) => (a.text ? { text: a.text } : { option: a.option })));
+    const r = await this.agent.answerQuestion(t.identifier, answers.map((a) => (a.text ? { text: a.text } : a.options ? { options: a.options } : { option: a.option })));
     if (!r.ok) return { ok: false, text: r.message };
-    const said = answers.map((a, i) => (a.text ? `"${clip(a.text, 120)}"` : `${a.option}. ${qs[i].options[a.option! - 1].label}`)).join("; ");
+    const label = (i: number, n: number) => `${n}. ${qs[i].options[n - 1].label}`;
+    const said = answers
+      .map((a, i) => (a.text ? `"${clip(a.text, 120)}"` : (a.options ?? [a.option!]).map((n) => label(i, n)).join(", ")))
+      .join("; ");
     return { ok: true, text: `Answered ${t.identifier} for ${who}: ${said}` };
   }
 
@@ -732,7 +742,7 @@ export class EvaInbox {
     if (stale) return { ok: false, text: stale };
     const choices = await this.agent.permissionChoices(t.identifier);
     const n = x.kind === "allow" ? allowOnceOption(choices) : denyOption(choices);
-    if (n === null) return { ok: false, text: `The permission prompt on ${t.identifier}'s screen has no "${x.kind === "allow" ? "Yes (once)" : "No"}" option to pick. Answer it at the desk.` };
+    if (n === null) return { ok: false, text: `The permission prompt on ${t.identifier} has no "${x.kind === "allow" ? "Yes (once)" : "No"}" option to pick. Answer it at the desk.` };
     const r = await this.agent.answerPermission(t.identifier, n, x.kind === "deny" ? x.text : undefined);
     if (!r.ok) return { ok: false, text: r.message };
     return { ok: true, text: `${x.kind === "allow" ? "Allowed once" : "Denied"} ${ask.tool} on ${t.identifier} for ${who}${x.kind === "deny" && x.text ? `, saying: "${clip(x.text, 160)}"` : ""}` };

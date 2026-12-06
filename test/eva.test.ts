@@ -181,9 +181,14 @@ test("parseDirectives: answers, permissions and messages; everything else is con
   assert.deepEqual(parseDirectives("[[tell: retry the CI fix\nthen stop]]"), [{ kind: "tell", text: "retry the CI fix\nthen stop" }]);
   assert.deepEqual(parseDirectives("[[ship]]"), [{ kind: "ship", ref: undefined }]);
   assert.deepEqual(parseDirectives("hello [[brightness 15]] there"), []);
+  // Several options, for a question that takes several.
+  assert.deepEqual(parseDirectives("[[answer 1, 3 #q1]] [[answer 2,1]]"), [
+    { kind: "answer", options: [1, 3], text: undefined, ref: "q1" },
+    { kind: "answer", options: [2, 1], text: undefined, ref: undefined },
+  ]);
   assert.deepEqual(
-    parseDirectives("[[answer]] [[answer 2: both]] [[allow 1]] [[tell]]").map((d) => d.kind),
-    ["malformed", "malformed", "malformed", "malformed"],
+    parseDirectives("[[answer]] [[answer 2: both]] [[allow 1]] [[tell]] [[answer 1,]] [[allow 1,2]] [[ship 1,2]] [[answer 1,2: x]]").map((d) => d.kind),
+    ["malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed", "malformed"],
   );
 });
 
@@ -233,7 +238,7 @@ function slack(opts: { channel?: string | null; token?: string } = {}) {
   };
   const n = new EvaNotifier(deps);
   const calls: string[] = [];
-  let screen = [{ n: 1, label: "Yes" }, { n: 2, label: "Yes, and always allow" }, { n: 3, label: "No" }];
+  let screen = [{ n: 1, label: "Yes" }, { n: 2, label: "No" }];
   const agent: AgentControls = {
     answerQuestion: async (id, a) => (calls.push(`answer ${id} ${JSON.stringify(a)}`), rows.set(id, { ...rows.get(id)!, ask: null, alert: null }), { ok: true, message: "Answered." }),
     answerPermission: async (id, o, msg) => (calls.push(`permission ${id} ${o}${msg ? ` ${msg}` : ""}`), { ok: true, message: "ok" }),
@@ -327,6 +332,30 @@ test("inbox: Michael's answer, or Eva's relay, is typed in and confirmed in the 
   assert.match(y.posts.at(-1)!.text, /✓ Answered ASC-1 for Michael: "keep it simple"/);
 });
 
+const multi = JSON.stringify({
+  kind: "question",
+  at: 0,
+  questions: [
+    { question: "Which approach?", options: [{ label: "Simple" }, { label: "Full" }] },
+    { question: "Which checks?", multiSelect: true, options: [{ label: "Lint" }, { label: "Tests" }, { label: "Types" }] },
+  ],
+});
+
+test("[[answer]] on a multi-select question answers it", async () => {
+  const x = await asked(multi);
+  const ref = askRef(multi)!;
+  assert.match(x.posts.at(-1)!.text, new RegExp(`\\[\\[answer 1,3 #${ref}\\]\\]`), "the post says how to pick several");
+  // Several options only where the question takes several.
+  await x.inbox.handle(x.reply(`[[answer 1,2 #${ref}]] [[answer 1,3 #${ref}]]`));
+  assert.match(x.posts.at(-1)!.text, /^✗ Question 1 takes one answer, not several/);
+  await x.inbox.handle(x.reply(`[[answer 1 #${ref}]] [[answer 1,4 #${ref}]]`));
+  assert.match(x.posts.at(-1)!.text, /^✗ Question 2 has no option 4/);
+  assert.deepEqual(x.calls, []);
+  await x.inbox.handle(x.reply(`[[answer 2 #${ref}]] [[answer 1,3 #${ref}]]`));
+  assert.deepEqual(x.calls, [`answer ASC-1 [{"option":2},{"options":[1,3]}]`]);
+  assert.equal(x.posts.at(-1)!.text, "✓ Answered ASC-1 for Michael: 2. Full; 1. Lint, 3. Types");
+});
+
 test("inbox: stale, unauthorized, out-of-thread and impossible answers do nothing", async () => {
   const x = await asked();
   // Someone else in the channel.
@@ -373,7 +402,7 @@ test("inbox: permissions are allowed once or denied, never always", async () => 
   assert.equal(x.posts.at(-1)!.text, "✓ Allowed once Bash on ASC-1 for Michael");
 
   await x.inbox.handle(x.reply(`[[deny #${ref}: use pnpm]]`, "UEVA"));
-  assert.equal(x.calls.at(-1), "permission ASC-1 3 use pnpm");
+  assert.equal(x.calls.at(-1), "permission ASC-1 2 use pnpm");
   assert.match(x.posts.at(-1)!.text, /Denied Bash on ASC-1 for Eva, saying: "use pnpm"/);
 
   x.setScreen([{ n: 1, label: "Yes, and don't ask again" }, { n: 2, label: "No" }]);

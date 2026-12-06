@@ -67,9 +67,12 @@ class FakeSessions implements Sessions {
     if (!this.isLive(id)) throw new Error(`no live session for ${id}`);
     this.sent.push({ id, text });
   }
+  /** What answer() does: true/false like the runner (false = no such pending ask), or an error to throw (runner out of reach). */
+  answerResult: boolean | Error = true;
   async answer(id: string, requestId: string, answer: PermissionAnswer) {
+    if (this.answerResult instanceof Error) throw this.answerResult;
     this.answered.push({ id, requestId, answer });
-    return true;
+    return this.answerResult;
   }
   async interrupt(id: string) {
     this.interrupted.push(id);
@@ -806,9 +809,6 @@ test("deploy stage: the agent can say no deploy is needed, and new commits go th
   assert.equal(h.store.leaseHolder(repo), "TF-3");
 });
 
-/** Task 5/6: the skipped tests below still read keystrokes from the old tmux fake; they are rewritten for the runner there. */
-const tmuxF: any = {};
-
 test("questions from Claude become cards", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
@@ -819,32 +819,88 @@ test("questions from Claude become cards", async () => {
   const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null });
   assert.equal(v.face, "alert");
   assert.equal(v.card?.kind, "question");
-  // Task 6: answering goes through sessions.answer; until then it is refused and the card stays.
-  const r = await h.answerQuestion("TF-1", [{ option: 2 }]);
-  assert.equal(r.ok, false);
-  assert.match(r.message, /not available/);
-  assert.equal(h.store.getTicket("TF-1")!.alert, "Has a question");
 });
 
-test("questions from Claude are answered by keystroke", { skip: "Task 6: questions are answered through the runner" }, async () => {
+const colours = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red" }, { label: "Blue (Recommended)" }] }];
+const toppings = [{ question: "Which toppings?", multiSelect: true, options: [{ label: "Cheese" }, { label: "Ham" }, { label: "Olives" }] }];
+
+test("a single-choice answer sends the option label", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  const questions = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red" }, { label: "Blue (Recommended)" }] }];
-  await ask("TF-1", "AskUserQuestion", { questions });
+  const rid = await ask("TF-1", "AskUserQuestion", { questions: colours });
   const r = await h.answerQuestion("TF-1", [{ option: 2 }]);
   assert.equal(r.ok, true, r.message);
-  assert.deepEqual(tmuxF.keys.at(-1), { name: "TF-1", keys: ["2"] });
+  assert.deepEqual(sessF.answered.at(-1), {
+    id: "TF-1",
+    requestId: rid,
+    answer: { behavior: "allow", updatedInput: { questions: colours, answers: { "Which colour?": "Blue (Recommended)" } } },
+  });
   const t = h.store.getTicket("TF-1")!;
   assert.equal(t.ask, null);
   assert.equal(t.alert, null);
+  assert.equal(t.busy, 1);
+  // The runner's ask-resolved for the cleared ask arrives later: nothing changes.
+  await resolved("TF-1", rid);
+  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+});
 
-  // Free text picks "Type something." (options + 1), types, then Enter.
-  await ask("TF-1", "AskUserQuestion", { questions });
-  await h.answerQuestion("TF-1", [{ text: "green" }]);
-  assert.deepEqual(tmuxF.keys.slice(-2).map((k: any) => k.keys), [["3"], ["Enter"]]);
-  assert.deepEqual(tmuxF.typed.at(-1), { name: "TF-1", text: "green" });
-  // Answering again is refused rather than typing into whatever is on screen now.
-  assert.equal((await h.answerQuestion("TF-1", [{ option: 1 }])).ok, false);
+test("a multi-select answer sends labels joined with \", \"", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: [...colours, ...toppings] });
+  assert.match((await h.answerQuestion("TF-1", [{ option: 1 }])).message, /No answer given for "Which toppings\?"/);
+  assert.equal(sessF.answered.length, 0, "nothing goes to the runner until every question has an answer");
+  assert.equal((await h.answerQuestion("TF-1", [{ option: 1 }, { options: [7] }])).ok, false, "no such option");
+  const r = await h.answerQuestion("TF-1", [{ option: 1 }, { options: [1, 3] }]);
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual((sessF.answered.at(-1)!.answer as any).updatedInput.answers, { "Which colour?": "Red", "Which toppings?": "Cheese, Olives" });
+});
+
+test("a typed answer sends the text", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  assert.equal((await h.answerQuestion("TF-1", [{ text: "   " }])).ok, false, "blank text is no answer");
+  assert.equal((await h.answerQuestion("TF-1", [{ text: "  green  " }])).ok, true);
+  assert.deepEqual((sessF.answered.at(-1)!.answer as any).updatedInput.answers, { "Which colour?": "green" });
+});
+
+test("answering twice says already answered", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  assert.equal((await h.answerQuestion("TF-1", [{ option: 1 }])).ok, true);
+  const again = await h.answerQuestion("TF-1", [{ option: 1 }]);
+  assert.deepEqual(again, { ok: false, message: "That question has already been answered." });
+  assert.equal(sessF.answered.length, 1);
+});
+
+test("answering when the runner says no such ask returns ok:false \"already answered\"", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  sessF.answerResult = false;
+  assert.deepEqual(await h.answerQuestion("TF-1", [{ option: 1 }]), { ok: false, message: "That question has already been answered." });
+  let t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null, "the stale ask is cleared");
+  assert.equal(t.alert, null);
+  await ask("TF-1", "Bash", { command: "ls" });
+  assert.deepEqual(await h.answerPermission("TF-1", 1), { ok: false, message: "That request has already been answered." });
+  t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+});
+
+test("answering with no running session returns ok:false \"no running Claude session\"", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  await ask("TF-1", "AskUserQuestion", { questions: colours });
+  sessF.answerResult = new Error("runner unreachable");
+  const msg = "TF-1 has no running Claude session. Restart it first.";
+  assert.deepEqual(await h.answerQuestion("TF-1", [{ option: 1 }]), { ok: false, message: msg });
+  assert.ok(h.store.getTicket("TF-1")!.ask, "the ask stays");
+  await ask("TF-1", "Bash", { command: "ls" });
+  assert.deepEqual(await h.answerPermission("TF-1", 2), { ok: false, message: msg });
+  assert.ok(h.store.getTicket("TF-1")!.ask, "the ask stays");
 });
 
 test("permission prompts show the command", async () => {
@@ -859,44 +915,62 @@ test("permission prompts show the command", async () => {
   assert.deepEqual(v.card?.kind === "permission" && v.card.input, { command: "npm install x", description: "Install x" });
 });
 
-test("permission prompts show the on-screen options and are answered", { skip: "Task 6: permission asks are answered through the runner" }, async () => {
+test("permission choices are Yes and No only", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  await ask("TF-1", "Bash", { command: "npm install x", description: "Install x" });
-  tmuxF.screenText = [
-    " Bash command",
-    "   npm install x",
-    " Do you want to proceed?",
-    " ❯ 1. Yes",
-    "   2. Yes, and always allow access to /very/long/path",
-    "      from this project",
-    "   3. No",
-    " Esc to cancel · Tab to amend",
-  ].join("\n");
-  const opts = await h.permissionChoices("TF-1");
-  assert.deepEqual(opts, [
-    { n: 1, label: "Yes" },
-    { n: 2, label: "Yes, and always allow access to /very/long/path from this project" },
-    { n: 3, label: "No" },
-  ]);
-  const v = viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: opts, deployHolder: null });
-  assert.equal(v.status, "Wants to run a command");
-  assert.equal(v.card?.kind, "permission");
+  await ask("TF-1", "Bash", { command: "npm install x" });
+  assert.deepEqual(await h.permissionChoices("TF-1"), [{ n: 1, label: "Yes" }, { n: 2, label: "No" }]);
+  assert.equal((await h.answerPermission("TF-1", 3)).ok, false, "there is no option 3");
+  assert.equal(sessF.answered.length, 0);
+});
 
-  const r = await h.answerPermission("TF-1", 3, "use pnpm instead");
-  assert.equal(r.ok, true);
-  assert.deepEqual(tmuxF.keys.at(-1)!.keys, ["3"]);
-  assert.equal(sessF.sent.at(-1)!.text, "use pnpm instead");
-  assert.equal(h.store.getTicket("TF-1")!.ask, null);
+test("Yes allows with the original input", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const rid = await ask("TF-1", "Bash", { command: "npm install x" });
+  const r = await h.answerPermission("TF-1", 1);
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual(sessF.answered.at(-1), { id: "TF-1", requestId: rid, answer: { behavior: "allow" } });
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.ask, null);
+  assert.equal(t.alert, null);
+  assert.equal(t.busy, 1);
+  assert.equal(sessF.sent.length, 0, "nothing is typed in");
+});
 
-  // The runner closing the ask clears it.
-  const rid = await ask("TF-1", "Bash", { command: "ls" });
-  await resolved("TF-1", rid);
+test("No denies with the message", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const rid = await ask("TF-1", "Bash", { command: "npm install x" });
+  assert.equal((await h.answerPermission("TF-1", 2, "  use pnpm instead ")).ok, true);
+  assert.deepEqual(sessF.answered.at(-1), { id: "TF-1", requestId: rid, answer: { behavior: "deny", message: "use pnpm instead" } });
+  await ask("TF-1", "Bash", { command: "npm install y" });
+  await h.answerPermission("TF-1", 2);
+  assert.deepEqual(sessF.answered.at(-1)!.answer, { behavior: "deny", message: "Michael said no. Tell me what you'll do instead." });
   assert.equal(h.store.getTicket("TF-1")!.ask, null);
-  // Web terminal keys are allow-listed.
-  await h.sendKeys("TF-1", [{ text: "hi" }, { key: "Enter" }, { key: "kill-server" }]);
-  assert.deepEqual(tmuxF.keys.at(-1)!.keys, ["Enter"]);
-  assert.equal(tmuxF.typed.at(-1)!.text, "hi");
+});
+
+test("nudges wait while busy and go when idle", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const before = sessF.sent.length;
+  h.store.updateTicket("TF-1", { busy: 1, alert: null });
+  h.nudge("TF-1", "rebase please");
+  assert.equal(await h.deliverNudges("TF-1"), false);
+  assert.equal(sessF.sent.length, before);
+  h.store.updateTicket("TF-1", { busy: 0 });
+  assert.equal(await h.deliverNudges("TF-1"), true);
+  assert.equal(sessF.sent.at(-1)!.text, "[harness] rebase please");
+  assert.equal(h.store.getTicket("TF-1")!.busy, 1);
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+});
+
+test("interrupt calls the runner", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  assert.deepEqual(await h.interrupt("TF-1"), { ok: true, message: "Stopped." });
+  assert.deepEqual(sessF.interrupted, ["TF-1"]);
+  assert.ok(h.store.recentEvents(5).some((e) => e.kind === "interrupted"));
 });
 
 test("a call auto mode blocks becomes a permission prompt when the agent stops, answered by typing (ASC-104)", async () => {
@@ -1418,12 +1492,11 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     assert.match(slackPosts[1].text, /Q: Which colour\?\n\s+1\. Red\n\s+2\. Blue/);
     const ref = slackPosts[1].text.match(/#(q[0-9a-f]+)/)![1];
 
-    // Michael answers in the thread. Task 6: the answer goes through sessions.answer and is confirmed
-    // "✓ Answered TF-1 for Michael: 2. Blue"; until then it is refused in the thread and the question stays.
+    // Michael answers in the thread: the answer goes to the session and is confirmed there.
     await h.evaInbox.handle({ channel: "C1", user: "UMIKE", text: `[[answer 2 #${ref}]]`, ts: "2000", thread_ts: thread });
-    assert.match(slackPosts.at(-1)!.text, /^✗ Answering questions is not available yet/);
-    assert.ok(h.store.getTicket("TF-1")!.ask, "the question is still pending");
-    // The runner closes the ask (as if answered in the session): clearing the question is not news.
+    assert.equal(slackPosts.at(-1)!.text, "✓ Answered TF-1 for Michael: 2. Blue");
+    assert.deepEqual(sessF.answered.at(-1), { id: "TF-1", requestId: q, answer: { behavior: "allow", updatedInput: { ...colour, answers: { "Which colour?": "Blue" } } } });
+    // The runner closes the ask afterwards: clearing the question is not news.
     await resolved("TF-1", q);
     assert.equal(h.store.getTicket("TF-1")!.ask, null);
     await h.eva.flush();
