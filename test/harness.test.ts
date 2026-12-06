@@ -765,7 +765,7 @@ test("deploy stage: the agent can say no deploy is needed, and new commits go th
 /** Task 5/6: the skipped tests below still read keystrokes from the old tmux fake; they are rewritten for the runner there. */
 const tmuxF: any = {};
 
-test("questions from Claude become cards and are answered by keystroke", { skip: "Task 5: questions are answered through the runner" }, async () => {
+test("questions from Claude become cards", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
   const questions = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red" }, { label: "Blue (Recommended)" }] }];
@@ -779,11 +779,22 @@ test("questions from Claude become cards and are answered by keystroke", { skip:
   // A later Notification must not overwrite the detailed ask.
   await h.onHook("TF-1", "Notification", { message: "Claude needs your permission" });
   assert.equal(h.store.getTicket("TF-1")!.alert, "Has a question");
+  // Task 5: answering goes through sessions.answer; until then it is refused and the card stays.
+  const r = await h.answerQuestion("TF-1", [{ option: 2 }]);
+  assert.equal(r.ok, false);
+  assert.match(r.message, /not available/);
+  assert.equal(h.store.getTicket("TF-1")!.alert, "Has a question");
+});
 
+test("questions from Claude are answered by keystroke", { skip: "Task 5: questions are answered through the runner" }, async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const questions = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red" }, { label: "Blue (Recommended)" }] }];
+  await h.onHook("TF-1", "PermissionRequest", { tool_name: "AskUserQuestion", tool_input: { questions } });
   const r = await h.answerQuestion("TF-1", [{ option: 2 }]);
   assert.equal(r.ok, true, r.message);
   assert.deepEqual(tmuxF.keys.at(-1), { name: "TF-1", keys: ["2"] });
-  t = h.store.getTicket("TF-1")!;
+  const t = h.store.getTicket("TF-1")!;
   assert.equal(t.ask, null);
   assert.equal(t.alert, null);
 
@@ -1034,7 +1045,7 @@ test("settings: bad values and removing a project with work in progress are refu
   assert.equal(readFileSync(file, "utf8"), `projects:\n  Tenant Fit:\n    repo: ${repo}\n`); // untouched
 });
 
-test("eva over Slack: a question goes to the ticket's thread, Michael answers there, a review follows", { skip: "Task 5: [[answer]] goes through the runner's asks" }, async () => {
+test("eva over Slack: a question goes to the ticket's thread, Michael answers there, a review follows", async () => {
   const colour = { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which colour?", options: [{ label: "Red" }, { label: "Blue" }] }] } };
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
@@ -1057,12 +1068,14 @@ test("eva over Slack: a question goes to the ticket's thread, Michael answers th
     assert.match(slackPosts[1].text, /Q: Which colour\?\n\s+1\. Red\n\s+2\. Blue/);
     const ref = slackPosts[1].text.match(/#(q[0-9a-f]+)/)![1];
 
-    // Michael answers in the thread: the option is picked in the pane and confirmed in Slack.
+    // Michael answers in the thread. Task 6: the answer goes through sessions.answer and is confirmed
+    // "✓ Answered TF-1 for Michael: 2. Blue"; until then it is refused in the thread and the question stays.
     await h.evaInbox.handle({ channel: "C1", user: "UMIKE", text: `[[answer 2 #${ref}]]`, ts: "2000", thread_ts: thread });
-    assert.deepEqual(tmuxF.keys.at(-1), { name: "TF-1", keys: ["2"] });
+    assert.match(slackPosts.at(-1)!.text, /^✗ Answering questions is not available yet/);
+    assert.ok(h.store.getTicket("TF-1")!.ask, "the question is still pending");
+    // The agent goes on (as if answered in the session): clearing the question is not news.
+    await h.onHook("TF-1", "PostToolUse", {});
     assert.equal(h.store.getTicket("TF-1")!.ask, null);
-    assert.equal(slackPosts.at(-1)!.text, "✓ Answered TF-1 for Michael: 2. Blue");
-    // Clearing the question is not news.
     await h.eva.flush();
     assert.equal(slackPosts.length, 3);
 
