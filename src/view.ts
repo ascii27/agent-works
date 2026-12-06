@@ -32,6 +32,8 @@ export interface TicketView {
   updatedAt: number;
   /** The ticket still has a Claude session (live or to be restarted). */
   hasSession: boolean;
+  /** The agent is mid-turn: the board shows Stop. */
+  busy: boolean;
 }
 
 export const PROJECT_COLORS = ["#4fb3ff", "#c78bff", "#ffc21a", "#5fe0c0", "#ff8fa3", "#b6e35a", "#ff9f5a", "#9fb4ff"];
@@ -176,5 +178,6 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     createdAt: t.created_at,
     updatedAt: t.updated_at,
     hasSession: !["done", "abandoned", "failed"].includes(t.state),
+    busy: Boolean(t.busy),
   };
 }

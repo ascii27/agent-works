@@ -20,11 +20,12 @@ const S = {
   data: null,
   filter: "all",
   openId: null,
-  tab: "timeline",
+  tab: "activity",
   drafts: new Map(), // textarea contents survive re-renders
   cards: new Map(), // key -> { sig, el }
   bots: new Map(),
   timelineTotal: -1,
+  activityTimer: null,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -391,14 +392,13 @@ function permissionCard(t) {
           return `<button class="btn perm ${cls}" data-n="${o.n}">${esc(o.label)}</button>`;
         })
         .join("")
-    : `<p class="note">Waiting for the prompt to appear on screen…</p><button class="btn" data-term>Open the terminal</button>`;
+    : `<p class="note">Waiting for the agent's request…</p>`;
   const el = cardShell(
     t,
     `<div class="cmd">${why ? `<span class="why">${esc(why)}</span>` : ""}${esc(code)}</div>
     <div class="row">${buttons}</div>
     <div class="reply" data-deny hidden><textarea rows="1" placeholder="Tell it what to do instead (optional)"></textarea><button class="btn no">Deny</button></div>`,
   );
-  $("[data-term]", el)?.addEventListener("click", () => openDrawer(id, "terminal"));
   el.querySelectorAll("[data-n]").forEach((b) => {
     const n = Number(b.dataset.n);
     if (b.classList.contains("no")) {
@@ -466,13 +466,12 @@ function troubleCard(t) {
   const el = cardShell(
     t,
     `<p class="q">${esc(t.card.message)}</p>
-    <div class="row">${t.card.canRestart ? `<button class="btn warn" data-restart>Restart</button>` : ""}${t.hasSession ? `<button class="btn" data-term>Open the terminal</button>` : ""}</div>`,
+    <div class="row">${t.card.canRestart ? `<button class="btn warn" data-restart>Restart</button>` : ""}</div>`,
   );
   $("[data-restart]", el)?.addEventListener("click", (e) => {
     e.target.disabled = true;
     act({ action: "cmd", cmd: "restart", ticket: id });
   });
-  $("[data-term]", el)?.addEventListener("click", () => openDrawer(id, "terminal"));
   return el;
 }
 
@@ -521,7 +520,7 @@ const PIPE = ["building", "deploying", "review", "shipping"];
 function renderDrawerHead() {
   const t = ticketById(S.openId);
   if (!t) return;
-  const sig = JSON.stringify([t.face, t.status, t.stage, t.prUrl, t.deployUrl, t.state, colorOf(t.project)]);
+  const sig = JSON.stringify([t.face, t.status, t.stage, t.prUrl, t.deployUrl, t.state, t.busy, colorOf(t.project)]);
   const head = $("#d-head");
   if (head.dataset.sig === sig) return;
   head.dataset.sig = sig;
@@ -546,6 +545,8 @@ function renderDrawerHead() {
     actions.append(b);
   };
   const cmd = (c) => () => act({ action: "cmd", cmd: c, ticket: t.identifier });
+  // Stop ends the agent's current turn; the session stays up for your next message.
+  if (t.busy && t.hasSession) add("Stop", "no", cmd("interrupt"));
   if (t.stage === "review") add("Ship it", "go", cmd("ship"), true);
   if (t.state === "verifying" && t.deployUrl) add("Redeploy", "", cmd("deploy"));
   if (t.state === "waiting_deploy") add("Deploy this now", "warn", cmd("take-deploy"));
@@ -558,34 +559,30 @@ function openDrawer(id, tab) {
   S.openId = id;
   S.timelineTotal = -1;
   $("#d-head").dataset.sig = "";
-  $("#p-timeline").innerHTML = `<p class="note">Loading…</p>`;
+  $("#p-activity").innerHTML = `<p class="note">Loading…</p>`;
   document.body.classList.add("open");
   $("#drawer").setAttribute("aria-hidden", "false");
   $("#composer-text").value = S.drafts.get(`${id}:composer`) ?? "";
   renderDrawerHead();
   renderFiles();
-  setTab(tab ?? "timeline");
+  setTab(tab ?? "activity");
   renderLanes();
-  void loadTimeline();
 }
 
 function closeDrawer() {
   S.openId = null;
   document.body.classList.remove("open");
   $("#drawer").setAttribute("aria-hidden", "true");
-  stopTerminal();
+  stopActivity();
   renderLanes();
 }
 
 function setTab(tab) {
   S.tab = tab;
   document.querySelectorAll(".tab").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
-  for (const k of ["timeline", "terminal", "files"]) $(`#p-${k}`).hidden = k !== tab;
-  $("#drawer").classList.toggle("wide", tab === "terminal");
-  term.size = ""; // re-fit the font to the new width
-  if (tab === "terminal") startTerminal();
-  else stopTerminal();
-  if (tab === "timeline") void loadTimeline();
+  for (const k of ["activity", "files"]) $(`#p-${k}`).hidden = k !== tab;
+  if (tab === "activity") startActivity();
+  else stopActivity();
 }
 
 function renderFiles() {
@@ -602,7 +599,7 @@ function toolRow(x) {
 }
 
 function timelineHtml(events) {
-  if (!events.length) return `<p class="note">Nothing yet. The timeline fills in once the agent starts working.</p>`;
+  if (!events.length) return `<p class="note">Nothing yet. Activity fills in once the agent starts working.</p>`;
   return events
     .map((e) => {
       const time = `<time>${hhmm(e.at)}</time>`;
@@ -622,12 +619,12 @@ function timelineHtml(events) {
 
 async function loadTimeline() {
   const id = S.openId;
-  if (!id || S.tab !== "timeline") return;
+  if (!id || S.tab !== "activity") return;
   try {
     const r = await (await fetch(`/api/timeline/${id}`)).json();
     if (id !== S.openId || r.total === S.timelineTotal) return;
     S.timelineTotal = r.total;
-    const pane = $("#p-timeline");
+    const pane = $("#p-activity");
     const atBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80 || pane.querySelector(".note");
     pane.innerHTML = (r.total > r.events.length ? `<p class="note">Showing the latest ${r.events.length} of ${r.total} steps.</p>` : "") + timelineHtml(r.events);
     pane.querySelectorAll(".fold").forEach((b) => {
@@ -640,112 +637,22 @@ async function loadTimeline() {
   } catch {}
 }
 
-// ------------------------------------------------------------------ terminal (tmux pane mirrored with xterm.js)
-
-const term = { xterm: null, timer: null, last: "", size: "", queue: [], flushTimer: null };
-const SEQ = {
-  "\r": "Enter", "\x7f": "BSpace", "\b": "BSpace", "\t": "Tab", "\x1b[Z": "BTab", "\x1b": "Escape",
-  "\x1b[A": "Up", "\x1b[B": "Down", "\x1b[C": "Right", "\x1b[D": "Left", "\x1bOA": "Up", "\x1bOB": "Down", "\x1bOC": "Right", "\x1bOD": "Left",
-  "\x1b[H": "Home", "\x1b[F": "End", "\x1b[5~": "PageUp", "\x1b[6~": "PageDown", "\x1b[3~": "DC", "\x1b\r": "M-Enter",
-};
-const SEQ_KEYS = Object.keys(SEQ).sort((a, b) => b.length - a.length);
-
-function toKeys(data) {
-  const out = [];
-  let text = "";
-  const flush = () => {
-    if (text) out.push({ text });
-    text = "";
+/** Polls the activity log every 2 s while the drawer shows it (loadTimeline skips unchanged logs). */
+function startActivity() {
+  stopActivity();
+  const timer = {};
+  S.activityTimer = timer;
+  const tick = async () => {
+    await loadTimeline();
+    // A tick still in flight when the drawer closed or reopened must not start a second loop.
+    if (S.activityTimer === timer && S.openId && S.tab === "activity") timer.id = setTimeout(tick, 2000);
   };
-  for (let i = 0; i < data.length; ) {
-    const seq = SEQ_KEYS.find((s) => data.startsWith(s, i));
-    if (seq) {
-      flush();
-      out.push({ key: SEQ[seq] });
-      i += seq.length;
-      continue;
-    }
-    const code = data.charCodeAt(i);
-    if (code < 32) {
-      flush();
-      out.push({ key: `C-${String.fromCharCode(code + 96)}` });
-    } else text += data[i];
-    i++;
-  }
-  flush();
-  return out;
+  void tick();
 }
 
-function startTerminal() {
-  if (!window.Terminal) {
-    $("#term-host").textContent = "The terminal library didn't load. Run npm install in agent-works.";
-    return;
-  }
-  if (!term.xterm) {
-    term.xterm = new window.Terminal({
-      cols: 100, rows: 30, fontSize: 13, cursorBlink: true, scrollback: 0,
-      fontFamily: "ui-monospace, Menlo, monospace",
-      theme: { background: "#0d0f12", foreground: "#e7e3d4", cursor: "#ffc21a", selectionBackground: "#ffc21a55" },
-    });
-    term.xterm.open($("#term-host"));
-    term.xterm.onData((data) => {
-      term.queue.push(...toKeys(data));
-      clearTimeout(term.flushTimer);
-      term.flushTimer = setTimeout(sendQueued, 25);
-    });
-  }
-  term.last = "";
-  stopTerminal(true);
-  const tickTerm = async () => {
-    await pollScreen();
-    if (S.tab === "terminal" && S.openId) term.timer = setTimeout(tickTerm, 400);
-  };
-  void tickTerm();
-  term.xterm.focus();
-}
-
-async function sendQueued() {
-  const keys = term.queue.splice(0);
-  if (!keys.length || !S.openId) return;
-  await act({ action: "keys", ticket: S.openId, keys }, { quiet: true });
-  void pollScreen();
-}
-
-function stopTerminal(keepXterm) {
-  clearTimeout(term.timer);
-  term.timer = null;
-  if (!keepXterm) term.last = "";
-}
-
-async function pollScreen() {
-  const id = S.openId;
-  if (!id || !term.xterm) return;
-  try {
-    const r = await (await fetch(`/api/screen/${id}`)).json();
-    if (id !== S.openId) return;
-    const sc = r.screen;
-    const live = $("#term-live");
-    live.textContent = !sc ? "○ no session" : sc.alive ? "● live" : "○ session ended";
-    live.className = sc?.alive ? "live" : "note";
-    if (!sc) {
-      if (term.last !== "none") term.xterm.write("\x1b[H\x1b[2J\r\nThis ticket has no running Claude session.");
-      term.last = "none";
-      return;
-    }
-    const size = `${sc.width}x${sc.height}`;
-    if (size !== term.size) {
-      term.size = size;
-      term.xterm.resize(sc.width, sc.height);
-      const host = $("#term-host");
-      // Fit the pane's width where possible, but stay readable; wide panes scroll sideways.
-      const fs = Math.max(11, Math.min(14, Math.floor((host.clientWidth - 18) / (sc.width * 0.62))));
-      term.xterm.options.fontSize = fs;
-    }
-    const frame = `${sc.text}\u0000${sc.cursorX},${sc.cursorY}`;
-    if (frame === term.last) return;
-    term.last = frame;
-    term.xterm.write(`\x1b[H\x1b[2J\x1b[0m${sc.text.replace(/\n/g, "\r\n")}\x1b[${sc.cursorY + 1};${sc.cursorX + 1}H`);
-  } catch {}
+function stopActivity() {
+  clearTimeout(S.activityTimer?.id);
+  S.activityTimer = null;
 }
 
 // ------------------------------------------------------------------ main loop
@@ -803,7 +710,7 @@ initSettings({ toast, onOpen: () => S.openId && closeDrawer() });
 document.querySelectorAll(".tab").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
 $("#scrim").onclick = closeDrawer;
 addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && S.openId && S.tab !== "terminal") closeDrawer();
+  if (e.key === "Escape" && S.openId) closeDrawer();
 });
 $("#composer").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -828,7 +735,6 @@ $("#composer-text").addEventListener("keydown", (e) => {
 async function loop() {
   const ok = await refresh();
   if (!ok) return;
-  if (S.openId && S.tab === "timeline") await loadTimeline();
   setTimeout(loop, 1500);
 }
 void loop();

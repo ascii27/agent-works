@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 
-/** One readable step of an agent's work, parsed from its Claude Code transcript (JSONL). */
+/** One readable step of an agent's work, parsed from its activity log (runner session events, JSONL). */
 export type TimelineEvent =
   | { kind: "user"; at: string; text: string }
   | { kind: "harness"; at: string; text: string }
@@ -80,22 +80,58 @@ function textOf(content: any): string {
   return "";
 }
 
+/** What an `ask` event asked, in a few words: the first question's text, else the tool's name. */
+function askText(tool: string, input: any): string {
+  const q = tool === "AskUserQuestion" ? String(input?.questions?.[0]?.question ?? "").trim() : "";
+  return `Asked: ${clip(q || tool, 120)}`;
+}
+
+/**
+ * Parses a ticket's activity log (one runner SessionEvent per line, see src/sessions.ts) into timeline steps.
+ * `sdk` events carry Claude's messages; `ask`, `ask-resolved` and `exited` become harness steps.
+ * A line repeated after a cursor reset (same seq) is read once.
+ */
 export function parseTranscript(jsonl: string): TimelineEvent[] {
   const events: TimelineEvent[] = [];
   const results = new Map<string, boolean>(); // tool_use_id -> ok
+  const seen = new Set<number>();
   let tools: Extract<TimelineEvent, { kind: "tools" }> | null = null;
+  let cwd = "";
+  const harness = (at: string, text: string) => {
+    tools = null;
+    events.push({ kind: "harness", at, text });
+  };
 
   for (const line of jsonl.split("\n")) {
     if (!line.trim()) continue;
-    let d: any;
+    let e: any;
     try {
-      d = JSON.parse(line);
+      e = JSON.parse(line);
     } catch {
       continue;
     }
-    if ((d.type !== "user" && d.type !== "assistant") || d.isSidechain || d.isMeta) continue;
-    const at: string = d.timestamp ?? "";
-    const cwd: string = d.cwd ?? "";
+    if (typeof e?.seq === "number") {
+      if (seen.has(e.seq)) continue;
+      seen.add(e.seq);
+    }
+    const at = typeof e?.at === "number" ? new Date(e.at).toISOString() : "";
+    if (e?.kind === "ask") {
+      harness(at, askText(String(e.tool ?? ""), e.input));
+      continue;
+    }
+    if (e?.kind === "ask-resolved") {
+      harness(at, "Answered");
+      continue;
+    }
+    if (e?.kind === "exited") {
+      harness(at, e.error ? `Session ended: ${e.error}` : "Session ended");
+      continue;
+    }
+    if (e?.kind !== "sdk") continue;
+    const d = e.msg;
+    if (d?.type === "system" && d.subtype === "init" && typeof d.cwd === "string") cwd = d.cwd;
+    // Subagent (sidechain) messages carry the id of the Task call that spawned them.
+    if ((d?.type !== "user" && d?.type !== "assistant") || d.parent_tool_use_id || d.isSynthetic) continue;
     const content = d.message?.content;
 
     if (d.type === "user") {
@@ -113,7 +149,7 @@ export function parseTranscript(jsonl: string): TimelineEvent[] {
       if (c?.type === "text" && c.text?.trim()) {
         tools = null;
         const last = events.at(-1);
-        // Streaming splits one reply across entries; merge consecutive assistant text.
+        // One reply can span several messages; merge consecutive assistant text.
         if (last?.kind === "assistant") last.text += "\n\n" + c.text.trim();
         else events.push({ kind: "assistant", at, text: c.text.trim() });
       } else if (c?.type === "tool_use") {
@@ -131,7 +167,7 @@ export function parseTranscript(jsonl: string): TimelineEvent[] {
 
 const cache = new Map<string, { key: string; events: TimelineEvent[] }>();
 
-/** Parsed timeline for a transcript file, cached until the file changes. */
+/** Parsed timeline for an activity file, cached until the file changes. */
 export function readTimeline(path: string | null): TimelineEvent[] {
   if (!path) return [];
   let key: string;

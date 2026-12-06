@@ -25,11 +25,6 @@ import { checkSlack } from "./slack.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB_DIR = join(ROOT, "web");
-/** Third-party browser files served from node_modules (path under /vendor/ → file). */
-const VENDOR: Record<string, string> = {
-  "xterm.js": join(ROOT, "node_modules/@xterm/xterm/lib/xterm.js"),
-  "xterm.css": join(ROOT, "node_modules/@xterm/xterm/css/xterm.css"),
-};
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -265,7 +260,7 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
   const isApi = path.startsWith("/api/");
-  const isPage = path === "/" || path.startsWith("/web/") || path.startsWith("/vendor/");
+  const isPage = path === "/" || path.startsWith("/web/");
   if (!isApi && !isPage) return false;
 
   // Opening the URL with ?key= logs the browser in (cookie), then drops the key from the address bar.
@@ -296,10 +291,6 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
       if (!file.startsWith(WEB_DIR + "/")) return json(res, 404, { ok: false }), true;
       return serveFile(res, file), true;
     }
-    if (req.method === "GET" && path.startsWith("/vendor/")) {
-      const file = VENDOR[path.slice(8)];
-      return file ? serveFile(res, file) : json(res, 404, { ok: false }), true;
-    }
     if (req.method === "GET" && path === "/api/state") return json(res, 200, await webState(h)), true;
     let m = path.match(/^\/api\/timeline\/([A-Z][A-Z0-9]*-\d+)$/);
     if (req.method === "GET" && m) {
@@ -307,12 +298,6 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
       if (!t) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
       const events = readTimeline(h.transcriptFile(t));
       return json(res, 200, { events: events.slice(-400), total: events.length }), true;
-    }
-    m = path.match(/^\/api\/screen\/([A-Z][A-Z0-9]*-\d+)$/);
-    if (req.method === "GET" && m) {
-      if (!h.store.getTicket(m[1])) return json(res, 404, { ok: false, message: "unknown ticket" }), true;
-      // No terminal any more (the agent is a runner session); the board's terminal tab goes in Task 7.
-      return json(res, 200, { screen: null }), true;
     }
     if (req.method === "GET" && path === "/api/settings") return json(res, 200, await readSettings(h)), true;
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;

@@ -1352,19 +1352,31 @@ test("view: a ticket has a session until it is done, abandoned or failed", async
   }
 });
 
-test("transcript parses into a readable timeline", () => {
+test("view: busy says whether the agent is mid-turn (the board's Stop button)", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const view = () => viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  h.store.updateTicket("TF-1", { busy: 1 });
+  assert.equal(view().busy, true);
+  h.store.updateTicket("TF-1", { busy: 0 });
+  assert.equal(view().busy, false);
+});
+
+test("activity log parses into a readable timeline", () => {
   const cwd = "/wt/TF-1";
-  const lines = [
-    { type: "user", timestamp: "t1", cwd, message: { content: "Work on TF-1" } },
-    { type: "assistant", timestamp: "t2", cwd, message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text: "Plan: do it." }] } },
-    { type: "assistant", timestamp: "t3", cwd, message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: `cd ${cwd} && npm test`, description: "Run tests" } }] } },
-    { type: "assistant", timestamp: "t3", cwd, message: { content: [{ type: "tool_use", id: "b", name: "Edit", input: { file_path: `${cwd}/src/a.ts` } }] } },
-    { type: "user", timestamp: "t4", cwd, message: { content: [{ type: "tool_result", tool_use_id: "a", is_error: false }, { type: "tool_result", tool_use_id: "b", is_error: true }] } },
-    { type: "user", timestamp: "t5", cwd, message: { content: "<system-reminder>noise</system-reminder>" } },
-    { type: "user", timestamp: "t6", cwd, message: { content: "[harness] Deployed abc to https://x/" } },
-    { type: "assistant", timestamp: "t7", cwd, isSidechain: true, message: { content: [{ type: "text", text: "subagent chatter" }] } },
-    { type: "assistant", timestamp: "t8", cwd, message: { content: [{ type: "text", text: "It's live at https://x/." }] } },
+  const msgs = [
+    { type: "system", subtype: "init", cwd },
+    { type: "user", message: { content: "Work on TF-1" } },
+    { type: "assistant", message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text: "Plan: do it." }] } },
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "a", name: "Bash", input: { command: `cd ${cwd} && npm test`, description: "Run tests" } }] } },
+    { type: "assistant", message: { content: [{ type: "tool_use", id: "b", name: "Edit", input: { file_path: `${cwd}/src/a.ts` } }] } },
+    { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "a", is_error: false }, { type: "tool_result", tool_use_id: "b", is_error: true }] } },
+    { type: "user", message: { content: "<system-reminder>noise</system-reminder>" } },
+    { type: "user", message: { content: "[harness] Deployed abc to https://x/" } },
+    { type: "assistant", parent_tool_use_id: "task-1", message: { content: [{ type: "text", text: "subagent chatter" }] } },
+    { type: "assistant", message: { content: [{ type: "text", text: "It's live at https://x/." }] } },
   ];
+  const lines = msgs.map((msg, i) => ({ seq: i + 1, at: 1000 * i, id: "TF-1", kind: "sdk", msg }));
   const ev = parseTranscript(lines.map((l) => JSON.stringify(l)).join("\n") + "\nnot json\n");
   assert.deepEqual(
     ev.map((e) => e.kind),
