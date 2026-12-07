@@ -118,6 +118,8 @@ The Agent Works project uses its own clone (`~/agent-works-src`): `~/agent-works
 
 Check: `ssh aw-dev.exe.xyz 'jq .hasCompletedOnboarding ~/.claude.json; ls ~/.agent-works'` shows `true` and `sessions worktrees secrets`.
 
+`dev-setup.sh` also installs Playwright with a headless Chromium (and its system packages) in `~/.agent-works/tools/playwright`; each agent's brief points it there, so agents take screenshots of UI changes without installing anything themselves.
+
 Agent sessions run through the Agent SDK, so there is no folder-trust prompt to pre-accept. Their PATH on dev is fixed to `<agentWorks>/bin:/usr/local/bin:/usr/bin:/bin`: check that every tool a repo's CLAUDE.md deploy uses resolves there (`ssh aw-dev.exe.xyz 'PATH=/usr/local/bin:/usr/bin:/bin command -v <tool>'`).
 
 ## 5. Secrets (never printed)

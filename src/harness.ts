@@ -496,7 +496,7 @@ export class Harness {
       const hasDeploy = mds.some(hasDeploySection);
       this.store.updateTicket(id, { deployable: hasDeploy ? 1 : 0 });
       const comments = await this.linear.comments(issue.id).catch(() => []);
-      await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null }), mds);
+      await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null, ...(this.cfg.dev ? { browserTools: join(this.cfg.dev.userHome, ".agent-works", "tools", "playwright") } : {}) }), mds);
       await this.launchSession(t, false);
       // A tick that raced the start may have flagged the session down before it was listed.
       this.set(id, { state: "working", note: null, alert: null });
