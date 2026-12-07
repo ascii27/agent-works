@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { normalizeConfig, type HarnessConfig } from "../src/config.ts";
 import { Store } from "../src/store.ts";
-import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT, NO_DEPLOY_SECTION, SESSION_DOWN_ALERT } from "../src/harness.ts";
+import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT, NO_DEPLOY_SECTION, SESSION_DOWN_ALERT, CARRY_ON_RESTARTED } from "../src/harness.ts";
 import { kickoffPrompt } from "../src/brief.ts";
 import { runCommand } from "../src/daemon.ts";
 import { hasDeploySection } from "../src/deploy.ts";
@@ -415,7 +415,7 @@ test("restart resumes the same session id without a prompt", async () => {
   const s = sessF.started[1];
   assert.equal(s.resume, true);
   assert.equal(s.sessionId, t.session_id);
-  assert.equal(s.prompt, undefined);
+  assert.equal(s.prompt, undefined, "the carry-on goes in as a message once it runs, not as a fresh prompt");
   assert.equal(s.appendSystemPrompt, sessF.started[0].appendSystemPrompt, "the brief stays in the system prompt");
   // Settings are rewritten on resume, permissions only.
   const settings = JSON.parse(readFileSync(file, "utf8"));
@@ -424,6 +424,63 @@ test("restart resumes the same session id without a prompt", async () => {
   const after = h.store.getTicket("TF-1")!;
   assert.equal(after.state, "working");
   assert.equal(after.alert, null);
+});
+
+test("restart of a working ticket whose session went down tells the agent to carry on", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.updateTicket("TF-1", { state: "working", busy: 0, alert: SESSION_DOWN_ALERT });
+  sessF.status.set("TF-1", "exited");
+  await h.restart("TF-1");
+  assert.equal(sessF.started.at(-1)!.resume, true);
+  assert.deepEqual(sessF.sent, [{ id: "TF-1", text: `[harness] ${CARRY_ON_RESTARTED}` }]);
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.busy, 1);
+  assert.equal(t.alert, null);
+  // The restart's carry-on doesn't use up the stop counter: the next stops get their two carry-ons before a flag.
+  await stop("TF-1");
+  await stop("TF-1");
+  assert.equal(h.store.getTicket("TF-1")!.alert, AGENT_STOPPED_ALERT);
+  assert.equal(sessF.sent.filter((p) => /You stopped before/.test(p.text)).length, 1);
+});
+
+test("restart of a deploying ticket asks it to finish and report the deploy", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.updateTicket("TF-1", { state: "deploying", busy: 0, alert: SESSION_DOWN_ALERT });
+  await h.restart("TF-1");
+  assert.equal(sessF.sent.length, 1);
+  assert.ok(sessF.sent[0].text.startsWith(`[harness] ${CARRY_ON_RESTARTED}`));
+  assert.match(sessF.sent[0].text, /harness deployed/);
+});
+
+test("restart of a ticket waiting for Michael sends nothing", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  for (const state of ["verifying", "waiting_deploy", "merge_queued"] as const) {
+    h.store.updateTicket("TF-1", { state, busy: 0, alert: SESSION_DOWN_ALERT });
+    await h.restart("TF-1");
+  }
+  // Working, but flagged as stopped for Michael, or with an open question: it waits for him too.
+  h.store.updateTicket("TF-1", { state: "working", busy: 0, alert: AGENT_STOPPED_ALERT });
+  await h.restart("TF-1");
+  const ask = { kind: "question", questions: [{ question: "Which?", options: [{ label: "a" }] }], requestId: "r1", at: 1 };
+  h.store.updateTicket("TF-1", { state: "working", busy: 0, alert: null, ask: JSON.stringify(ask) });
+  await h.restart("TF-1");
+  assert.deepEqual(sessF.sent, []);
+  assert.equal(h.store.pendingNudges("TF-1").length, 0);
+});
+
+test("restart of a ticket Stopped from the board sends nothing, and it stays stopped", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.updateTicket("TF-1", { state: "working", busy: 0 });
+  await h.interrupt("TF-1"); // nothing running: stopped at once
+  await h.restart("TF-1");
+  assert.deepEqual(sessF.sent, []);
+  // Queued messages still wait for the user.
+  h.nudge("TF-1", "later");
+  assert.equal(await h.deliverNudges("TF-1"), false);
 });
 
 test("restart of a failed start stops its session and forgets the ticket", async () => {

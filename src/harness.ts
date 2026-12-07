@@ -85,6 +85,13 @@ export const CARRY_ON_DEPLOYING = `You stopped without reporting the deploy. Dep
 const REVIEW_MESSAGE = (where: string) =>
   `Now write the review message, short, for Michael: what is live (${where}), what to look at and how to check it, and any assumptions or decisions you made on your own. Don't ask whether to deploy or ship.`;
 
+/** What a resumed session is told when its agent was mid-stage (it resumes with no prompt, so it would sit idle). */
+export const CARRY_ON_RESTARTED = "Your session was restarted. Carry on where you left off.";
+/** Added for an agent that holds the deploy slot: the same report CARRY_ON_DEPLOYING asks for. */
+const CARRY_ON_RESTARTED_DEPLOYING = `${CARRY_ON_RESTARTED} You were deploying: finish the deploy by following this repo's CLAUDE.md, then report it with \`harness deployed <url> "<result>"\`, \`harness no-deploy "<why>"\` or \`harness deploy-failed "<reason>"\`.`;
+/** States where the agent acts on its own, so a restart tells it to carry on; in the others it waits for Michael or the harness. */
+const RESTART_CARRY_ON_STATES: TicketState[] = ["working", "deploying"];
+
 export const DEPLOY_UNREPORTED_ALERT = "Stopped without reporting the deploy (harness deployed / no-deploy / deploy-failed)";
 export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
 /** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
@@ -570,9 +577,20 @@ export class Harness {
       this.store.log(id, "retry", "will be picked up again on next poll if still in Todo");
       return { ok: true, message: `${id} reset; it will be picked up again if it is still in Todo.` };
     }
+    // Read before launchSession, which forgets the board's Stop: a Stopped ticket stays stopped across a restart.
+    const boardStopped = this.boardStops.has(id);
     await this.launchSession(t, true);
     const state: TicketState = t.state === "paused" ? (t.ready ? "verifying" : "working") : t.state;
     this.set(id, { alert: null, busy: 0, state });
+    // A resumed session gets no prompt, so a mid-stage agent would sit idle. Not when it was waiting for Michael: an
+    // open ask, or a flag other than the session being down / ending in an error (what a restart is for).
+    const waiting = !!t.ask || (!!t.alert && t.state !== "paused" && t.alert !== SESSION_DOWN_ALERT && !t.alert.startsWith("Claude stopped with an error"));
+    if (RESTART_CARRY_ON_STATES.includes(state) && !boardStopped && !waiting) {
+      this.nudge(id, state === "deploying" ? CARRY_ON_RESTARTED_DEPLOYING : CARRY_ON_RESTARTED);
+      await this.deliverNudges(id);
+    } else if (boardStopped) {
+      this.boardStops.set(id, "stopped"); // the turn it interrupted is gone; queued messages keep waiting
+    }
     return { ok: true, message: `Resumed claude session for ${id}.` };
   }
 
