@@ -29,6 +29,8 @@ export function buildBrief(args: {
   hasDeploy: boolean;
   /** The agent runs on the dev VM: it can't ship or ask for a deploy (the agent port refuses both). */
   remote: boolean;
+  /** Where the dev VM keeps Playwright with a headless Chromium for browser checks (dev-setup.sh installs it). */
+  browserTools?: string;
 }): string {
   const { ticket, issue, comments, project, siblings, remote } = args;
   const exe = args.hasDeploy;
@@ -57,7 +59,14 @@ ${commentText}
 - Worktree (your cwd): ${ticket.worktree}
 - Branch: \`${ticket.branch}\`, based on \`origin/${project.baseBranch}\`
 - Only work inside this worktree. Do not touch the main checkout at ${project.repo} or other worktrees.
-
+${
+  args.browserTools
+    ? `- Browser checks: Playwright with a headless Chromium is already installed at \`${args.browserTools}\`. To look at a UI
+  change, write a small script that imports \`chromium\` from \`${args.browserTools}/node_modules/playwright/index.mjs\`,
+  take screenshots, and Read them. Don't install Playwright, browsers or system packages yourself.
+`
+    : ""
+}
 ## Sibling work in this repo (at session start)
 ${formatSiblings(siblings)}
 Avoid unnecessary edits to files that sibling tickets are changing. If you must change one, keep the edit tight

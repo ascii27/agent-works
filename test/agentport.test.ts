@@ -108,6 +108,24 @@ test("the brief on the dev VM never tells the agent to ship or ask for a deploy"
   assert.match(buildBrief({ ...a, hasDeploy: true, remote: true }), /To redeploy when the user asks: commit the change/);
 });
 
+test("the brief on the dev VM points the agent at the shared Playwright install", () => {
+  const a: any = {
+    ticket: { identifier: "TF-1", branch: "b", worktree: "/w" },
+    issue: { identifier: "TF-1", title: "t", url: "u", description: "d" },
+    comments: [],
+    project: { repo: "/r", linearProject: "P", baseBranch: "main" },
+    siblings: [],
+    hasDeploy: true,
+  };
+  const dev = buildBrief({ ...a, remote: true, browserTools: "/home/exedev/.agent-works/tools/playwright" });
+  assert.match(dev, /imports `chromium` from `\/home\/exedev\/\.agent-works\/tools\/playwright\/node_modules\/playwright\/index\.mjs`/);
+  assert.match(dev, /Don't install Playwright, browsers or system packages yourself/);
+  assert.match(dev, /other worktrees\.\n- Browser checks:[\s\S]*yourself\.\n\n## Sibling work/);
+  const mac = buildBrief({ ...a, remote: false });
+  assert.doesNotMatch(mac, /Browser checks/);
+  assert.match(mac, /other worktrees\.\n\n## Sibling work/);
+});
+
 test("keyless board routes: only this machine's own tools", () => {
   const req = (remoteAddress: string, host: string) => ({ socket: { remoteAddress }, headers: { host } }) as any;
   assert.equal(fromThisMachine(req("203.0.113.9", "127.0.0.1:7878"), 7878), false);

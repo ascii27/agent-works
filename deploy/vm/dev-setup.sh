@@ -100,6 +100,12 @@ mkdir -p "$STATE"/{sessions,worktrees,secrets}
 chmod 700 "$STATE" "$STATE/secrets"
 mkdir -p "$WORKTREE_ROOT"
 
+echo "== browser checks (Playwright + headless Chromium, shared by every agent; the brief points agents here)"
+PW="$STATE/tools/playwright"
+mkdir -p "$PW"
+[ -f "$PW/package.json" ] || (cd "$PW" && npm init -y >/dev/null)
+(cd "$PW" && npm install --silent --no-fund --no-audit playwright@1 && npx playwright install --with-deps chromium)
+
 echo "== claude onboarding (for resuming a session by hand; agent sessions run through the Agent SDK)"
 CJ="$HOME/.claude.json"
 [ -s "$CJ" ] || echo '{}' > "$CJ"
