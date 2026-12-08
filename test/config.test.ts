@@ -52,3 +52,16 @@ test("retired tmuxSession and nudgeQuietSec keys in an old config.yaml are ignor
   assert.equal(c.projects[0].repo, "/r");
   assert.ok(!("tmuxSession" in c) && !("nudgeQuietSec" in c));
 });
+
+test("a project can name only its GitHub repo: the clone goes under ~/.agent-works/repos", () => {
+  const c = normalizeConfig({
+    dev: { ssh: "dev", userHome: "/home/exedev" },
+    projects: { Eva: { github: "git@github.com:ascii27/eva.git" }, TF: { github: "ascii27/tenant-fit", repo: "~/tf" } },
+  });
+  assert.deepEqual(
+    c.projects.map((p) => [p.github, p.repo]),
+    [["ascii27/eva", "/home/exedev/.agent-works/repos/eva"], ["ascii27/tenant-fit", "/home/exedev/tf"]],
+  );
+  assert.throws(() => normalizeConfig({ projects: { X: {} } }), /needs a `github:` repo/);
+  assert.throws(() => normalizeConfig({ projects: { X: { github: "nope" } } }), /owner\/name/);
+});

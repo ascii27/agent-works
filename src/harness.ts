@@ -29,6 +29,8 @@ export interface Deps {
   shell?: (cmd: string, cwd: string, logFile: string, env: Record<string, string>) => Promise<number>;
   home?: string;
   sleep?: (ms: number) => Promise<void>;
+  /** Where to clone a project named by its GitHub "owner/name" from; defaults to https://github.com/owner/name.git. */
+  cloneUrl?: (slug: string) => string;
   /** Posts in the Slack channel (thread given its parent ts); defaults to chat.postMessage with the bot token. */
   slackPost?: (text: string, threadTs: string | null) => Promise<string>;
   /** Builds the Socket Mode listener for Slack replies; defaults to SocketMode. */
@@ -212,6 +214,7 @@ export class Harness {
   readonly shell: NonNullable<Deps["shell"]>;
   readonly home: string;
   readonly sleep: (ms: number) => Promise<void>;
+  private cloneUrl: (slug: string) => string;
   private locks = new KeyedMutex();
   nextPollAt = 0;
   lastPollError: string | null = null;
@@ -236,6 +239,7 @@ export class Harness {
     this.shell = deps.shell ?? ((cmd, cwd, logFile, env) => hostShell(this.host, cmd, cwd, logFile, env));
     this.home = deps.home ?? HARNESS_HOME;
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.cloneUrl = deps.cloneUrl ?? ((slug) => `https://github.com/${slug}.git`);
     const botToken = () => process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
     const evaDeps: EvaDeps = {
       cfg: () => this.cfg.slack,
@@ -321,6 +325,28 @@ export class Harness {
   }
 
   private slugs = new Map<string, string>();
+
+  /**
+   * Make sure the project's repo is a git clone on the agents' machine: a project named by its GitHub repo is cloned
+   * into its folder the first time it's needed. Throws with a message for the user.
+   */
+  async ensureRepo(project: ProjectConfig): Promise<void> {
+    const { repo } = project;
+    if (await this.host.exists(join(repo, ".git"))) return;
+    // Node reports a missing cwd as "spawn git ENOENT", which looks like git isn't installed: say what's wrong.
+    if (!project.github) throw new Error(`${repo} is not a git repo (set the GitHub repo for "${project.linearProject}" in Settings, or clone it there)`);
+    await this.locks.run(`clone:${repo}`, async () => {
+      if (await this.host.exists(join(repo, ".git"))) return;
+      if (await this.host.exists(repo)) {
+        const r = await this.host.exec("ls", ["-A", repo]);
+        if (r.code !== 0 || r.stdout.trim()) throw new Error(`${repo} exists but isn't a git repo, so ${project.github} can't be cloned there`);
+      }
+      await this.host.run("mkdir", ["-p", dirname(repo)]);
+      const r = await this.host.exec("git", ["clone", "-q", this.cloneUrl(project.github!), repo]);
+      if (r.code !== 0) throw new Error(`git clone ${project.github} failed: ${(r.stderr || r.stdout).trim().split("\n").at(-1)}`);
+      this.store.log(null, "repo-cloned", `${project.github} → ${repo}`);
+    });
+  }
 
   /** The project's GitHub "owner/name": configured, else parsed once from the repo's origin. */
   async slug(project: ProjectConfig): Promise<string> {
@@ -492,10 +518,7 @@ export class Harness {
     });
     this.store.log(id, "pickup", issue.title);
     try {
-      // Node reports a missing cwd as "spawn git ENOENT", which looks like git isn't installed.
-      if (!(await this.host.exists(join(project.repo, ".git")))) {
-        throw new Error(`${project.repo} is not a git repo (check repo for "${project.linearProject}" in config.yaml, then restart the harness)`);
-      }
+      await this.ensureRepo(project);
       await this.git.fetch(project.repo);
       await this.host.run("mkdir", ["-p", dirname(worktree)]);
       await this.git.addWorktree(project.repo, worktree, t.branch, project.baseBranch);

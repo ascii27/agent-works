@@ -99,7 +99,9 @@ function checkLine(c, i) {
   if (!c) return "";
   const p = S.form.projects[i];
   const bits = [];
-  if (!c.exists) bits.push(`<span class="bad">Folder not found</span>`);
+  if (!c.exists && p.github.trim()) bits.push(`<span class="warnx">Not cloned yet: saving clones ${esc(p.github.trim())} into ${esc(c.folder)}</span>`);
+  else if (!c.exists && !c.folder) bits.push(`<span class="warnx">Fill in the GitHub repo</span>`);
+  else if (!c.exists) bits.push(`<span class="bad">Folder not found</span>`);
   else if (!c.git) bits.push(`<span class="bad">Not a git repo</span>`);
   else {
     bits.push(`<span class="ok">Git repo</span>`);
@@ -187,6 +189,12 @@ async function testSlack(post) {
   $("#slack-result").nextElementSibling.innerHTML = listening(S.slackResult.listening ?? S.data.slackListening);
 }
 
+// Same as defaultRepoPath() in src/config.ts.
+function defaultFolder(p) {
+  const name = p.github.trim().replace(/\.git$/, "").split(/[/:]/).filter(Boolean).at(-1);
+  return name ? `~/.agent-works/repos/${name}` : "Where the agents keep the clone";
+}
+
 function projectRow(p, i) {
   const busy = S.data.busyProjects.includes(p.name) && JSON.parse(S.saved).projects.some((q) => q.name === p.name);
   const color = COLORS[i % COLORS.length];
@@ -194,11 +202,13 @@ function projectRow(p, i) {
     <div class="proj-fields">
       <label class="field"><span class="lbl">Linear project</span>
         <input data-p="name" list="dl-projects" value="${esc(p.name)}" placeholder="As named in Linear" ${busy ? `readonly title="An agent is working on a ticket in this project"` : ""}></label>
-      <label class="field grow"><span class="lbl">Repo folder</span>
-        <input data-p="repo" value="${esc(p.repo)}" placeholder="~/dev/my-app" spellcheck="false"></label>
+      <label class="field grow"><span class="lbl">GitHub repo</span>
+        <input data-p="github" value="${esc(p.github)}" placeholder="owner/name" spellcheck="false" autocapitalize="off"></label>
       <label class="field narrow"><span class="lbl">Base branch</span>
         <input data-p="baseBranch" value="${esc(p.baseBranch)}" placeholder="main" spellcheck="false"></label>
       <button type="button" class="rm" data-rm="${i}" ${busy ? "disabled" : ""} title="${busy ? "An agent is still working in this project" : "Remove project"}" aria-label="Remove ${esc(p.name || "project")}">✕</button>
+      <label class="field folder"><span class="lbl">Clone folder <span class="optional">(optional)</span></span>
+        <input data-p="repo" value="${esc(p.repo)}" placeholder="${esc(defaultFolder(p))}" spellcheck="false"></label>
     </div>
     <div class="checks" data-check="${i}">${checkLine(S.data.checks[i], i)}</div>
   </div>`;
@@ -214,7 +224,7 @@ function render() {
   $("#set-body").innerHTML = `
     <section class="set-sec">
       <h3>Projects</h3>
-      <p class="intro">The harness picks up Todo tickets from these Linear projects and works on them in the repo you choose.</p>
+      <p class="intro">The harness picks up Todo tickets from these Linear projects and works on them in a clone of the GitHub repo you choose, on the agents' machine. Saving clones any repo that isn't there yet.</p>
       <div id="projs">${f.projects.map(projectRow).join("")}</div>
       <button type="button" class="btn small" id="add-proj">Add project</button>
     </section>
@@ -291,7 +301,7 @@ function recheck(i) {
     setTimeout(async () => {
       const p = S.form.projects[i];
       if (!p) return;
-      const c = await api("/api/settings/check", { repo: p.repo, baseBranch: p.baseBranch }).catch(() => null);
+      const c = await api("/api/settings/check", { repo: p.repo, github: p.github, baseBranch: p.baseBranch }).catch(() => null);
       if (!c || S.form.projects[i] !== p) return;
       S.data.checks[i] = c;
       const el = $(`[data-check="${i}"]`);
@@ -315,6 +325,10 @@ function wire() {
     else if (el.dataset.p) {
       const i = Number(el.closest(".proj").dataset.i);
       S.form.projects[i][el.dataset.p] = el.value;
+      if (el.dataset.p === "github") {
+        const folder = $(`.proj[data-i="${i}"] [data-p="repo"]`);
+        if (folder) folder.placeholder = defaultFolder(S.form.projects[i]);
+      }
       if (el.dataset.p !== "name") recheck(i);
     }
     updateFoot();
@@ -329,7 +343,7 @@ function wire() {
     }
   };
   $("#add-proj").onclick = () => {
-    S.form.projects.push({ name: "", repo: "", baseBranch: "main" });
+    S.form.projects.push({ name: "", github: "", repo: "", baseBranch: "main" });
     S.data.checks.push(null);
     render();
     $(`.proj[data-i="${S.form.projects.length - 1}"] input`).focus();

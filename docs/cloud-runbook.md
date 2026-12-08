@@ -114,6 +114,8 @@ Then clone each project repo on dev over HTTPS, at the path the config will name
 ssh aw-dev.exe.xyz 'for r in tenant-fit eva cadence-fitness nihongo-practice trove; do git clone -q https://github.com/ascii27/$r.git ~/$r; done; git clone -q https://github.com/ascii27/agent-works.git ~/agent-works-src'
 ```
 
+Clones are optional for new projects: a project with `github: owner/name` and no clone is cloned over HTTPS on dev when Settings are saved (or at its first ticket), into `projects.*.repo` if set, else `~/.agent-works/repos/<name>`. The board's Settings only ask for the GitHub repo.
+
 The Agent Works project uses its own clone (`~/agent-works-src`): `~/agent-works` is the runner and CLI the agents use, so agent work never happens in it.
 
 Check: `ssh aw-dev.exe.xyz 'jq .hasCompletedOnboarding ~/.claude.json; ls ~/.agent-works'` shows `true` and `sessions worktrees secrets`.
