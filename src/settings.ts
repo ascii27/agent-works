@@ -6,11 +6,12 @@ import { join } from "node:path";
 import { parse as parseYaml, parseDocument, isMap } from "yaml";
 import { CLAUDE_MD_PATHS, hasDeploySection, readClaudeMds } from "./deploy.ts";
 import type { Host } from "./host.ts";
-import { expandPath, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type SlackConfig, type UserConfig } from "./config.ts";
+import { defaultRepoPath, expandPath, githubSlug, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type SlackConfig, type UserConfig } from "./config.ts";
 
 /** What the settings form edits. Paths are kept as the user wrote them (e.g. with ~). */
 export interface SettingsForm {
-  projects: { name: string; repo: string; baseBranch: string }[];
+  /** `github` is "owner/name"; `repo` is the clone's folder on the agents' machine, "" = the default for github. */
+  projects: { name: string; github: string; repo: string; baseBranch: string }[];
   pollIntervalSec: number;
   maxConcurrentAgents: number;
   maxLiveSessions: number;
@@ -51,7 +52,7 @@ export function readForm(file: string): SettingsForm {
   const user = (parseYaml(readFileSync(file, "utf8")) ?? {}) as UserConfig;
   const c = normalizeConfig(user);
   return {
-    projects: Object.entries(user.projects).map(([name, p]) => ({ name, repo: p.repo, baseBranch: p.baseBranch ?? "main" })),
+    projects: Object.entries(user.projects).map(([name, p]) => ({ name, github: p.github ?? "", repo: p.repo ?? "", baseBranch: p.baseBranch ?? "main" })),
     pollIntervalSec: c.pollIntervalSec,
     maxConcurrentAgents: c.maxConcurrentAgents,
     maxLiveSessions: c.maxLiveSessions,
@@ -91,12 +92,15 @@ export function validateForm(f: any): { form: SettingsForm; config: HarnessConfi
   form.projects = f.projects.map((p: any) => {
     const name = String(p?.name ?? "").trim();
     const repo = String(p?.repo ?? "").trim();
+    const githubIn = String(p?.github ?? "").trim();
+    const github = githubIn ? githubSlug(githubIn) : "";
     const baseBranch = String(p?.baseBranch ?? "").trim() || "main";
     if (!name) throw new Error("Every project needs its Linear project name.");
     if (seen.has(name)) throw new Error(`"${name}" is listed twice.`);
     seen.add(name);
-    if (!repo) throw new Error(`Choose the repo folder for "${name}".`);
-    return { name, repo, baseBranch };
+    if (github === null) throw new Error(`The GitHub repo for "${name}" should look like owner/name.`);
+    if (!github && !repo) throw new Error(`Fill in the GitHub repo (owner/name) for "${name}".`);
+    return { name, github, repo, baseBranch };
   });
   return { form, config: normalizeConfig(toUserConfig(form)) };
 }
@@ -144,7 +148,9 @@ function toUserConfig(f: SettingsForm): UserConfig {
     claude: { permissionMode: f.permissionMode, extraArgs: f.extraArgs },
     linearStates: f.linearStates,
     slack: { enabled: f.slack.enabled, channel: f.slack.channel || null, eva: f.slack.eva || null, michael: f.slack.michael || null, settleSec: f.slack.settleSec, progressMin: f.slack.progressMin } as Partial<SlackConfig>,
-    projects: Object.fromEntries(f.projects.map((p) => [p.name, { repo: p.repo, baseBranch: p.baseBranch }])),
+    projects: Object.fromEntries(
+      f.projects.map((p) => [p.name, { ...(p.github ? { github: p.github } : {}), ...(p.repo ? { repo: p.repo } : {}), baseBranch: p.baseBranch }]),
+    ),
   };
 }
 
@@ -167,7 +173,10 @@ export function writeForm(file: string, f: SettingsForm): void {
     if (!keep.has(name)) projects.delete(item.key);
   }
   for (const p of f.projects) {
-    doc.setIn(["projects", p.name, "repo"], p.repo);
+    for (const k of ["github", "repo"] as const) {
+      if (p[k]) doc.setIn(["projects", p.name, k], p[k]);
+      else if (doc.hasIn(["projects", p.name, k])) doc.deleteIn(["projects", p.name, k]);
+    }
     put(["projects", p.name, "baseBranch"], p.baseBranch, "main");
   }
 
@@ -197,6 +206,8 @@ export function writeForm(file: string, f: SettingsForm): void {
 }
 
 export interface RepoCheck {
+  /** The clone's folder as written in the config (with ~), "" if there's nothing to check yet. */
+  folder: string;
   exists: boolean;
   git: boolean;
   branch: boolean;
@@ -207,9 +218,11 @@ export interface RepoCheck {
  * Quick health check of a project's repo folder, shown next to it in the form. The repo lives on the agents'
  * machine (`host`); with a dev VM, `~` means its home (`userHome`), as in the config.
  */
-export async function checkRepo(host: Host, repo: string, baseBranch: string, userHome: string | null = null): Promise<RepoCheck> {
-  const dir = expandPath(repo.trim(), userHome);
-  const exists = !!repo.trim() && (await host.exists(dir));
+export async function checkRepo(host: Host, repo: string, baseBranch: string, userHome: string | null = null, github = ""): Promise<RepoCheck> {
+  const slug = githubSlug(github);
+  const path = repo.trim() || (slug ? defaultRepoPath(slug) : "");
+  const dir = expandPath(path, userHome);
+  const exists = !!path && (await host.exists(dir));
   const git = exists && (await host.exists(join(dir, ".git")));
   const base = baseBranch || "main";
   const git_ = async (...args: string[]) => {
@@ -232,7 +245,7 @@ export async function checkRepo(host: Host, repo: string, baseBranch: string, us
   } else if (exists) {
     deploy = (await readClaudeMds(host, dir)).some(hasDeploySection);
   }
-  return { exists, git, branch: !!ref, deploy };
+  return { folder: path, exists, git, branch: !!ref, deploy };
 }
 
 /** Secrets in <data folder>/.env: what each looks like, so a paste into the wrong box is caught. */

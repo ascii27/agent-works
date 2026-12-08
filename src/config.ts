@@ -65,12 +65,27 @@ export interface HarnessConfig {
 }
 
 type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] };
-/** Shape of config.yaml: `projects` maps Linear project name → { repo, baseBranch? }. */
+/** Shape of config.yaml: `projects` maps Linear project name → { github and/or repo, baseBranch? }. */
 export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "publicHost">> & {
   dev?: { ssh?: string; userHome?: string; node?: string; runnerPort?: number } | null;
   publicHost?: string | null;
-  projects: Record<string, { repo: string; baseBranch?: string; github?: string }>;
+  projects: Record<string, { repo?: string; baseBranch?: string; github?: string }>;
 };
+
+/** "owner/name" from "owner/name", a GitHub URL or a git remote; null if it isn't one. */
+export function githubSlug(s: string): string | null {
+  const u = s.trim().replace(/^github\.com[/:]/, "");
+  if (/^[\w.-]+\/[\w.-]+$/.test(u)) return u.replace(/\.git$/, "");
+  const m =
+    u.match(/^[\w.-]+@github\.com:([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/) ??
+    u.match(/^(?:https?|ssh|git):\/\/(?:[\w.-]+@)?github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
+/** Where a project's clone goes when config.yaml names only its GitHub repo, as written in the config (with ~). */
+export function defaultRepoPath(slug: string): string {
+  return `~/.agent-works/repos/${slug.split("/")[1]}`;
+}
 
 export function expandHome(p: string): string {
   return p.startsWith("~") ? join(homedir(), p.slice(1)) : p;
@@ -86,7 +101,8 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
   const entries = Object.entries(user?.projects ?? {});
   if (!entries.length) throw new Error("harness config: `projects` must map at least one Linear project name to a repo");
   for (const [name, p] of entries) {
-    if (!p?.repo) throw new Error(`harness config: project "${name}" needs a \`repo:\` path`);
+    if (!p?.repo && !p?.github) throw new Error(`harness config: project "${name}" needs a \`github:\` repo (owner/name) or a \`repo:\` path`);
+    if (p.github && !githubSlug(p.github)) throw new Error(`harness config: project "${name}": github should look like owner/name`);
   }
   let dev: HarnessConfig["dev"] = null;
   if (user.dev) {
@@ -133,12 +149,15 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
       settleSec: user.slack?.settleSec ?? 60,
       progressMin: user.slack?.progressMin ?? 5,
     },
-    projects: entries.map(([linearProject, p]) => ({
-      linearProject,
-      repo: expandPath(p.repo, home),
-      baseBranch: p.baseBranch ?? "main",
-      github: p.github?.trim() || undefined,
-    })),
+    projects: entries.map(([linearProject, p]) => {
+      const github = p.github ? githubSlug(p.github)! : undefined;
+      return {
+        linearProject,
+        repo: expandPath(p.repo || defaultRepoPath(github!), home),
+        baseBranch: p.baseBranch ?? "main",
+        github,
+      };
+    }),
   };
 }
 

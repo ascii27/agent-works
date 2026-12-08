@@ -13,7 +13,7 @@ import { hasDeploySection } from "../src/deploy.ts";
 import { viewTicket } from "../src/view.ts";
 import { parseTranscript, lastAssistantText, type TimelineEvent } from "../src/transcript.ts";
 import { webState, sameOrigin, readSettings, saveSettings, savedMessage } from "../src/web.ts";
-import { readForm } from "../src/settings.ts";
+import { checkRepo, readForm } from "../src/settings.ts";
 import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
 import type { PermissionAnswer, SessionEvent, SessionStatus, Sessions, StartOpts } from "../src/sessions.ts";
 import { gh as realGh, parseSlug, type ChecksResult } from "../src/gh.ts";
@@ -255,6 +255,7 @@ beforeEach(() => {
     host: hostF,
     home: join(root, "home"),
     sleep: async () => {},
+    cloneUrl: () => remote,
     slackPost: async (text, thread) => (slackPosts.push({ text, thread }), `${1000 + slackPosts.length}`),
     slackSocket: (d) => {
       const s = { appToken: d.appToken, started: false, stopped: false };
@@ -1487,16 +1488,18 @@ test("settings: saving edits config.yaml in place, keeps comments, and applies l
     `# my harness\nprojects:\n  Tenant Fit:\n    repo: ${repo}\nmaxConcurrentAgents: 2   # coding at once\nworktreeRoot: ${join(root, "wt")}\n`,
   );
   const s = await readSettings(h, file);
-  assert.deepEqual(s.checks[0], { exists: true, git: true, branch: true, deploy: true });
+  assert.deepEqual(s.checks[0], { folder: repo, exists: true, git: true, branch: true, deploy: true });
   const form = structuredClone(s.form);
   form.maxConcurrentAgents = 5;
   form.pollIntervalSec = 60;
   form.port = 9999;
   form.linearStates.inReview = "Ready for QA";
-  form.projects.push({ name: "Eva", repo: "~/dev/eva", baseBranch: "develop" });
+  form.projects.push({ name: "Eva", github: "", repo: "~/dev/eva", baseBranch: "develop" });
   const r = await saveSettings(h, { settings: form }, file);
   assert.equal(r.ok, true);
   assert.deepEqual(r.restart, ["port"]);
+  // A folder that isn't a clone, with no GitHub repo to clone from: saved, but the message says so.
+  assert.match(r.message, /couldn't be cloned: Eva: .*dev\/eva is not a git repo/);
 
   const text = readFileSync(file, "utf8");
   assert.match(text, /^# my harness/);
@@ -1510,6 +1513,53 @@ test("settings: saving edits config.yaml in place, keeps comments, and applies l
   assert.equal(h.cfg.linearStates.inReview, "Ready for QA");
   assert.equal(h.cfg.projects.length, 2);
   assert.equal(h.cfg.port, 7878);
+});
+
+test("settings: a new project needs only its GitHub repo; saving clones it on the agents' machine", async () => {
+  const file = join(root, "config.yaml");
+  writeFileSync(file, `projects:\n  Tenant Fit:\n    repo: ${repo}\nworktreeRoot: ${join(root, "wt")}\n`);
+  const s = await readSettings(h, file);
+  const form = structuredClone(s.form);
+  const clone = join(root, "clones", "eva");
+
+  // Neither a GitHub repo nor a folder: refused. A bad GitHub repo: refused.
+  await assert.rejects(saveSettings(h, { settings: { ...form, projects: [...form.projects, { name: "Eva", github: "", repo: "", baseBranch: "main" }] } }, file), /GitHub repo \(owner\/name\) for "Eva"/);
+  await assert.rejects(saveSettings(h, { settings: { ...form, projects: [...form.projects, { name: "Eva", github: "not a repo", repo: "", baseBranch: "main" }] } }, file), /should look like owner\/name/);
+
+  // Before saving, the check says the folder isn't there yet.
+  const pre = await checkRepo(h.host, clone, "main", null, "ascii27/eva");
+  assert.deepEqual(pre, { folder: clone, exists: false, git: false, branch: false, deploy: false });
+
+  form.projects.push({ name: "Eva", github: "https://github.com/ascii27/eva.git", repo: clone, baseBranch: "main" });
+  const r = await saveSettings(h, { settings: form }, file);
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual(r.cloneErrors, []);
+  assert.match(readFileSync(file, "utf8"), /Eva:\n    github: ascii27\/eva\n    repo: /);
+  assert.equal(h.cfg.projects[1].github, "ascii27/eva");
+  assert.ok(existsSync(join(clone, ".git")), "cloned on save");
+  assert.deepEqual(await checkRepo(h.host, clone, "main", null, "ascii27/eva"), { folder: clone, exists: true, git: true, branch: true, deploy: true });
+  assert.equal(readForm(file).projects[1].github, "ascii27/eva");
+});
+
+test("a ticket in a project whose repo isn't cloned yet clones it from GitHub at pickup", async () => {
+  const clone = join(root, "later", "tf");
+  cfg.projects[0].repo = clone;
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "working", t.alert ?? "");
+  assert.ok(existsSync(join(clone, ".git")));
+  assert.ok(existsSync(join(t.worktree, "README.md")));
+});
+
+test("pickup fails clearly when the repo folder isn't a clone and there's no GitHub repo to clone", async () => {
+  cfg.projects[0].repo = join(root, "nowhere");
+  cfg.projects[0].github = undefined;
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  const t = h.store.getTicket("TF-1")!;
+  assert.equal(t.state, "failed");
+  assert.match(t.alert!, /nowhere is not a git repo \(set the GitHub repo/);
 });
 
 test("settings: Slack ids go to config.yaml, tokens to .env, and a new app token restarts the listener", async () => {

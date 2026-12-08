@@ -1,12 +1,15 @@
 # Agent Works config — copy to ~/.agent-works/config.yaml
 # LINEAR_API_KEY goes in your environment or ~/.agent-works/.env
 
-# Linear project name → local repo. Tickets moved to Todo in these projects get picked up.
+# Linear project name → GitHub repo. Tickets moved to Todo in these projects get picked up.
+# The harness clones the repo on the agents' machine if it isn't there yet (on saving Settings, or at
+# the first ticket), into `repo:` if given, else ~/.agent-works/repos/<name>.
 projects:
   Tenant Fit:
-    repo: ~/dev/tenant-fit
+    github: ascii27/tenant-fit
   Cherry Chores:
-    repo: ~/dev/cherry-chores
+    github: ascii27/cherry-chores
+    repo: ~/dev/cherry-chores # optional: an existing clone, or where to clone
     baseBranch: main          # optional, default: main
 
 # Everything below is optional (defaults shown).
