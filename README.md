@@ -73,6 +73,8 @@ Cards answer through the session runner: a question gets structured answers (mul
 
 **Access.** The board can send messages and answers into your Claude sessions, so it's locked to this machine and to a random key in `~/.agent-works/web-key`. `harness web` (and `harness start`) print the URL that includes the key. Opening that URL once signs the browser in.
 
+**Username and password.** To open the board on a phone or any other browser, set a login once: Settings → Board login (from a browser signed in with the key link), or `harness password michael` on the machine running the daemon. The sign-in page at the board's address takes it. Only a salted scrypt hash is stored (`web-login.json`); changing the password signs every password-signed-in browser out. Ten wrong passwords in 15 minutes pause sign-ins for a while (the key link still works). Behind exe.dev, the proxy must be public (`ssh exe.dev share set-public <vm>`) for a browser without an exe.dev login to reach the sign-in page.
+
 ## Eva, the manager of the workers
 
 Agents and Eva (hermes, in the `eva` repo) talk over Slack, in both directions
@@ -194,6 +196,7 @@ State is kept in `~/.agent-works/`:
 | `runner/events.jsonl` | the sessions' event log (on the dev VM in exe.dev mode) |
 | `logs/<TICKET>/` | deploy logs |
 | `web-key` | key for the web board (delete it and restart the daemon to sign every browser out) |
+| `web-login.json` | the board's username and password hash (`harness password`; delete it to turn password sign-in off) |
 
 ## Running on exe.dev
 

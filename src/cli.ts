@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { HARNESS_HOME, loadConfig } from "./config.ts";
 import { exec } from "./exec.ts";
 import { webKey, webUrl } from "./web.ts";
+import { DEFAULT_USER, setLogin } from "./login.ts";
 
 const BIN_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
 const HARNESS_BIN = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(BIN_DIR, "harness.mjs"))}`;
@@ -110,6 +111,7 @@ Operator commands:
   harness stop                  stop the daemon
   harness daemon                run the daemon in the foreground
   harness web                   open Agent Works, the web board, in your browser
+  harness password [user]       set the board's username (default ${DEFAULT_USER}) and password, for phones and other browsers
   harness poll                  poll Linear now
 
 Ticket commands (ticket defaults to $HARNESS_TICKET inside agent sessions):
@@ -128,6 +130,48 @@ Ticket commands (ticket defaults to $HARNESS_TICKET inside agent sessions):
   harness restart [ticket]      restart/resume the claude session (or retry a failed start)
   harness abandon [ticket]      stop work, close session, keep branch
 `;
+
+/** Reads a line without echoing it on a terminal; from a pipe, reads the first line. */
+async function readSecret(prompt: string): Promise<string> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) {
+    let data = "";
+    for await (const c of stdin) data += c;
+    return data.split(/\r?\n/)[0];
+  }
+  process.stdout.write(prompt);
+  stdin.setRawMode(true);
+  stdin.resume();
+  stdin.setEncoding("utf8");
+  return new Promise((resolve) => {
+    let s = "";
+    const onData = (chunk: string) => {
+      for (const ch of chunk) {
+        if (ch === "\r" || ch === "\n" || ch === "\u0004") {
+          stdin.setRawMode(false);
+          stdin.pause();
+          stdin.off("data", onData);
+          process.stdout.write("\n");
+          return resolve(s);
+        }
+        if (ch === "\u0003") process.exit(130);
+        s = ch === "\u007f" || ch === "\b" ? s.slice(0, -1) : s + ch;
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
+/** `harness password [user]`: sets the board login; the daemon reads it on the next sign-in, no restart. */
+async function password(user: string) {
+  const pw = await readSecret(`New password for ${user}: `);
+  if (process.stdin.isTTY && (await readSecret("Again: ")) !== pw) {
+    console.error("The passwords don't match. Nothing changed.");
+    process.exit(1);
+  }
+  setLogin(HARNESS_HOME, user, pw);
+  console.log(`Board login saved: sign in as ${user}. Browsers signed in with the old password are signed out.`);
+}
 
 const TICKET_RE = /^[A-Z][A-Z0-9]*-\d+$/;
 
@@ -152,6 +196,8 @@ async function main() {
       spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore" });
       return;
     }
+    case "password":
+      return password(rest[0] ?? DEFAULT_USER);
     case "daemon": {
       const { startDaemon } = await import("./daemon.ts");
       return startDaemon();
