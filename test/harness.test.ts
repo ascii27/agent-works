@@ -1494,17 +1494,19 @@ test("settings: saving edits config.yaml in place, keeps comments, and applies l
   form.pollIntervalSec = 60;
   form.port = 9999;
   form.linearStates.inReview = "Ready for QA";
-  form.projects.push({ name: "Eva", github: "", repo: "~/dev/eva", baseBranch: "develop" });
+  // A folder under the test's temp root, never a home path like ~/dev/eva, which may be a real clone.
+  const notAClone = join(root, "not-a-clone", "eva");
+  form.projects.push({ name: "Eva", github: "", repo: notAClone, baseBranch: "develop" });
   const r = await saveSettings(h, { settings: form }, file);
   assert.equal(r.ok, true);
   assert.deepEqual(r.restart, ["port"]);
   // A folder that isn't a clone, with no GitHub repo to clone from: saved, but the message says so.
-  assert.match(r.message, /couldn't be cloned: Eva: .*dev\/eva is not a git repo/);
+  assert.ok(r.message.includes(`couldn't be cloned: Eva: ${notAClone} is not a git repo`), r.message);
 
   const text = readFileSync(file, "utf8");
   assert.match(text, /^# my harness/);
   assert.match(text, /maxConcurrentAgents: 5 # coding at once/);
-  assert.match(text, /Eva:\n    repo: ~\/dev\/eva\n    baseBranch: develop/);
+  assert.ok(text.includes(`Eva:\n    repo: ${notAClone}\n    baseBranch: develop`), text);
   assert.equal(readForm(file).linearStates.inReview, "Ready for QA");
 
   // Live: limits, states and projects change now; the port waits for a restart.
