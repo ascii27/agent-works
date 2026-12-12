@@ -37,7 +37,7 @@ Dev gets a deploy key for the project VMs, scoped **by VM name** (`--vm`), never
 
 ```bash
 ssh aw-dev.exe.xyz 'ssh-keygen -t ed25519 -N "" -C aw-dev-deploy -f ~/.ssh/deploy && cat ~/.ssh/deploy.pub'
-ssh exe.dev ssh-key add --vm=tenant-fit --vm=cadence-fitness --vm=trove-app --vm=spruce-cedar --vm=eva-board '<paste that public key>'
+ssh exe.dev ssh-key add --vm=tenant-fit --vm=cadence-fitness --vm=trove-app --vm=spruce-cedar --vm=eva-board --vm=rumi-app '<paste that public key>'
 # NOT orbit-python (Eva/hermes): no agent ever reaches it.
 ssh aw-dev.exe.xyz 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -q "^Host \*.exe.xyz$" ~/.ssh/config 2>/dev/null || cat >> ~/.ssh/config; } && chmod 600 ~/.ssh/config' <<'CFG'
 Host *.exe.xyz
@@ -58,7 +58,7 @@ O='-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
 # positive: control -> dev with the aw-dev key
 ssh aw-control.exe.xyz "ssh $O -i ~/.ssh/aw-dev exedev@aw-dev.exe.xyz true"
 # positive: dev -> each deploy VM with the deploy key
-for vm in tenant-fit cadence-fitness trove-app spruce-cedar eva-board; do ssh aw-dev.exe.xyz "ssh -n $O -i ~/.ssh/deploy $vm.exe.xyz true" && echo "$vm ok"; done
+for vm in tenant-fit cadence-fitness trove-app spruce-cedar eva-board rumi-app; do ssh aw-dev.exe.xyz "ssh -n $O -i ~/.ssh/deploy $vm.exe.xyz true" && echo "$vm ok"; done
 
 # negative (each must print PASS): run on <from>, with <key>, against <target> [<lobby command>]
 neg() { ssh "$1" bash -s <<CHK
