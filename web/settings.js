@@ -18,7 +18,7 @@ const STATES = [
 
 // Same order as PROJECT_COLORS in src/view.ts, so a project keeps its hard-hat colour here.
 const COLORS = ["#4fb3ff", "#c78bff", "#ffc21a", "#5fe0c0", "#ff8fa3", "#b6e35a", "#ff9f5a", "#9fb4ff"];
-const S = { data: null, form: null, saved: "", linear: null, keyOpen: false, botOpen: false, appOpen: false, slackResult: null, testing: false, saving: false, toast: () => {}, onOpen: () => {} };
+const S = { data: null, form: null, saved: "", linear: null, keyOpen: false, botOpen: false, appOpen: false, slackResult: null, testing: false, saving: false, login: null, loginMsg: null, toast: () => {}, onOpen: () => {} };
 
 const SECRET_INPUTS = ["#set-key", "#set-bot", "#set-app"];
 const typed = (sel) => ($(sel)?.value ?? "").trim();
@@ -64,6 +64,8 @@ async function load() {
     $("#set-body").innerHTML = `<p class="note bad">Couldn't read the settings: ${esc(e.message)}</p>`;
     return;
   }
+  S.login = await api("/api/login").catch(() => null);
+  S.loginMsg = null;
   S.form = structuredClone(S.data.form);
   S.saved = JSON.stringify(S.form);
   S.keyOpen = !S.data.linearKey;
@@ -164,6 +166,65 @@ function slackSection(f, d) {
     </section>`;
 }
 
+function loginSection() {
+  const l = S.login;
+  if (!l?.ok) return "";
+  const needCurrent = l.user && l.via === "password";
+  const m = S.loginMsg;
+  return `<section class="set-sec" id="login-sec">
+      <h3>Board login</h3>
+      <p class="intro">Sign in to this board from your phone or any browser with a username and password. ${
+        l.user ? `It's set for <b>${esc(l.user)}</b>. Changing the password signs other browsers out.` : "No password is set yet."
+      }</p>
+      <div class="grid2">
+        <label class="field"><span class="lbl">Username</span>
+          <input id="login-user" value="${esc(l.user ?? l.defaultUser)}" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+        ${needCurrent ? `<label class="field"><span class="lbl">Current password</span><input id="login-current" type="password" autocomplete="current-password"></label>` : ""}
+        <label class="field"><span class="lbl">New password</span>
+          <input id="login-new" type="password" autocomplete="new-password"><span class="help">At least 8 characters.</span></label>
+      </div>
+      <div class="keyline">
+        <button type="button" class="btn small" id="login-save">${l.user ? "Change password" : "Set password"}</button>
+        <button type="button" class="btn small" id="sign-out">Sign out of this browser</button>
+      </div>
+      <div class="checks" id="login-result">${m ? `<span class="${m.ok ? "ok" : "bad"}">${esc(m.message)}</span>` : ""}</div>
+    </section>`;
+}
+
+async function saveLogin() {
+  let r;
+  try {
+    r = await api("/api/login", { user: typed("#login-user"), current: $("#login-current")?.value ?? "", password: $("#login-new")?.value ?? "" });
+  } catch (e) {
+    r = { ok: false, message: `Couldn't reach the harness: ${e.message}` };
+  }
+  S.loginMsg = { ok: !!r.ok, message: r.message || (r.ok ? "Saved." : "Couldn't save the login.") };
+  if (r.ok) S.login = { ...S.login, user: r.user };
+  const sec = $("#login-sec");
+  if (sec) {
+    sec.outerHTML = loginSection();
+    wireLogin();
+  }
+}
+
+function wireLogin() {
+  const save = $("#login-save");
+  if (!save) return;
+  save.onclick = () => void saveLogin();
+  // Enter in these fields changes the login, not the settings form.
+  for (const el of document.querySelectorAll("#login-sec input"))
+    el.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void saveLogin();
+      }
+    };
+  $("#sign-out").onclick = async () => {
+    await fetch("/logout", { method: "POST" }).catch(() => {});
+    location.href = "/";
+  };
+}
+
 function num2(key, label, unit, help, value, max = 3600) {
   return `<label class="field">
     <span class="lbl">${label}</span>
@@ -262,6 +323,8 @@ function render() {
 
     ${slackSection(f, d)}
 
+    ${loginSection()}
+
     <section class="set-sec">
       <h3>Timing</h3>
       <div class="grid2">
@@ -348,6 +411,7 @@ function wire() {
     render();
     $(`.proj[data-i="${S.form.projects.length - 1}"] input`).focus();
   };
+  wireLogin();
   $("#slack-test").onclick = () => void testSlack(false);
   $("#slack-post").onclick = () => void testSlack(true);
   for (const [btn, flag, input] of [["#replace-bot", "botOpen", "#set-bot"], ["#replace-app", "appOpen", "#set-app"]]) {

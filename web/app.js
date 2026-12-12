@@ -694,7 +694,7 @@ async function refresh() {
   try {
     const res = await fetch("/api/state");
     if (res.status === 401) {
-      document.body.innerHTML = `<p style="padding:40px">Signed out. Run <code>harness web</code> to open the board again.</p>`;
+      location.href = "/"; // the sign-in page
       return false;
     }
     S.data = await res.json();

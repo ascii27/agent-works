@@ -260,3 +260,8 @@ code { font: .9em var(--mono); color: var(--safety); }
   .tray { order: -1; max-height: 70vh; }
   .lane { min-height: 280px; }
 }
+/* Phones (ASC-165): one lane per row. */
+@media (max-width: 560px) {
+  .lanes { grid-template-columns: minmax(0, 1fr); }
+  .lane { min-height: 200px; }
+}

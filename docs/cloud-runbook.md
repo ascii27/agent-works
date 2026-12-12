@@ -172,6 +172,8 @@ claude:
 
 Then `ssh aw-control.exe.xyz 'systemctl --user restart agent-works'` (or `start`).
 
+Board login (ASC-165), for a phone or any browser: `ssh -t aw-control.exe.xyz 'cd ~/agent-works && node bin/harness.mjs password michael'` (or Settings → Board login). To reach the sign-in page without an exe.dev login, make the proxy public: `ssh exe.dev share set-public aw-control` (back with `share set-private`). The board's own login still guards every page and API call.
+
 Check: `ssh aw-control.exe.xyz 'systemctl --user is-active agent-works; journalctl --user -u agent-works -n 30 --no-pager'` shows active and a connected tunnel; the board loads at `https://aw-control.exe.xyz`; a Todo ticket gets an agent on dev.
 
 ## 7. Changes in other repos (separate PRs there)

@@ -8,6 +8,7 @@ import { readTimeline, lastAssistantText, timelineSig } from "./transcript.ts";
 import { PROJECT_COLORS, viewTicket } from "./view.ts";
 import { runCommand } from "./daemon.ts";
 import { configPath, loadConfig } from "./config.ts";
+import { DEFAULT_USER, LoginThrottle, loginProblem, passwordMatches, readLogin, sessionToken, setLogin, tokenMatches } from "./login.ts";
 import {
   checkRepo,
   maskKey,
@@ -75,6 +76,95 @@ function cookieKey(req: IncomingMessage): string | undefined {
   const m = String(req.headers.cookie ?? "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]+)`));
   return m?.[1];
 }
+
+/** The password sign-in's cookie (ASC-165). Lax, so a board link opened from Slack or Mail arrives signed in. */
+const SESSION = "aw_session";
+const SESSION_DAYS = 30;
+
+function sessionCookie(req: IncomingMessage): string | undefined {
+  const m = String(req.headers.cookie ?? "").match(new RegExp(`(?:^|;\\s*)${SESSION}=([A-Za-z0-9_-]+\\.[a-f0-9]+)`));
+  return m?.[1];
+}
+
+function overHttps(req: IncomingMessage, publicHost: string | null): boolean {
+  return req.headers["x-forwarded-proto"] === "https" || (!!publicHost && req.headers.host === publicHost);
+}
+
+function setSession(req: IncomingMessage, publicHost: string | null, token: string): string {
+  return `${SESSION}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_DAYS * 86400}${overHttps(req, publicHost) ? "; Secure" : ""}`;
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (c) => {
+      data += c;
+      if (data.length > 100_000) req.destroy();
+    });
+    req.on("end", () => resolve(data));
+    req.on("error", reject);
+  });
+}
+
+/** A sign-in form post (urlencoded, or JSON from a script). */
+async function readCredentials(req: IncomingMessage): Promise<{ user: string; password: string }> {
+  const raw = await readBody(req);
+  if (String(req.headers["content-type"] ?? "").includes("application/json")) {
+    const b = JSON.parse(raw || "{}");
+    return { user: String(b?.user ?? ""), password: String(b?.password ?? "") };
+  }
+  const f = new URLSearchParams(raw);
+  return { user: f.get("user") ?? "", password: f.get("password") ?? "" };
+}
+
+const escHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+/** The sign-in page: plain HTML with its own styles, since nothing under /web/ is served before signing in. */
+export function loginPage(opts: { error?: string; user?: string; configured: boolean }): string {
+  const err = opts.error ? `<p class="err" role="alert">${escHtml(opts.error)}</p>` : "";
+  const form = opts.configured
+    ? `<form method="post" action="/login">
+    <label>Username<input name="user" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${escHtml(opts.user ?? "")}"></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Sign in</button>
+  </form>`
+    : `<p>No password is set yet. Open the board once with the link from <code>harness web</code> and set one in Settings → Board login,
+    or run <code>harness password ${DEFAULT_USER}</code> on the machine running Agent Works.</p>`;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>Sign in · Agent Works</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Big+Shoulders:wght@800&display=swap">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; font: 16px/1.5 Inter, system-ui, sans-serif;
+    color: #eef1f3; background: radial-gradient(700px 300px at 20% 0%, rgba(255,194,26,.07), transparent 70%), #16191d; }
+  main { width: min(380px, 100%); background: #22272d; border: 1px solid #434c56; border-radius: 6px; overflow: hidden; }
+  .stripe { height: 8px; background: repeating-linear-gradient(-45deg, #ffc21a 0 14px, #111 14px 28px); }
+  .in { padding: 24px; }
+  h1 { margin: 0 0 18px; font: 800 30px/1 "Big Shoulders", Inter, system-ui, sans-serif; letter-spacing: .01em; }
+  h1 span { color: #ffc21a; }
+  label { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; font-weight: 600; font-size: 14px; }
+  input { font: inherit; font-size: 16px; color: inherit; background: #16191d; border: 1px solid #434c56; border-radius: 4px; padding: 10px 12px; }
+  input:focus { outline: 3px solid #ffc21a; outline-offset: 1px; }
+  button { width: 100%; font: inherit; font-weight: 700; padding: 11px; border-radius: 4px; border: 1px solid #39d98a; background: #39d98a; color: #062a17; cursor: pointer; }
+  .err { color: #ffb3ad; margin: 0 0 14px; }
+  code { font: .9em ui-monospace, Menlo, monospace; color: #ffc21a; }
+  p { color: #a3adb7; margin: 0; }
+</style></head>
+<body><main><div class="stripe"></div><div class="in">
+  <h1>Agent <span>Works</span></h1>
+  ${err}${form}
+</div></main></body></html>`;
+}
+
+function sendHtml(res: ServerResponse, code: number, html: string) {
+  res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+  res.end(html);
+}
+
+const loginThrottle = new LoginThrottle();
+
+export type WebOpts = { home?: string; throttle?: LoginThrottle };
 
 function json(res: ServerResponse, code: number, body: unknown) {
   res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
@@ -264,11 +354,14 @@ export function savedMessage(restart: string[]): string {
  * Handles "/", static assets and /api/*. Returns false for paths it doesn't own.
  * The daemon has already checked sameOrigin().
  */
-export async function handleWeb(h: Harness, key: string, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+export async function handleWeb(h: Harness, key: string, req: IncomingMessage, res: ServerResponse, opts: WebOpts = {}): Promise<boolean> {
+  const home = opts.home ?? h.home;
+  const throttle = opts.throttle ?? loginThrottle;
+  const publicHost = h.cfg.publicHost;
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
   const isApi = path.startsWith("/api/");
-  const isPage = path === "/" || path.startsWith("/web/");
+  const isPage = path === "/" || path.startsWith("/web/") || path === "/login" || path === "/logout";
   if (!isApi && !isPage) return false;
 
   // Opening the URL with ?key= logs the browser in (cookie), then drops the key from the address bar.
@@ -281,14 +374,70 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     res.end();
     return true;
   }
-  const authed = keyMatches(cookieKey(req), key) || keyMatches(String(req.headers["x-harness-key"] ?? ""), key);
-  if (!authed) {
-    if (isApi) json(res, 401, { ok: false, message: "Open the harness with `harness web` to sign in." });
-    else {
-      res.writeHead(401, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><meta charset="utf-8"><title>Agent Works</title><body style="font:16px system-ui;background:#16191d;color:#eef1f3;padding:40px">
-        <h1>Agent Works</h1><p>Open this page with <code>harness web</code>. It includes the key that lets this browser talk to your agents.</p>`);
+  const login = readLogin(home);
+
+  // Username and password (ASC-165). sameOrigin() has already turned away cross-site posts.
+  if (path === "/login" && req.method === "POST") {
+    if (throttle.blocked()) {
+      sendHtml(res, 429, loginPage({ configured: !!login, error: "Too many wrong passwords. Try again in a few minutes." }));
+      return true;
     }
+    const { user, password } = await readCredentials(req).catch(() => ({ user: "", password: "" }));
+    if (!login || !passwordMatches(login, user, password)) {
+      throttle.fail();
+      sendHtml(res, 401, loginPage({ configured: !!login, user, error: "That username and password don't match." }));
+      return true;
+    }
+    res.writeHead(303, { location: "/", "set-cookie": setSession(req, publicHost, sessionToken(key, login)), "cache-control": "no-store" });
+    res.end();
+    return true;
+  }
+  if (path === "/logout" && req.method === "POST") {
+    res.writeHead(303, {
+      location: "/",
+      "set-cookie": [`${SESSION}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`, `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`],
+    });
+    res.end();
+    return true;
+  }
+  if (path === "/login" || path === "/logout") {
+    res.writeHead(303, { location: "/" });
+    res.end();
+    return true;
+  }
+
+  const viaKey = keyMatches(cookieKey(req), key) || keyMatches(String(req.headers["x-harness-key"] ?? ""), key);
+  const viaPassword = !viaKey && tokenMatches(sessionCookie(req), key, login);
+  if (!viaKey && !viaPassword) {
+    if (isApi) json(res, 401, { ok: false, message: "Sign in to Agent Works again." });
+    else if (path === "/") sendHtml(res, 200, loginPage({ configured: !!login }));
+    else json(res, 401, { ok: false, message: "Sign in first." });
+    return true;
+  }
+
+  // Board login settings: who is signed in, and changing the username or password.
+  if (path === "/api/login" && req.method === "GET") {
+    return json(res, 200, { ok: true, user: login?.user ?? null, defaultUser: DEFAULT_USER, via: viaKey ? "key" : "password" }), true;
+  }
+  if (path === "/api/login" && req.method === "POST") {
+    const b = await readJson(req).catch(() => ({}));
+    const user = String(b?.user ?? "").trim();
+    const password = String(b?.password ?? "");
+    // The web key is the machine owner's own link, so it can reset a forgotten password; a password session can't.
+    if (login && !viaKey && throttle.blocked()) return json(res, 200, { ok: false, message: "Too many wrong passwords. Try again in a few minutes." }), true;
+    if (login && !viaKey && !passwordMatches(login, login.user, String(b?.current ?? ""))) {
+      throttle.fail();
+      return json(res, 200, { ok: false, message: "Your current password isn't right." }), true;
+    }
+    const problem = loginProblem(user, password);
+    if (problem) return json(res, 200, { ok: false, message: problem }), true;
+    const next = setLogin(home, user, password);
+    h.store.log(null, "web-login", `board login set for ${user}`);
+    // Other browsers signed in with the old password are signed out; this one stays in.
+    const headers: Record<string, string> = { "content-type": "application/json", "cache-control": "no-store" };
+    if (viaPassword) headers["set-cookie"] = setSession(req, publicHost, sessionToken(key, next));
+    res.writeHead(200, headers);
+    res.end(JSON.stringify({ ok: true, user, message: `Saved. Sign in as ${user} with the new password from any browser.` }));
     return true;
   }
 
