@@ -97,6 +97,21 @@ function num(key, label, unit, help, min, max) {
   </label>`;
 }
 
+/** Can the agents reach the project's deploy VM; with a dev VM and its key made, the line Michael runs on the Mac. */
+function vmLine(c, i) {
+  const p = S.form.projects[i];
+  const vm = (p.deployVm || "").trim();
+  if (!vm || !c) return "";
+  const saved = JSON.parse(S.saved).projects.some((q) => q.name === p.name && q.deployVm === p.deployVm);
+  if (c.state === "ok") return `<span class="ok">${esc(c.detail)}</span>`;
+  if (c.state === "missing-key")
+    return `<span class="warnx">${saved ? esc(c.detail) : `Saving makes a key for ${esc(vm)} on the agents' machine, then shows the command that lets it in`}</span>`;
+  const cmd = c.command
+    ? `<span class="vm-cmd"><code>${esc(c.command)}</code><button type="button" class="btn small" data-copy="${esc(c.command)}">Copy</button></span>`
+    : "";
+  return `<span class="${c.state === "not-added" ? "warnx" : "bad"}">${esc(c.detail)}</span>${cmd}`;
+}
+
 function checkLine(c, i) {
   if (!c) return "";
   const p = S.form.projects[i];
@@ -270,8 +285,11 @@ function projectRow(p, i) {
       <button type="button" class="rm" data-rm="${i}" ${busy ? "disabled" : ""} title="${busy ? "An agent is still working in this project" : "Remove project"}" aria-label="Remove ${esc(p.name || "project")}">✕</button>
       <label class="field folder"><span class="lbl">Clone folder <span class="optional">(optional)</span></span>
         <input data-p="repo" value="${esc(p.repo)}" placeholder="${esc(defaultFolder(p))}" spellcheck="false"></label>
+      <label class="field deployvm"><span class="lbl">Deploy VM <span class="optional">(optional)</span></span>
+        <input data-p="deployVm" value="${esc(p.deployVm || "")}" placeholder="exe.dev VM it deploys to, e.g. my-app" spellcheck="false" autocapitalize="off"></label>
     </div>
     <div class="checks" data-check="${i}">${checkLine(S.data.checks[i], i)}</div>
+    <div class="checks" data-vmcheck="${i}">${vmLine(S.data.vmChecks[i], i)}</div>
   </div>`;
 }
 
@@ -285,7 +303,7 @@ function render() {
   $("#set-body").innerHTML = `
     <section class="set-sec">
       <h3>Projects</h3>
-      <p class="intro">The harness picks up Todo tickets from these Linear projects and works on them in a clone of the GitHub repo you choose, on the agents' machine. Saving clones any repo that isn't there yet.</p>
+      <p class="intro">The harness picks up Todo tickets from these Linear projects and works on them in a clone of the GitHub repo you choose, on the agents' machine. Saving clones any repo that isn't there yet. If the repo deploys to an exe.dev VM, name it: saving gives the agents a key for that VM alone, and you let the key in with the command shown.</p>
       <div id="projs">${f.projects.map(projectRow).join("")}</div>
       <button type="button" class="btn small" id="add-proj">Add project</button>
     </section>
@@ -356,6 +374,24 @@ function updateFoot() {
 
 // ------------------------------------------------------------------ editing
 
+const vmTimers = new Map();
+function recheckVm(i) {
+  clearTimeout(vmTimers.get(i));
+  const el = () => $(`[data-vmcheck="${i}"]`);
+  vmTimers.set(
+    i,
+    setTimeout(async () => {
+      const p = S.form.projects[i];
+      if (!p) return;
+      const vm = (p.deployVm || "").trim();
+      const c = vm ? await api("/api/settings/deployvm", { deployVm: vm }).catch(() => null) : null;
+      if (S.form.projects[i] !== p || (p.deployVm || "").trim() !== vm) return;
+      S.data.vmChecks[i] = c;
+      if (el()) el().innerHTML = vmLine(c, i);
+    }, 600),
+  );
+}
+
 const checkTimers = new Map();
 function recheck(i) {
   clearTimeout(checkTimers.get(i));
@@ -392,22 +428,33 @@ function wire() {
         const folder = $(`.proj[data-i="${i}"] [data-p="repo"]`);
         if (folder) folder.placeholder = defaultFolder(S.form.projects[i]);
       }
-      if (el.dataset.p !== "name") recheck(i);
+      if (el.dataset.p === "deployVm") recheckVm(i);
+      else if (el.dataset.p !== "name") recheck(i);
     }
     updateFoot();
   };
   body.onchange = body.oninput; // selects
   body.onclick = (e) => {
+    const copy = e.target.closest("[data-copy]");
+    if (copy) {
+      navigator.clipboard?.writeText(copy.dataset.copy).then(
+        () => S.toast("Copied. Run it in a terminal on your Mac."),
+        () => S.toast("Couldn't copy: select the command and copy it.", true),
+      );
+      return;
+    }
     const rm = e.target.closest("[data-rm]");
     if (rm) {
       S.form.projects.splice(Number(rm.dataset.rm), 1);
       S.data.checks.splice(Number(rm.dataset.rm), 1);
+      S.data.vmChecks.splice(Number(rm.dataset.rm), 1);
       render();
     }
   };
   $("#add-proj").onclick = () => {
-    S.form.projects.push({ name: "", github: "", repo: "", baseBranch: "main" });
+    S.form.projects.push({ name: "", github: "", repo: "", baseBranch: "main", deployVm: "" });
     S.data.checks.push(null);
+    S.data.vmChecks.push(null);
     render();
     $(`.proj[data-i="${S.form.projects.length - 1}"] input`).focus();
   };

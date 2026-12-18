@@ -22,6 +22,7 @@ import {
   SECRETS,
   writeSecret,
 } from "./settings.ts";
+import { checkDeployVm, deployVmName, ensureDeployKey, forbiddenVms, type DeployVmCheck } from "./deployvm.ts";
 import { checkSlack } from "./slack.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -264,6 +265,12 @@ async function act(h: Harness, body: any) {
 const repoCheck = (h: Harness, repo: string, baseBranch: string, github = "") =>
   checkRepo(h.host, repo, baseBranch, h.cfg.dev?.userHome ?? null, github).catch(() => ({ folder: repo, exists: false, git: false, branch: false, deploy: false }));
 
+/** Can the agents reach a project's deploy VM? Null when it has none. Never makes a key. */
+const deployVmCheck = (h: Harness, vm: string): Promise<DeployVmCheck | null> =>
+  vm
+    ? checkDeployVm(h.host, vm, !!h.cfg.dev).catch((e) => ({ vm, ok: false, state: "error" as const, detail: `Couldn't check ${vm}: ${(e as Error).message}` }))
+    : Promise.resolve(null);
+
 export async function readSettings(h: Harness, file = configPath()) {
   const form = readForm(file);
   const onFile = await loadConfig().catch(() => null);
@@ -280,6 +287,7 @@ export async function readSettings(h: Harness, file = configPath()) {
     restartNeeded: onFile ? RESTART_FIELDS.filter((k) => onFile[k] !== h.cfg[k]) : [],
     running: Object.fromEntries(RESTART_FIELDS.map((k) => [k, k === "worktreeRoot" ? tildify(h.cfg[k]) : h.cfg[k]])),
     checks: await Promise.all(form.projects.map((p) => repoCheck(h, p.repo, p.baseBranch, p.github))),
+    vmChecks: await Promise.all(form.projects.map((p) => deployVmCheck(h, p.deployVm))),
     busyProjects: [...new Set(active.map((t) => t.project))],
   };
 }
@@ -293,6 +301,10 @@ export async function saveSettings(h: Harness, body: any, file = configPath()) {
     const ids = stranded.map((t) => t.identifier).join(", ");
     const projects = [...new Set(stranded.map((t) => t.project))].join(", ");
     throw new Error(`${ids} ${stranded.length === 1 ? "is" : "are"} still in progress in ${projects}. Ship or abandon ${stranded.length === 1 ? "it" : "them"} before removing the project.`);
+  }
+  const forbidden = forbiddenVms(h.cfg.dev, h.cfg.publicHost);
+  for (const p of form.projects) {
+    if (forbidden.includes(p.deployVm)) throw new Error(`${p.deployVm} runs Agent Works itself; agents must never get a key to it.`);
   }
   const typed = (k: string) => (typeof body?.[k] === "string" ? body[k].trim() : "");
   const apiKey = typed("linearKey");
@@ -329,10 +341,20 @@ export async function saveSettings(h: Harness, body: any, file = configPath()) {
       await h.ensureRepo(p).catch((e) => cloneErrors.push(`${p.linearProject}: ${(e as Error).message}`));
     }
   }
+  // With a dev VM, each deploy VM gets its own key there; Michael lets it in from the Mac (the board shows the command).
+  const keyErrors: string[] = [];
+  if (h.cfg.dev) {
+    for (const vm of new Set(form.projects.map((p) => p.deployVm).filter(Boolean))) {
+      await ensureDeployKey(h.host, vm).catch((e) => keyErrors.push((e as Error).message));
+    }
+  }
   // A new project or key: look for its tickets now instead of at the next poll.
   if (apiKey || config.projects.some((p) => !before.has(p.linearProject))) void h.pollOnce().catch(() => {});
-  const message = savedMessage(restart) + (cloneErrors.length ? ` But a repo couldn't be cloned: ${cloneErrors.join("; ")}` : "");
-  return { ok: true, message, restart, cloneErrors };
+  const message =
+    savedMessage(restart) +
+    (cloneErrors.length ? ` But a repo couldn't be cloned: ${cloneErrors.join("; ")}` : "") +
+    (keyErrors.length ? ` But a deploy VM key couldn't be made: ${keyErrors.join("; ")}` : "");
+  return { ok: true, message, restart, cloneErrors, keyErrors };
 }
 
 const FIELD_NAMES: Record<string, string> = {
@@ -460,6 +482,11 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
     }
     if (req.method === "GET" && path === "/api/settings") return json(res, 200, await readSettings(h)), true;
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;
+    if (req.method === "POST" && path === "/api/settings/deployvm") {
+      const vm = deployVmName(String((await readJson(req))?.deployVm ?? ""));
+      if (vm === null) return json(res, 200, { vm: "", ok: false, state: "error", detail: "That isn't an exe.dev VM name (like my-app)." }), true;
+      return json(res, 200, await deployVmCheck(h, vm)), true;
+    }
     if (req.method === "POST" && path === "/api/settings/check") {
       const b = await readJson(req);
       return json(res, 200, await repoCheck(h, String(b?.repo ?? ""), String(b?.baseBranch ?? "main"), String(b?.github ?? ""))), true;

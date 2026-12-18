@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { deployVmName } from "./deployvm.ts";
 
 /** Data folder. ~/.agent-works, or the pre-rename ~/.local-harness if that's the only one that exists. */
 export const HARNESS_HOME =
@@ -17,6 +18,8 @@ export interface ProjectConfig {
   baseBranch: string;
   /** "owner/name" on GitHub; overrides detecting it from the repo's origin. */
   github?: string;
+  /** exe.dev VM the repo's CLAUDE.md deploys to; with a dev VM, agents reach it with its own key (src/deployvm.ts). */
+  deployVm?: string;
 }
 
 export interface LinearStateNames {
@@ -69,7 +72,7 @@ type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]>
 export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "publicHost">> & {
   dev?: { ssh?: string; userHome?: string; node?: string; runnerPort?: number } | null;
   publicHost?: string | null;
-  projects: Record<string, { repo?: string; baseBranch?: string; github?: string }>;
+  projects: Record<string, { repo?: string; baseBranch?: string; github?: string; deployVm?: string }>;
 };
 
 /** "owner/name" from "owner/name", a GitHub URL or a git remote; null if it isn't one. */
@@ -103,6 +106,7 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
   for (const [name, p] of entries) {
     if (!p?.repo && !p?.github) throw new Error(`harness config: project "${name}" needs a \`github:\` repo (owner/name) or a \`repo:\` path`);
     if (p.github && !githubSlug(p.github)) throw new Error(`harness config: project "${name}": github should look like owner/name`);
+    if (p.deployVm && !deployVmName(String(p.deployVm))) throw new Error(`harness config: project "${name}": deployVm should be an exe.dev VM name like my-app`);
   }
   let dev: HarnessConfig["dev"] = null;
   if (user.dev) {
@@ -151,11 +155,13 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     },
     projects: entries.map(([linearProject, p]) => {
       const github = p.github ? githubSlug(p.github)! : undefined;
+      const deployVm = p.deployVm ? deployVmName(String(p.deployVm))! : undefined;
       return {
         linearProject,
         repo: expandPath(p.repo || defaultRepoPath(github!), home),
         baseBranch: p.baseBranch ?? "main",
         github,
+        ...(deployVm ? { deployVm } : {}),
       };
     }),
   };
