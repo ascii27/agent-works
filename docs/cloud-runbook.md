@@ -47,7 +47,9 @@ Host *.exe.xyz
 CFG
 ```
 
-Why `--vm` and not `--tag`: a tag-scoped SSH key can also run exe.dev account commands through `ssh exe.dev` for its tagged VMs. Probed with nonexistent targets, it passed the permission check for `rm`, `pause`, `share set-public`, `new` and `ssh-key add/remove`; only `tag`, `billing` and `integrations` were refused. A `--vm` key gets no account commands at all ("SSH key permissions restricted to VM"). The cost: a new deploy VM means removing the key (`ssh exe.dev ssh-key remove aw-dev-deploy`) and adding it again with the longer `--vm` list.
+**Adding a deploy VM later:** don't touch `aw-dev-deploy`. Give the project a **Deploy VM** in the board's Settings (`projects.*.deployVm`) and save. Saving makes a key on dev for that VM alone (`~/.ssh/deploy-<vm>`, put ahead of the shared key by `Include config.d/aw-deploy-*.conf` at the top of `~/.ssh/config`). Then the board shows the line to run **on the Mac**: `ssh exe.dev ssh-key add --vm=<vm> '<that public key>'`. The board marks the VM reachable once it's in. Control never runs that command: anything that can add exe.dev keys can add an unscoped one and take over the account. Run the negative checks below with `-i ~/.ssh/deploy-<vm>` for the new key. VMs added this way: sarina-app.
+
+Why `--vm` and not `--tag`: a tag-scoped SSH key can also run exe.dev account commands through `ssh exe.dev` for its tagged VMs. Probed with nonexistent targets, it passed the permission check for `rm`, `pause`, `share set-public`, `new` and `ssh-key add/remove`; only `tag`, `billing` and `integrations` were refused. A `--vm` key gets no account commands at all ("SSH key permissions restricted to VM"). The cost: the shared key's `--vm` list can't grow in place, which is why later VMs get keys of their own (above).
 
 The config only selects the key. What it can reach is enforced by exe.dev, so check both ways.
 
@@ -58,7 +60,7 @@ O='-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
 # positive: control -> dev with the aw-dev key
 ssh aw-control.exe.xyz "ssh $O -i ~/.ssh/aw-dev exedev@aw-dev.exe.xyz true"
 # positive: dev -> each deploy VM with the deploy key
-for vm in tenant-fit cadence-fitness trove-app spruce-cedar eva-board rumi-app; do ssh aw-dev.exe.xyz "ssh -n $O -i ~/.ssh/deploy $vm.exe.xyz true" && echo "$vm ok"; done
+for vm in tenant-fit cadence-fitness trove-app spruce-cedar eva-board rumi-app sarina-app; do ssh aw-dev.exe.xyz "ssh -n $O -i ~/.ssh/deploy $vm.exe.xyz true" && echo "$vm ok"; done
 
 # negative (each must print PASS): run on <from>, with <key>, against <target> [<lobby command>]
 neg() { ssh "$1" bash -s <<CHK

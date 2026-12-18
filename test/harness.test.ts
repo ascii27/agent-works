@@ -1496,7 +1496,7 @@ test("settings: saving edits config.yaml in place, keeps comments, and applies l
   form.linearStates.inReview = "Ready for QA";
   // A folder under the test's temp root, never a home path like ~/dev/eva, which may be a real clone.
   const notAClone = join(root, "not-a-clone", "eva");
-  form.projects.push({ name: "Eva", github: "", repo: notAClone, baseBranch: "develop" });
+  form.projects.push({ name: "Eva", github: "", repo: notAClone, baseBranch: "develop", deployVm: "" });
   const r = await saveSettings(h, { settings: form }, file);
   assert.equal(r.ok, true);
   assert.deepEqual(r.restart, ["port"]);
@@ -1532,7 +1532,7 @@ test("settings: a new project needs only its GitHub repo; saving clones it on th
   const pre = await checkRepo(h.host, clone, "main", null, "ascii27/eva");
   assert.deepEqual(pre, { folder: clone, exists: false, git: false, branch: false, deploy: false });
 
-  form.projects.push({ name: "Eva", github: "https://github.com/ascii27/eva.git", repo: clone, baseBranch: "main" });
+  form.projects.push({ name: "Eva", github: "https://github.com/ascii27/eva.git", repo: clone, baseBranch: "main", deployVm: "" });
   const r = await saveSettings(h, { settings: form }, file);
   assert.equal(r.ok, true, r.message);
   assert.deepEqual(r.cloneErrors, []);

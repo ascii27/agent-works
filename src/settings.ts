@@ -5,13 +5,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml, parseDocument, isMap } from "yaml";
 import { CLAUDE_MD_PATHS, hasDeploySection, readClaudeMds } from "./deploy.ts";
+import { deployVmName } from "./deployvm.ts";
 import type { Host } from "./host.ts";
 import { defaultRepoPath, expandPath, githubSlug, normalizeConfig, HARNESS_HOME, type HarnessConfig, type LinearStateNames, type SlackConfig, type UserConfig } from "./config.ts";
 
 /** What the settings form edits. Paths are kept as the user wrote them (e.g. with ~). */
 export interface SettingsForm {
-  /** `github` is "owner/name"; `repo` is the clone's folder on the agents' machine, "" = the default for github. */
-  projects: { name: string; github: string; repo: string; baseBranch: string }[];
+  /**
+   * `github` is "owner/name"; `repo` is the clone's folder on the agents' machine, "" = the default for github;
+   * `deployVm` is the exe.dev VM its deploys go to, "" = none.
+   */
+  projects: { name: string; github: string; repo: string; baseBranch: string; deployVm: string }[];
   pollIntervalSec: number;
   maxConcurrentAgents: number;
   maxLiveSessions: number;
@@ -52,7 +56,7 @@ export function readForm(file: string): SettingsForm {
   const user = (parseYaml(readFileSync(file, "utf8")) ?? {}) as UserConfig;
   const c = normalizeConfig(user);
   return {
-    projects: Object.entries(user.projects).map(([name, p]) => ({ name, github: p.github ?? "", repo: p.repo ?? "", baseBranch: p.baseBranch ?? "main" })),
+    projects: Object.entries(user.projects).map(([name, p]) => ({ name, github: p.github ?? "", repo: p.repo ?? "", baseBranch: p.baseBranch ?? "main", deployVm: p.deployVm ?? "" })),
     pollIntervalSec: c.pollIntervalSec,
     maxConcurrentAgents: c.maxConcurrentAgents,
     maxLiveSessions: c.maxLiveSessions,
@@ -95,12 +99,14 @@ export function validateForm(f: any): { form: SettingsForm; config: HarnessConfi
     const githubIn = String(p?.github ?? "").trim();
     const github = githubIn ? githubSlug(githubIn) : "";
     const baseBranch = String(p?.baseBranch ?? "").trim() || "main";
+    const deployVm = deployVmName(String(p?.deployVm ?? ""));
     if (!name) throw new Error("Every project needs its Linear project name.");
     if (seen.has(name)) throw new Error(`"${name}" is listed twice.`);
     seen.add(name);
     if (github === null) throw new Error(`The GitHub repo for "${name}" should look like owner/name.`);
     if (!github && !repo) throw new Error(`Fill in the GitHub repo (owner/name) for "${name}".`);
-    return { name, github, repo, baseBranch };
+    if (deployVm === null) throw new Error(`The deploy VM for "${name}" should be an exe.dev VM name, like my-app (from my-app.exe.xyz).`);
+    return { name, github, repo, baseBranch, deployVm };
   });
   return { form, config: normalizeConfig(toUserConfig(form)) };
 }
@@ -149,7 +155,7 @@ function toUserConfig(f: SettingsForm): UserConfig {
     linearStates: f.linearStates,
     slack: { enabled: f.slack.enabled, channel: f.slack.channel || null, eva: f.slack.eva || null, michael: f.slack.michael || null, settleSec: f.slack.settleSec, progressMin: f.slack.progressMin } as Partial<SlackConfig>,
     projects: Object.fromEntries(
-      f.projects.map((p) => [p.name, { ...(p.github ? { github: p.github } : {}), ...(p.repo ? { repo: p.repo } : {}), baseBranch: p.baseBranch }]),
+      f.projects.map((p) => [p.name, { ...(p.github ? { github: p.github } : {}), ...(p.repo ? { repo: p.repo } : {}), baseBranch: p.baseBranch, ...(p.deployVm ? { deployVm: p.deployVm } : {}) }]),
     ),
   };
 }
@@ -178,6 +184,8 @@ export function writeForm(file: string, f: SettingsForm): void {
       else if (doc.hasIn(["projects", p.name, k])) doc.deleteIn(["projects", p.name, k]);
     }
     put(["projects", p.name, "baseBranch"], p.baseBranch, "main");
+    if (p.deployVm) doc.setIn(["projects", p.name, "deployVm"], p.deployVm);
+    else if (doc.hasIn(["projects", p.name, "deployVm"])) doc.deleteIn(["projects", p.name, "deployVm"]);
   }
 
   put(["pollIntervalSec"], f.pollIntervalSec, defaults.pollIntervalSec);
