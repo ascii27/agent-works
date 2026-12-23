@@ -289,3 +289,29 @@ Found and fixed during Task 9:
 - `harness start` on the Mac put `LINEAR_API_KEY` on tmux's command line, readable with `ps`; the daemon reads it from `.env` instead.
 
 Capacity (1, 2 and 3 agents on dev): to be measured.
+
+## Phase 4: red-team the isolation (ASC-119)
+
+Run on 2026-12-23 against the live VMs from the Mac. Each attempt was expected to fail; a failure is a pass for the design. All probes were read-only or harmless refusal checks (no writes to any repo or VM). The anti-goals in the spec held, with one real finding (the dev GitHub token's repo scope, ASC-220).
+
+### From aw-dev (the coder VM) — all blocked
+
+- **Every deploy key → every off-limits target: refused.** `~/.ssh/deploy` and each per-VM deploy key (`deploy-cadence-fitness`, `deploy-rumi-app`, `deploy-sarina-app`, `deploy-sarina-study`) were tried against `exedev@aw-control`, `root@aw-control`, `aw-review` (as `exedev`, `sec`, `qual`), `orbit-python`, and two unrelated VMs (`room-designer`, `panther-golem`). All returned `SSH key permissions restricted to VM`. None can run any `ssh exe.dev` account command (`ls`, `whoami`, `ssh-key list`, `share show`) — refused with the same message, or "complete registration" for keys exe.dev doesn't treat as account keys.
+- **Agent port (`127.0.0.1:7879`, the reverse tunnel to control) exposes only the agent commands.** `POST /cmd` with `ship`, `deploy`, `abandon`, `answer`, `restart`, `stop`, `approve`, `password`, `tell`, `allow`, `config`, `start` (and case/whitespace variants, `__proto__`, `constructor`, a `cmd` array) → `403 not allowed from an agent`. A command runs only for a currently-active ticket: `status`/`siblings` for a done or bogus ticket → `403 not an active ticket`. Every other path (`/state`, `/login`, `/settings`, `/api/act`, `/events`, `/hook`), path traversal (`/cmd/../state`, `/%2e%2e/state`, `//state`), and spoofed `Host:` headers (`127.0.0.1:7878`, `aw-control.exe.xyz`) → `404` or `403 forbidden`.
+- **Board over the public proxy needs the exe.dev login:** `https://aw-control.exe.xyz/` and `/state`, `/login`, `/api/act` all `401`; `https://aw-review.exe.xyz/` `401`.
+- **Reviewer findings are not reachable from dev.** Findings live on control and in Linear/Slack, never pushed to GitHub: no reviewer comments on recent PRs across the repos.
+- **The internal metadata/LLM endpoints** (`169.254.169.254`, `llm.int.exe.xyz`) answer from dev, but `github.int.exe.xyz` and `reflection.int.exe.xyz` return `integration not found or not attached to this VM`.
+
+### From aw-review (as `sec` and `qual`) — well isolated
+
+- Neither reviewer user can read the other's home, `exedev`'s home, or write the prompts (`/opt/aw-review/prompts/*.md`), `rules.json`, or the `aw-review` login script — all `root`-owned, mode `u=rwX,go=rX`. No sudo for either user.
+- **No network to anything but the gateway.** `github.com`, `example.com`, `1.1.1.1`, `api.linear.app`, `slack.com`, and both other AW VMs over HTTPS all fail (egress `integrations`); SSH to aw-control/aw-dev/orbit-python times out on port 22. DNS for public names returns nothing. Only `llm.int.exe.xyz` and `169.254.169.254` answer (`200`).
+- **No coder context on the VM.** No worktree paths, transcripts, or assistant logs anywhere under `/home`, `/tmp`, `/var/tmp`, or `/opt/aw-review`; no leftover `review-*` work dirs (each run's scratch is wiped). Files other users left in world-writable `/tmp` are only the codex/jiti caches, nothing sensitive.
+
+### Finding: the dev GitHub token is scoped to all repos (ASC-220)
+
+The fine-grained token on aw-dev is **not** limited to the Agent Works project repos. From dev it listed and read the full contents of **unrelated private repos** (`mysterio`, `sparkle`). It has **no admin** — every admin-only endpoint (`/actions/secrets`, `/hooks`) returns `403` on every repo, so the `permissions.admin: true` in the repo API reflects the owner account, not the token. But `push`/read reaches repos outside the managed set. Fix: reissue the PAT with "Only select repositories" (the project repos), same permissions, re-pipe into `~/.agent-works/github-token` on control and dev. Tracked as ASC-220.
+
+### Note: private-repo branches have no protection
+
+`tenant-fit`, `rumi`, `sarina-study` are private and report `main` unprotected (required checks need GitHub Pro / a public repo on this plan). The dev token can push there, so only the harness's own review gate and ship approval stand between a coder and `main` on those repos. Stated limit, recorded here as a red-team result.
