@@ -12,7 +12,8 @@ import { runCommand } from "../src/daemon.ts";
 import { hasDeploySection } from "../src/deploy.ts";
 import { viewTicket } from "../src/view.ts";
 import { parseTranscript, lastAssistantText, type TimelineEvent } from "../src/transcript.ts";
-import { webState, sameOrigin, readSettings, saveSettings, savedMessage } from "../src/web.ts";
+import { createServer } from "node:http";
+import { handleWeb, webState, sameOrigin, readSettings, saveSettings, savedMessage } from "../src/web.ts";
 import { checkRepo, readForm } from "../src/settings.ts";
 import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
 import type { PermissionAnswer, SessionEvent, SessionStatus, Sessions, StartOpts } from "../src/sessions.ts";
@@ -896,7 +897,7 @@ test("questions from Claude become cards", async () => {
   await ask("TF-1", "AskUserQuestion", { questions });
   const t = h.store.getTicket("TF-1")!;
   assert.equal(t.alert, "Has a question");
-  const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null, reviews: [] });
   assert.equal(v.face, "alert");
   assert.equal(v.card?.kind, "question");
 });
@@ -1013,7 +1014,7 @@ test("permission prompts show the command", async () => {
   await ask("TF-1", "Bash", { command: "npm install x", description: "Install x" });
   const t = h.store.getTicket("TF-1")!;
   assert.equal(t.alert, "Needs permission to use Bash");
-  const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  const v = viewTicket(t, { lastMessage: null, permissionOptions: [], deployHolder: null, reviews: [] });
   assert.equal(v.status, "Wants to run a command");
   assert.equal(v.card?.kind, "permission");
   assert.deepEqual(v.card?.kind === "permission" && v.card.input, { command: "npm install x", description: "Install x" });
@@ -1421,7 +1422,7 @@ test("store: kv values persist and overwrite", () => {
 test("view: a ticket has a session until it is done, abandoned or failed", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  const view = () => viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  const view = () => viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: [], deployHolder: null, reviews: [] });
   assert.equal(view().hasSession, true);
   for (const state of ["done", "abandoned", "failed"] as const) {
     h.store.updateTicket("TF-1", { state });
@@ -1432,7 +1433,7 @@ test("view: a ticket has a session until it is done, abandoned or failed", async
 test("view: busy says whether the agent is mid-turn (the board's Stop button)", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
-  const view = () => viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: [], deployHolder: null });
+  const view = () => viewTicket(h.store.getTicket("TF-1")!, { lastMessage: null, permissionOptions: [], deployHolder: null, reviews: [] });
   h.store.updateTicket("TF-1", { busy: 1 });
   assert.equal(view().busy, true);
   h.store.updateTicket("TF-1", { busy: 0 });
@@ -2165,4 +2166,60 @@ test("review gate: a config change to it waits for a restart", async () => {
   withReviewers(); const running = cfg.review;
   const next = normalizeConfig({ worktreeRoot: cfg.worktreeRoot, projects: { "Tenant Fit": { repo, github: "o/tf" } } });
   assert.ok(h.applyConfig(next).includes("review")); assert.equal(h.cfg.review, running);
+});
+
+const board = async () => (await webState(h)).tickets.find((t) => t.identifier === "TF-1")!;
+
+test("board: reviewers running and a fail being fixed need nothing from Michael; a pass is his review", async () => {
+  const { x } = await pushed(null); await until("runs", () => x.calls.length === 2); await stop("TF-1");
+  let v = await board();
+  assert.equal(v.status, "Reviewers checking"); assert.equal(v.card, null); assert.equal(v.needsYou, false);
+  assert.deepEqual(v.reviews.map((r) => [r.reviewer, r.status, r.sha]), [["sec", "running", T1().last_pushed_sha], ["qual", "running", T1().last_pushed_sha]]);
+  x.calls[0].done(failing); x.calls[1].done(clean); await reviewIs("fail"); await until("told", () => !!T1().busy);
+  v = await board();
+  assert.equal(v.status, "Fixing reviewer findings"); assert.equal(v.card, null);
+  assert.equal(v.reviews[0].issues[0].title, "Shell injection");
+  x.verdict = () => clean; agentCommit("TF-1", "a.txt", "ok\n"); await h.ready("TF-1"); await reviewIs("pass"); await stop("TF-1");
+  v = await board(); assert.equal(v.card?.kind, "review"); assert.equal(v.reviews.length, 2); assert.equal(v.reviews[0].issues.length, 0);
+});
+
+test("board: reviewer trouble shows a card with its own choices", async () => {
+  await pushed(() => ({ ok: false, error: "review VM unreachable" })); await reviewIs("error"); await stop("TF-1");
+  const v = await board();
+  assert.deepEqual(v.card, { kind: "review_blocked", message: REVIEW_ERROR_ALERT }); assert.equal(v.needsYou, true);
+  assert.equal(v.reviews[0].error, "review VM unreachable");
+});
+
+test("saving Settings leaves the review and dev blocks alone and asks for no restart", async () => {
+  const file = join(root, "config.yaml");
+  writeFileSync(file, `worktreeRoot: ${cfg.worktreeRoot}\nreview:\n  host: rev\ndev:\n  ssh: a@b\n  userHome: /home/x\nprojects:\n  Tenant Fit:\n    repo: ${repo}\n    github: o/tf\n`);
+  Object.assign(cfg, normalizeConfig({ worktreeRoot: cfg.worktreeRoot, review: { host: "rev" }, dev: { ssh: "a@b", userHome: "/home/x" }, projects: { "Tenant Fit": { repo, github: "o/tf" } } }));
+  const r = await saveSettings(h, { settings: { ...readForm(file), pollIntervalSec: 45 } }, file);
+  assert.deepEqual(r.restart, []); assert.equal(cfg.pollIntervalSec, 45); assert.equal(cfg.review!.host, "rev");
+  assert.match(readFileSync(file, "utf8"), /host: rev/);
+});
+
+test("board API: runs, their steps, and the two reviewer commands", async () => {
+  const { x } = await pushed(() => failing); await reviewIs("fail"); await stop("TF-1"); await toolWork("TF-1"); await stop("TF-1");
+  const KEY = "ab".repeat(24);
+  const server = createServer((req, res) => void handleWeb(h, KEY, req, res));
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const call = async (path: string, body?: unknown, key = KEY) => {
+    const r = await fetch(base + path, { headers: { "x-harness-key": key }, ...(body ? { method: "POST", body: JSON.stringify(body) } : {}) });
+    return { code: r.status, body: await r.json() };
+  };
+  try {
+    assert.equal((await call("/api/reviews?ticket=TF-1", undefined, "no")).code, 401);
+    const { runs } = (await call("/api/reviews?ticket=TF-1")).body;
+    assert.equal(runs.length, 2); assert.equal(runs[0].status, "fail");
+    h.gate!.step(runs[0], "looking around");
+    assert.deepEqual((await call(`/api/reviews/log?run=${runs[0].id}`)).body.steps.map((s: { text: string }) => s.text), ["looking around"]);
+    assert.equal((await call("/api/reviews/log?run=999")).code, 404);
+    const act = (cmd: string, more = {}) => call("/api/act", { action: "cmd", cmd, ticket: "TF-1", ...more });
+    assert.equal((await act("ship-override")).body.ok, false);
+    x.verdict = null; assert.equal((await act("review-again")).body.ok, true); assert.equal(T1().review, "running");
+    assert.equal((await act("ship-override", { reason: "known issue" })).body.ok, true);
+    await h.processMergeQueue(repo); assert.equal(T1().state, "done");
+  } finally { server.close(); }
 });

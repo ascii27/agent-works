@@ -5,9 +5,10 @@ import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Harness } from "./harness.ts";
 import { readTimeline, lastAssistantText, timelineSig } from "./transcript.ts";
-import { PROJECT_COLORS, viewTicket } from "./view.ts";
+import { PROJECT_COLORS, reviewView, viewTicket } from "./view.ts";
 import { runCommand } from "./daemon.ts";
-import { configPath, loadConfig } from "./config.ts";
+import { parse as parseYaml } from "yaml";
+import { configPath, loadConfig, normalizeConfig, type UserConfig } from "./config.ts";
 import { DEFAULT_USER, LoginThrottle, loginProblem, passwordMatches, readLogin, sessionToken, setLogin, tokenMatches } from "./login.ts";
 import {
   checkRepo,
@@ -215,6 +216,8 @@ export async function webState(h: Harness) {
         lastMessage: lastAssistantText(events),
         permissionOptions: ask?.kind === "permission" ? await h.permissionChoices(t.identifier) : [],
         deployHolder: h.store.leaseHolder(t.repo),
+        reviews: (h.gate && t.last_pushed_sha ? h.gate.runs(t.identifier, t.last_pushed_sha) : []).map((run) =>
+          reviewView(run, run.status === "running" ? (h.gate!.steps(run).at(-1)?.text ?? null) : null)),
       }),
     );
   }
@@ -236,7 +239,7 @@ export async function webState(h: Harness) {
 }
 
 /** Commands the web UI may run through /api/act: a subset of the CLI's, plus Stop (interrupt the agent's turn). */
-const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll", "interrupt"]);
+const WEB_CMDS = new Set(["ship", "deploy", "take-deploy", "restart", "abandon", "nudge", "poll", "interrupt", "review-again", "ship-override"]);
 
 async function act(h: Harness, body: any) {
   const id: string | undefined = body.ticket;
@@ -254,6 +257,8 @@ async function act(h: Harness, body: any) {
     case "cmd":
       if (!WEB_CMDS.has(body.cmd)) return { ok: false, message: `not allowed: ${body.cmd}` };
       if (body.cmd === "interrupt") return h.interrupt(need());
+      if (body.cmd === "review-again") return h.reviewAgain(need());
+      if (body.cmd === "ship-override") return h.shipOverride(need(), String(body.reason ?? ""));
       return runCommand(h, body.cmd, id, []);
     default:
       return { ok: false, message: `unknown action ${body.action}` };
@@ -330,7 +335,8 @@ export async function saveSettings(h: Harness, body: any, file = configPath()) {
   }
   const before = new Set(h.cfg.projects.map((p) => p.linearProject));
   writeForm(file, form);
-  const restart = h.applyConfig(config);
+  // From the file, not the form: blocks the form doesn't show (dev, review) must not read as removed.
+  const restart = h.applyConfig(normalizeConfig(parseYaml(readFileSync(file, "utf8")) as UserConfig));
   h.configError = null;
   h.store.log(null, "settings-saved", restart.length ? `restart needed for ${restart.join(", ")}` : "applied");
   // Clone any project repo that isn't on the agents' machine yet, so a new project works without setting up a folder.
@@ -479,6 +485,12 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
       const events = readTimeline(file);
       // sig changes on every new line, even when the step count doesn't (a tool result, text merged into a bubble).
       return json(res, 200, { events: events.slice(-400), total: events.length, sig: timelineSig(file) }), true;
+    }
+    if (req.method === "GET" && path === "/api/reviews") return json(res, 200, { runs: h.store.reviewsFor(url.searchParams.get("ticket") ?? "") }), true;
+    if (req.method === "GET" && path === "/api/reviews/log") {
+      const run = h.store.getReview(Number(url.searchParams.get("run")));
+      if (!run || !h.gate) return json(res, 404, { ok: false, message: "unknown review run" }), true;
+      return json(res, 200, { steps: h.gate.steps(run) }), true;
     }
     if (req.method === "GET" && path === "/api/settings") return json(res, 200, await readSettings(h)), true;
     if (req.method === "POST" && path === "/api/settings") return json(res, 200, await saveSettings(h, await readJson(req))), true;

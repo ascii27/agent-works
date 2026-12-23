@@ -299,9 +299,9 @@ export class Store {
   private reviewRow(r: Record<string, unknown>): ReviewRun {
     return { ...r, issues: JSON.parse(r.issues as string), meta: JSON.parse(r.meta as string) } as ReviewRun;
   }
-  private getReview(id: number): ReviewRun {
+  getReview(id: number): ReviewRun | undefined {
     const r = this.db.prepare("SELECT * FROM reviews WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-    if (!r) throw new Error(`unknown review run ${id}`);
+    if (!r) return undefined;
     return this.reviewRow(r);
   }
   addReview(r: Omit<ReviewRun, "id">): ReviewRun {
@@ -310,7 +310,7 @@ export class Store {
     const done = this.db
       .prepare(`INSERT INTO reviews (${cols.join(",")}) VALUES (${cols.map((c) => "@" + c).join(",")})`)
       .run(row as any);
-    return this.getReview(Number(done.lastInsertRowid));
+    return this.getReview(Number(done.lastInsertRowid))!;
   }
   updateReview(id: number, patch: Partial<Omit<ReviewRun, "id">>): ReviewRun {
     const row: Record<string, unknown> = { ...patch };
@@ -318,7 +318,7 @@ export class Store {
     if (patch.meta) row.meta = JSON.stringify(patch.meta);
     const sets = Object.keys(row).map((k) => `${k} = @${k}`).join(", ");
     if (sets) this.db.prepare(`UPDATE reviews SET ${sets} WHERE id = @__id`).run({ ...row, __id: id } as any);
-    return this.getReview(id);
+    return this.getReview(id)!;
   }
   /** Every run on the ticket, newest first. */
   reviewsFor(ticket: string): ReviewRun[] {

@@ -18,7 +18,7 @@ import { baseDeployPrompt, deployInstructions, hasDeploySection, readClaudeMds }
 import { localHost, shq, type Host } from "./host.ts";
 import { makeMirror } from "./mirror.ts";
 import { sshReviewers, type Reviewers } from "./reviewers.ts";
-import { coderMessage, REVIEWER_NAMES, ReviewGate } from "./reviews.ts";
+import { coderMessage, REVIEW_ALERTS, REVIEW_ERROR_ALERT, REVIEW_ROUNDS_ALERT, REVIEW_UNFIXED_ALERT, reviewAllowsShip, REVIEWER_NAMES, ReviewGate } from "./reviews.ts";
 
 export interface Deps {
   linear: LinearApi;
@@ -64,7 +64,7 @@ export interface Snapshot {
   events: { ticket: string | null; kind: string; detail: string; at: number }[];
 }
 
-export { AGENT_STOPPED_ALERT };
+export { AGENT_STOPPED_ALERT, REVIEW_ERROR_ALERT, REVIEW_ROUNDS_ALERT, REVIEW_UNFIXED_ALERT };
 /** How a turn ended: on its own, by the board's Stop, or with an error result. */
 type StopKind = "normal" | "interrupted" | "error";
 
@@ -104,15 +104,8 @@ export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
 /** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
 export const NO_DEPLOY_SECTION = "Not deployed: this repo's CLAUDE.md has no Deploy section, so there is nothing to deploy. Verify from the PR or locally.";
 export const SESSION_DOWN_ALERT = "Claude session is not running (Restart on the board)";
-/** Reviewer trouble only Michael can settle (Run again or Ship anyway on the board). */
-export const REVIEW_ERROR_ALERT = "The reviewers couldn't check this commit";
-export const REVIEW_UNFIXED_ALERT = "The agent stopped without fixing the reviewers' findings";
-export const REVIEW_ROUNDS_ALERT = "The reviewers failed this ticket three times in a row";
-export const REVIEW_ALERTS = [REVIEW_ERROR_ALERT, REVIEW_UNFIXED_ALERT, REVIEW_ROUNDS_ALERT];
 const MAX_REVIEW_ROUNDS = 3;
 const FIX_FINDINGS = "Fix these, commit, then run `harness ready`. If a finding is wrong, say which and why, and stop.";
-/** Whether the reviewers let a ticket ship: the gate is off, both passed, or Michael overrode them. */
-export const reviewAllowsShip = (t: Pick<Ticket, "review">) => t.review === null || t.review === "pass" || t.review === "overridden";
 
 /** States whose session is stopped on purpose (or never matters): its `exited` raises nothing. */
 const NO_SESSION_STATES: TicketState[] = ["done", "abandoned", "failed", "merging"];
@@ -269,6 +262,7 @@ export class Harness {
       tickets: () => this.store.allTickets(),
       save: (id, patch) => void this.store.updateTicket(id, patch),
       lastWords: (t) => lastAssistantText(readTimeline(this.transcriptFile(t))),
+      findings: (t) => (t.last_pushed_sha ? (this.gate?.runs(t.identifier, t.last_pushed_sha) ?? []) : []).flatMap((r) => r.issues).map((i) => `${i.title} (${i.file})`),
       post: deps.slackPost ?? ((text, thread) => postMessage(botToken()!, this.cfg.slack.channel!, text, thread)),
       log: (ticket, kind, detail) => this.store.log(ticket, kind, detail),
     };

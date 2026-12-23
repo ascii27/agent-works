@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ReviewConfig } from "./config.ts";
 import type { Prepared } from "./mirror.ts";
@@ -42,6 +42,14 @@ export function coderMessage(runs: ReviewRun[]): string {
   }
   return [...REVIEWERS.map((v) => `${REVIEWER_NAMES[v]}: ${verdict(v)}`), "", ...issues.values()].join("\n");
 }
+
+/** Reviewer trouble only Michael can settle (Run again or Ship anyway on the board). */
+export const REVIEW_ERROR_ALERT = "The reviewers couldn't check this commit";
+export const REVIEW_UNFIXED_ALERT = "The agent stopped without fixing the reviewers' findings";
+export const REVIEW_ROUNDS_ALERT = "The reviewers failed this ticket three times in a row";
+export const REVIEW_ALERTS = [REVIEW_ERROR_ALERT, REVIEW_UNFIXED_ALERT, REVIEW_ROUNDS_ALERT];
+/** Whether the reviewers let a ticket ship: the gate is off, both passed, or Michael overrode them. */
+export const reviewAllowsShip = (t: Pick<Ticket, "review">) => t.review === null || t.review === "pass" || t.review === "overridden";
 
 /** What both runs on one commit share, fetched once. */
 type Round = { sha: string; input: Promise<{ prepared: Prepared; description: string; ci: string }> | null };
@@ -143,13 +151,20 @@ export class ReviewGate {
     }
   }
 
-  private step(run: ReviewRun, text: string): void {
+  step(run: Pick<ReviewRun, "id" | "ticket">, text: string): void {
     const file = this.logFile(run);
     mkdirSync(dirname(file), { recursive: true });
     appendFileSync(file, JSON.stringify({ at: Date.now(), text }) + "\n");
   }
-  /** The run's steps as JSON lines, for the board. */
-  logFile(run: Pick<ReviewRun, "id" | "ticket">): string {
+  /** What the run did, for the board. */
+  steps(run: Pick<ReviewRun, "id" | "ticket">): { at: number; text: string }[] {
+    try {
+      return readFileSync(this.logFile(run), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    } catch {
+      return []; // nothing logged yet
+    }
+  }
+  private logFile(run: Pick<ReviewRun, "id" | "ticket">): string {
     return join(this.d.logDir, run.ticket, `${run.id}.jsonl`);
   }
 
