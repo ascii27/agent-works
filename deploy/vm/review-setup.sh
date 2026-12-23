@@ -5,6 +5,7 @@
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../review" && pwd)"
+cd / # sec and qual can't enter exedev's home, and `find` run as them must be able to return to where it started
 ROOT=/opt/aw-review
 SHELL_PATH=/usr/local/bin/aw-review
 GITLEAKS=8.30.1

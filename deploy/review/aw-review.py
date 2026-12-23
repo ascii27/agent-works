@@ -152,44 +152,80 @@ def semgrep(repo, work, files):
             for r in json.loads(out)["results"]][:100]
 
 
-def osv(repo, work, files, base, sha):
-    env = {**repo.env, "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": f"{ROOT}/osv"}
+def osv(repo, work, files, base, sha, notes):
     found = []
     for n, f in enumerate(f for f in files if os.path.basename(f) in LOCKFILES):
-        seen = {}
-        for rev in (base, sha):
-            seen[rev] = {}
-            blob = repo.show(rev, f)
-            if blob is None:
-                continue
-            path = os.path.join(work, f"osv-{n}-{rev[:12]}", os.path.basename(f))
-            os.makedirs(os.path.dirname(path))
-            with open(path, "wb") as w:
-                w.write(blob)
-            code, out, err = run(["osv-scanner", "scan", "source", "--offline-vulnerabilities", "--no-resolve", "--config", f"{ROOT}/osv.toml",
-                                  "--format", "json", "-L", path], env, os.path.dirname(path), SCAN_TIMEOUT)
-            if code not in (0, 1):
-                raise ReviewError(f"exit {code} on {f}: {tail(err)}")
-            for r in json.loads(out).get("results") or []:
-                for p in r.get("packages") or []:
-                    for v in p.get("vulnerabilities") or []:
-                        seen[rev][(v["id"], p["package"]["name"])] = {
-                            "tool": "osv-scanner", "file": f, "id": v["id"], "package": p["package"]["name"],
-                            "version": p["package"].get("version"), "summary": str(v.get("summary", ""))[:300]}
-        found += [v for k, v in seen[sha].items() if k not in seen[base]]
+        try:
+            found += osv_file(repo, work, n, f, base, sha)
+        except (ReviewError, OSError, ValueError, KeyError, TypeError) as e:
+            notes.append(f"osv-scanner did not check {shown(f)}: {shown(str(e))}")  # one bad lockfile never hides the others
     return found[:100]
+
+
+def osv_file(repo, work, n, f, base, sha):
+    """Vulnerabilities in one lockfile that are new at head."""
+    env = {**repo.env, "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": f"{ROOT}/osv"}
+    seen = {}
+    for rev in (base, sha):
+        seen[rev] = {}
+        blob = repo.show(rev, f)
+        if blob is None:
+            continue
+        path = os.path.join(work, f"osv-{n}-{rev[:12]}", os.path.basename(f))
+        os.makedirs(os.path.dirname(path))
+        with open(path, "wb") as w:
+            w.write(blob)
+        code, out, err = run(["osv-scanner", "scan", "source", "--offline-vulnerabilities", "--no-resolve", "--config", f"{ROOT}/osv.toml",
+                              "--format", "json", "-L", path], env, os.path.dirname(path), SCAN_TIMEOUT)
+        if code not in (0, 1):
+            raise ReviewError(f"exit {code}: {tail(err)}")
+        for r in json.loads(out).get("results") or []:
+            for p in r.get("packages") or []:
+                for v in p.get("vulnerabilities") or []:
+                    seen[rev][(v["id"], p["package"]["name"])] = {
+                        "tool": "osv-scanner", "file": shown(f), "id": v["id"], "package": p["package"]["name"],
+                        "version": p["package"].get("version"), "summary": str(v.get("summary", ""))[:300]}
+    return [v for k, v in seen[sha].items() if k not in seen[base]]
+
+
+# File names are kept as git's raw bytes (surrogates stand in for what isn't UTF-8), so git finds them again.
+def names(raw):
+    return raw.decode("utf-8", "surrogateescape").split("\0")
+
+
+def shown(name):
+    """A file name as the diff in the prompt shows it."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+ESCAPES = {7: "a", 8: "b", 9: "t", 10: "n", 11: "v", 12: "f", 13: "r", 34: '"', 92: "\\"}
+
+
+def in_change(name, files):
+    """The changed file the model means, or None. It may copy git's quoted form or its a/ and b/ prefixes."""
+    if name in files:
+        return name
+    for f in files:
+        s = shown(f)
+        q = "".join("\\" + ESCAPES[ord(c)] if ord(c) in ESCAPES else f"\\{ord(c):03o}" if ord(c) < 32 or ord(c) == 127 else c for c in s)
+        if any(name in (p + s, p + q, f'"{p}{q}"') for p in ("", "a/", "b/")):
+            return f
+    return None
 
 
 def full_diff(repo, base, sha):
     """The diff as text. Files git calls binary are only named if they are media; anything else is shown anyway."""
-    files = [f for f in repo.git("diff", "--name-only", "-z", "--no-renames", base, sha).decode("utf-8", "replace").split("\0") if f]
+    files = [f for f in names(repo.git("diff", "--name-only", "-z", "--no-renames", base, sha)) if f]
     opts = ["--no-ext-diff", "--no-textconv", "--no-color"]
     diff = repo.git("diff", *opts, base, sha)
-    stat = repo.git("diff", "--numstat", "-z", "--no-renames", base, sha).decode("utf-8", "replace").split("\0")
+    stat = names(repo.git("diff", "--numstat", "-z", "--no-renames", base, sha))
     hidden = [s.split("\t", 2)[2] for s in stat if s.startswith("-\t-\t")]
     hidden = [f for f in hidden if f.rsplit(".", 1)[-1].lower() not in MEDIA]
     if hidden:
-        diff += repo.git("--literal-pathspecs", "diff", "--text", "--no-renames", *opts, base, sha, "--", *hidden)
+        text = repo.git("--literal-pathspecs", "diff", "--text", "--no-renames", *opts, base, sha, "--", *hidden)
+        if len(re.findall(rb"^diff --git ", text, re.M)) != len(hidden):  # content lines start with + - or a space
+            raise ReviewError("a changed file could not be shown as text")
+        diff += text
     return files, diff.decode("utf-8", "replace").replace("\0", "\\0")
 
 
@@ -298,7 +334,7 @@ def review(work):
         return result([])
 
     scans = []
-    for name, scan in (("semgrep", lambda: semgrep(repo, work, files)), ("osv-scanner", lambda: osv(repo, work, files, base, sha))):
+    for name, scan in (("semgrep", lambda: semgrep(repo, work, files)), ("osv-scanner", lambda: osv(repo, work, files, base, sha, notes))):
         step(f"running {name}")
         try:
             scans += scan()
@@ -307,7 +343,13 @@ def review(work):
 
     step("reviewing the diff")
     issues = ask_model(req, repo, work, build_prompt(instructions.decode(), req, repo, diff, scans, notes))
-    kept = [i for i in issues if i["file"] in files]
+    kept = []
+    for i in issues:
+        f = in_change(i["file"], files)
+        if f is not None:
+            kept.append({**i, "file": shown(f)})
+        elif i["severity"] == "high":  # dropping it could turn a fail into a pass
+            raise ReviewError(f"a high issue names a file that is not in the change: {i['file'][:200]}")
     if issues and not kept:
         raise ReviewError("every issue was in a file that is not in the change")
     result(kept, len(issues) - len(kept))

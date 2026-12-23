@@ -59,7 +59,8 @@ export class ReviewGate {
   private aborts = new Map<number, AbortController>();
   private active = 0;
   private queue: (() => void)[] = [];
-  private waiters = new Map<string, ((s: ReviewState) => void)[]>();
+  /** Ships waiting for a verdict, each on the one commit it is about to merge. */
+  private waiters: { id: string; sha: string; done: (s: ReviewState) => void }[] = [];
 
   constructor(private cfg: () => ReviewConfig, private d: GateDeps) {}
 
@@ -69,7 +70,8 @@ export class ReviewGate {
     return REVIEWERS.flatMap((v) => all.find((r) => r.reviewer === v) ?? []);
   }
 
-  private state(id: string, sha: string): ReviewState {
+  /** Where one commit stands, whatever the ticket's own `review` says; "error" if it was never reviewed. */
+  verdict(id: string, sha: string): ReviewState {
     return this.d.store.overrideFor(id, sha) ? "overridden" : combine(this.runs(id, sha));
   }
 
@@ -111,7 +113,7 @@ export class ReviewGate {
       }
       last = await this.slot(async () => {
         if (signal.aborted) return last;
-        const input = (round.input ??= this.input(run.ticket));
+        const input = (round.input ??= this.input(run.ticket, run.sha));
         try {
           const { prepared, description, ci } = await input;
           if (prepared.sha !== run.sha) throw new Error("the branch moved on");
@@ -133,8 +135,8 @@ export class ReviewGate {
     return last;
   }
 
-  private async input(id: string) {
-    const t = this.d.store.getTicket(id)!;
+  private async input(id: string, sha: string) {
+    const t = { ...this.d.store.getTicket(id)!, last_pushed_sha: sha };
     const [prepared, context] = await Promise.all([this.d.prepare(t), this.d.context(t)]);
     return { prepared, ...context };
   }
@@ -185,30 +187,29 @@ export class ReviewGate {
 
   private async settle(id: string, sha: string): Promise<void> {
     if (combine(this.runs(id, sha)) === "running") return;
-    const state = this.state(id, sha);
+    const state = this.verdict(id, sha);
     this.d.setReview(id, state, sha);
-    this.wake(id, state);
+    this.wake(id, state, sha);
     await this.d.onSettled(id, sha);
   }
 
-  private wake(id: string, state: ReviewState): void {
-    const waiting = this.waiters.get(id) ?? [];
-    this.waiters.delete(id);
-    for (const w of waiting) w(state);
+  /** Without a sha: every ship waiting on the ticket. */
+  private wake(id: string, state: ReviewState, sha?: string): void {
+    const due = this.waiters.filter((w) => w.id === id && (!sha || w.sha === sha));
+    this.waiters = this.waiters.filter((w) => !due.includes(w));
+    for (const w of due) w.done(state);
   }
 
   /**
    * After the ship rebase: the verdicts carry over if the diff is unchanged (same patch id), else both
-   * reviewers run again. Resolves with the verdict on last_pushed_sha.
+   * reviewers run again. Resolves with the verdict on `sha`, never on another commit.
    */
-  async carryOrRun(id: string): Promise<ReviewState> {
+  async carryOrRun(id: string, sha: string): Promise<ReviewState> {
     const { store } = this.d;
-    const t = store.getTicket(id)!;
-    const sha = t.last_pushed_sha!;
     if (!this.runs(id, sha).length) {
       const old = store.reviewsFor(id).find((r) => r.sha !== sha && r.status !== "superseded");
       const from = old ? this.runs(id, old.sha) : [];
-      const round: Round = { sha, input: this.input(id) };
+      const round: Round = { sha, input: this.input(id, sha) };
       const prepared = await round.input!.then((i) => i.prepared, () => null);
       const same = prepared?.patchId && from.length === REVIEWERS.length && combine(from) !== "running" && from.every((r) => r.patch_id === prepared.patchId);
       if (same) {
@@ -220,12 +221,12 @@ export class ReviewGate {
         this.launch(id, round);
       }
     }
-    const state = this.state(id, sha);
+    const state = this.verdict(id, sha);
     if (state !== "running") {
       this.d.setReview(id, state, sha);
       return state;
     }
-    return new Promise((r) => this.waiters.set(id, [...(this.waiters.get(id) ?? []), r]));
+    return new Promise((done) => this.waiters.push({ id, sha, done }));
   }
 
   /** Run both reviewers again on the current commit. */
@@ -241,7 +242,7 @@ export class ReviewGate {
     if (!sha) throw new Error("Nothing was pushed yet.");
     this.d.store.addOverride(id, sha, reason.trim());
     this.d.setReview(id, "overridden", sha);
-    this.wake(id, "overridden");
+    this.wake(id, "overridden", sha);
   }
 
   /** Aborts the ticket's runs (a newer commit, or the ticket is closed). Their verdicts no longer count. */
@@ -269,7 +270,7 @@ export class ReviewGate {
     const all = store.reviewsFor(id);
     let n = 0;
     for (const sha of new Set(all.filter((r) => !r.carried_from).map((r) => r.sha))) {
-      const state = this.state(id, sha);
+      const state = this.verdict(id, sha);
       if (state === "fail") n++;
       else if (state === "pass" || state === "overridden") break;
     }

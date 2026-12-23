@@ -522,7 +522,7 @@ function reviewBlockedCard(t) {
     $("textarea", reason).focus();
   };
   reason.hidden = !S.drafts.get(`${id}:override`);
-  wireReply(reason, `${id}:override`, (text) => act({ action: "cmd", cmd: "ship-override", ticket: id, reason: text }));
+  wireReply(reason, `${id}:override`, (text) => act({ action: "cmd", cmd: "ship-override", ticket: id, reason: text, sha: t.reviews[0]?.sha }));
   return el;
 }
 

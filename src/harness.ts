@@ -354,9 +354,10 @@ export class Harness {
   }
 
   /** The board's Ship anyway: ships without a pass, keeping Michael's reason. Never offered to agents or in Slack. */
-  async shipOverride(id: string, reason: string): Promise<CmdResult> {
+  async shipOverride(id: string, reason: string, sha: string): Promise<CmdResult> {
     const t = this.ticket(id);
     if (!reason.trim()) return { ok: false, message: "Say why it should ship without the reviewers' pass." };
+    if (sha !== t.last_pushed_sha) return { ok: false, message: `${id} has a new commit since you looked. Check it, then decide again.` };
     if (!this.gate || reviewAllowsShip(t)) return this.ship(id);
     if (["merge_queued", "merging", "done", "abandoned", "failed", "paused"].includes(t.state)) return { ok: false, message: `${id} is ${t.state}; cannot ship.` };
     this.gate.override(id, reason);
@@ -714,6 +715,12 @@ export class Harness {
     } else if (boardStopped) {
       this.boardStops.set(id, "stopped"); // the turn it interrupted is gone; queued messages keep waiting
     }
+    // The session-down alert replaced any reviewer alert, and this cleared it. Someone still has to act on the verdict.
+    if (this.gate && state === "verifying" && !t.ask && !this.flagReview(id) && this.ticket(id).review === "fail") {
+      if (boardStopped) this.set(id, { alert: REVIEW_UNFIXED_ALERT });
+      else if (!this.store.pendingNudges(id).length) this.nudge(id, `${this.reviewFindings(this.ticket(id))}\n\n${FIX_FINDINGS}`);
+      await this.deliverNudges(id);
+    }
     return { ok: true, message: `Resumed claude session for ${id}.` };
   }
 
@@ -1035,6 +1042,8 @@ export class Harness {
     const head = await this.git.head(t.worktree);
     if (head === t.last_pushed_sha) return;
     await this.git.pushBranch(t.worktree, t.branch);
+    // Shipped or closed while the push was under way: the merge pushes and records its own head.
+    if (["merge_queued", "merging", "done", "abandoned"].includes(this.ticket(id).state)) return;
     this.set(id, { last_pushed_sha: head, note: "updated after feedback", ...this.reviewPatch(t, head) });
     this.gate?.start(id);
     // Mid-deploy commits are the agent fixing its own deploy; it reports when that's done.
@@ -1441,7 +1450,8 @@ export class Harness {
 
       if (this.gate) {
         this.set(id, { note: "reviewers checking the rebased commit" });
-        const verdict = await this.gate.carryOrRun(id);
+        const verdict = await this.gate.carryOrRun(id, head);
+        if (this.ticket(id).state !== "merging") return; // abandoned meanwhile
         if (verdict === "fail") {
           await fail(
             "reviewers found problems after the rebase",
@@ -1482,6 +1492,15 @@ export class Harness {
         await this.sleep(20_000);
       }
 
+      if (this.gate) {
+        // The last word: exactly this commit has a pass (or Michael's override), whatever happened while CI ran.
+        const now = this.ticket(id);
+        if (now.state !== "merging") return;
+        if (now.last_pushed_sha !== head || !reviewAllowsShip({ review: this.gate.verdict(id, head) })) {
+          await fail("the branch changed while shipping", `Shipping stopped: the commit being merged is not the one the reviewers passed. Commit your work and tell the user. They will ask you to ship again.`, "verifying");
+          return;
+        }
+      }
       this.set(id, { note: "merging" });
       const sha = await this.gh.squashMerge(slug, t.pr_number!, head);
       this.store.log(id, "merged", sha);
@@ -1498,6 +1517,11 @@ export class Harness {
         void this.deliverNudges(s.identifier);
       }
     } catch (e) {
+      const { review, last_pushed_sha } = this.ticket(id);
+      // The rebased commit still needs its verdict, or the ticket would wait for reviewers that never started.
+      if (this.gate && review === "running" && last_pushed_sha) {
+        void this.gate.carryOrRun(id, last_pushed_sha).catch((err) => this.store.log(id, "review-error", (err as Error).message));
+      }
       await fail(`ship error: ${(e as Error).message}`, `Shipping hit an error: ${(e as Error).message}. Tell the user.`, "verifying");
     }
   }
@@ -1576,7 +1600,13 @@ export class Harness {
       // Tickets from before the deployable column existed (or whose CLAUDE.md changed meanwhile) catch up here.
       if (t.state !== "failed") await this.refreshDeployable(t).catch(() => {});
     }
-    this.gate?.recover();
+    if (this.gate) this.gate.recover();
+    else {
+      // The gate was turned off: nothing would ever settle these verdicts, so they stop holding their tickets.
+      for (const t of this.store.activeTickets().filter((t) => t.review)) {
+        this.set(t.identifier, { review: null, ...(t.alert && REVIEW_ALERTS.includes(t.alert) ? { alert: null } : {}) });
+      }
+    }
   }
 
   async tick(): Promise<void> {

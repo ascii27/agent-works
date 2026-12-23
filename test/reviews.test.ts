@@ -109,11 +109,11 @@ test("gate: a new push aborts the old runs, and their late verdicts change nothi
 test("gate: a pass carries over a rebase that leaves the diff alone, and only then", async () => {
   const x = gate({ patch: (s) => (s === "s3" ? "other" : "same") });
   await x.round(x.g, "s1", ok(med)); x.push("T-1", "s2");
-  assert.equal(await x.g.carryOrRun("T-1"), "pass"); assert.equal(x.calls.length, 2); assert.equal(x.review(), "pass");
+  assert.equal(await x.g.carryOrRun("T-1", "s2"), "pass"); assert.equal(x.calls.length, 2); assert.equal(x.review(), "pass");
   const carried = x.store.reviewsFor("T-1").filter((r) => r.sha === "s2");
   assert.equal(carried.length, 2); assert.ok(carried.every((r) => r.carried_from !== null));
-  assert.equal(await x.g.carryOrRun("T-1"), "pass"); assert.equal(x.calls.length, 2); // nothing moved
-  x.push("T-1", "s3"); const p = x.g.carryOrRun("T-1"); await tick();
+  assert.equal(await x.g.carryOrRun("T-1", "s2"), "pass"); assert.equal(x.calls.length, 2); // nothing moved
+  x.push("T-1", "s3"); const p = x.g.carryOrRun("T-1", "s3"); await tick();
   assert.equal(x.calls.length, 4); assert.equal(x.review(), "running");
   x.calls[2].done(ok(hi)); x.calls[3].done(ok()); assert.equal(await p, "fail");
 });
@@ -123,8 +123,8 @@ test("gate: an override needs a reason and carries only with the same diff", asy
   await x.round(x.g, "s1", ok(hi));
   assert.throws(() => x.g.override("T-1", "  "), /reason/); assert.equal(x.review(), "fail");
   x.g.override("T-1", "false alarm"); assert.equal(x.review(), "overridden");
-  x.push("T-1", "s2"); assert.equal(await x.g.carryOrRun("T-1"), "overridden"); assert.equal(x.store.overrideFor("T-1", "s2"), "false alarm");
-  x.push("T-1", "s3"); const p = x.g.carryOrRun("T-1"); await tick(); x.calls[2].done(ok()); x.calls[3].done(ok(hi)); assert.equal(await p, "fail");
+  x.push("T-1", "s2"); assert.equal(await x.g.carryOrRun("T-1", "s2"), "overridden"); assert.equal(x.store.overrideFor("T-1", "s2"), "false alarm");
+  x.push("T-1", "s3"); const p = x.g.carryOrRun("T-1", "s3"); await tick(); x.calls[2].done(ok()); x.calls[3].done(ok(hi)); assert.equal(await p, "fail");
 });
 
 test("gate: after a daemon restart, runs cut off start again", async () => {
@@ -161,4 +161,13 @@ test("coderMessage: verdicts and merged issues, nothing about how they were made
   assert.match(m, /^Security: fail\nQuality: pass\n/);
   assert.equal(m.split("\n").filter((l) => l.startsWith("- ")).length, 2);
   assert.ok(m.includes("- [high] server.js:7 Shell injection — use execFile")); assert.doesNotMatch(m, /gpt-x|v9/);
+});
+
+test("gate: a ship waiting on one commit never takes another commit's verdict", async () => {
+  const x = gate(); await x.round(x.g, "s1", ok()); x.push("T-1", "s2");
+  let got: ReviewState | null = null; const p = x.g.carryOrRun("T-1", "s2").then((v) => { got = v; }); await tick();
+  x.push("T-1", "s1"); x.g.start("T-1"); await tick(); // a late report of the older, passed commit
+  assert.equal(got, null);
+  x.calls[2].done(ok(hi)); x.calls[3].done(ok()); await p; assert.equal(got, "fail");
+  assert.equal(x.g.verdict("T-1", "s1"), "pass"); assert.equal(x.g.verdict("T-1", "s2"), "fail"); assert.equal(x.g.verdict("T-1", "s9"), "error");
 });

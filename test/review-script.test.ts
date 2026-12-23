@@ -20,6 +20,7 @@ echo '[]' > "$out"`,
 find . -type f > "$d/semgrep.files"
 cat "$d/semgrep.json" 2>/dev/null || echo '{"results":[],"errors":[]}'`,
   "osv-scanner": `for a in "$@"; do last=$a; done
+grep -q BROKEN "$last" && { echo "can't parse" >&2; exit 127; }
 ids=$(grep -o 'GHSA-[a-z]*' "$last" | sed 's/.*/{"id":"&","summary":"s"}/' | paste -sd, -)
 echo '{"results":[{"packages":[{"package":{"name":"p","version":"1"},"vulnerabilities":['"$ids"']}]}]}'
 [ -z "$ids" ] || exit 1`,
@@ -109,12 +110,51 @@ test("a gitleaks crash is an error, not a pass", async () => {
 });
 
 test("an issue outside the diff is dropped and counted", async () => {
-  const r = await run(setup(A, B, issues(issue("server.js"), issue("src/ghost.ts"))));
+  const r = await run(setup(A, B, issues(issue("server.js"), issue("src/ghost.ts", "medium"))));
   assert.deepEqual(r.last.issues.map((i: { file: string }) => i.file), ["server.js"]); assert.equal(r.last.dropped, 1);
 });
 
 test("all issues outside the diff: the model didn't review this change", async () => {
   isError(await run(setup(A, B, issues(issue("src/ghost.ts")))), /not in the change/);
+});
+
+test("a high issue outside the diff is an error, never dropped into a pass", async () => {
+  isError(await run(setup(A, B, issues(issue("server.js", "low"), issue("src/ghost.ts")))), /high issue.*src\/ghost\.ts/);
+});
+
+test("an issue in an oddly named file counts, however the model spells the name", async () => {
+  for (const spelled of ['src/we"ird.js', 'src/we\\"ird.js', '"src/we\\"ird.js"', '"b/src/we\\"ird.js"', 'b/src/we"ird.js']) {
+    const r = await run(setup(A, { ...B, 'src/we"ird.js': "evil()\n" }, issues(issue("server.js", "low"), issue(spelled))));
+    assert.deepEqual(r.last.issues?.map((i: { file: string }) => i.file), ["server.js", 'src/we"ird.js'], spelled); assert.equal(r.last.dropped, 0);
+  }
+});
+
+// macOS can't hold such a file name on disk, so this drives the diff itself on git objects.
+test("a file name that isn't UTF-8 can't hide code", () => {
+  const out = execFileSync("python3", ["-I", "-B", "-c", `
+import importlib.util, os, subprocess, sys, tempfile
+s = importlib.util.spec_from_file_location("a", sys.argv[1]); a = importlib.util.module_from_spec(s); s.loader.exec_module(a)
+with tempfile.TemporaryDirectory() as w:
+    w = os.path.realpath(w)
+    env = {"PATH": os.environ["PATH"], "HOME": w, "GIT_CONFIG_GLOBAL": "/dev/null", **{f"GIT_{r}_{k}": "t" for r in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}}
+    r = a.Repo(w, env)
+    g = lambda *x, i=None: subprocess.run(["git", *x], cwd=r.dir, env=env, input=i, capture_output=True, check=True).stdout.strip()
+    g("init", "-q"); o = g("hash-object", "-w", "--stdin", i=b"HIDDEN_CALL\\n//\\0\\n")
+    def c(*names):
+        t = g("mktree", "-z", i=b"".join(b"100644 blob " + o + b"\\t" + n + b"\\0" for n in names))
+        return g("commit-tree", t.decode(), "-m", "x").decode()
+    files, d = a.full_diff(r, c(b"a.txt"), c(b"a.txt", b"\\xff.sh"))
+    print(len(files), "HIDDEN_CALL" in d)
+    print(a.in_change("\\ufffd.sh", files) == files[0])
+`, SCRIPT], { encoding: "utf8" });
+  assert.equal(out, "1 True\nTrue\n");
+});
+
+test("one lockfile the scanner can't read doesn't hide the others", async () => {
+  const e = setup(A, { ...B, "a/package-lock.json": "BROKEN", "b/package-lock.json": "GHSA-b" });
+  const r = await run(e);
+  assert.match(got(e, "codex.stdin").split('name="scanners"')[1].split("</untrusted")[0], /GHSA-b/);
+  assert.match(r.last.notes[0], /osv-scanner did not check a\/package-lock\.json/);
 });
 
 test("the prompt holds the diff, ticket, CI state and CLAUDE.md at base; the branch's own AGENTS.md is no instruction", async () => {

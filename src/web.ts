@@ -258,7 +258,7 @@ async function act(h: Harness, body: any) {
       if (!WEB_CMDS.has(body.cmd)) return { ok: false, message: `not allowed: ${body.cmd}` };
       if (body.cmd === "interrupt") return h.interrupt(need());
       if (body.cmd === "review-again") return h.reviewAgain(need());
-      if (body.cmd === "ship-override") return h.shipOverride(need(), String(body.reason ?? ""));
+      if (body.cmd === "ship-override") return h.shipOverride(need(), String(body.reason ?? ""), String(body.sha ?? ""));
       return runCommand(h, body.cmd, id, []);
     default:
       return { ok: false, message: `unknown action ${body.action}` };
