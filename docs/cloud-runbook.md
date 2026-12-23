@@ -194,6 +194,48 @@ ssh aw-dev.exe.xyz 'cd ~/agent-works && git pull --ff-only && npm ci && systemct
 
 Restarting `agent-works-runner` (here, or by re-running `dev-setup.sh`) ends every running agent session. Update when the board is quiet, then press Restart on each ticket. To re-render the runner unit, run `GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash ~/agent-works/deploy/vm/dev-setup.sh` on dev instead of the restart (the script needs both).
 
+Changes under `deploy/review/` or `deploy/vm/review-setup.sh` also need the review VM set up again (next section). A change to the `review:` block in the config needs a control restart.
+
+## Review VM (Phase 3)
+
+`aw-review` runs the two independent reviewers (ASC-114 to ASC-118). Control sends it each pushed commit as a git bundle over SSH and gets a verdict back. It holds no credentials, and its network reaches only exe.dev's LLM gateway.
+
+**How it was made** (2026-12-20, from the Mac): a VM named `aw-review` with tag `aw` and egress policy `integrations`, the users `sec` and `qual`, and one key per reviewer, made on control and let in for this VM and that user only:
+
+```bash
+ssh aw-control.exe.xyz 'for u in sec qual; do ssh-keygen -t ed25519 -N "" -C aw-review-$u -f ~/.ssh/aw-review-$u; done; cat ~/.ssh/aw-review-*.pub'
+ssh exe.dev ssh-key add --vm=aw-review --ssh-user=sec '<aw-review-sec.pub>'
+ssh exe.dev ssh-key add --vm=aw-review --ssh-user=qual '<aw-review-qual.pub>'
+```
+
+**Set up, update, and refresh monthly** (from an up-to-date checkout on the Mac; a review older than 30 days' data says so in its notes). Do it while no ticket shows "Reviewers checking":
+
+```bash
+ssh exe.dev egress aw-review all
+tar -cz deploy/review deploy/vm/review-setup.sh | ssh aw-review.exe.xyz 'd=$(mktemp -d) && tar -xz -C "$d" && bash "$d/deploy/vm/review-setup.sh"; rc=$?; rm -rf "$d"; exit $rc'
+ssh exe.dev egress aw-review integrations     # always, also when the script failed
+```
+
+Checks. The first two must print a JSON error line about the request header, whatever command is asked for; the rest must print `PASS: refused` (`neg` and `$O` are from step 2) or time out:
+
+```bash
+for u in sec qual; do ssh aw-control.exe.xyz "echo '{}' | ssh $O -i ~/.ssh/aw-review-$u $u@aw-review.exe.xyz id"; done
+neg aw-control.exe.xyz '~/.ssh/aw-review-sec' aw-dev.exe.xyz
+neg aw-control.exe.xyz '~/.ssh/aw-review-sec' exe.dev "rm zz-no-such-vm"
+ssh aw-review.exe.xyz 'curl -sS -m 8 -o /dev/null https://github.com && echo "FAIL: reached GitHub" || echo "PASS: no internet"'
+```
+
+**Turn the gate on:** add to control's config and restart it (`systemctl --user restart agent-works`). Removing the block and restarting turns it off.
+
+```yaml
+review:
+  host: aw-review.exe.xyz
+```
+
+**When it says "The reviewers couldn't check this commit":** the card shows why. "review VM unreachable" means the VM is down or the key was removed; "change too large" means over 300,000 characters of diff, so look at it yourself. Run again retries; Ship anyway needs a reason, which goes to Linear. Each run's steps are on control in `~/.agent-works/logs/reviews/<ticket>/<run>.jsonl`.
+
+Known limit: SFTP bypasses the login shell, so a stolen trigger key can write files in that user's home. Nothing there is trusted.
+
 ## 9. Retire the Mac daemon
 
 Once control is live: `harness stop` on the Mac. Remove the stale exe.dev keys `cherry-chores-devcontainer` and the two `ona@cherry-chores` keys (`ssh exe.dev ssh-key list`, then `ssh exe.dev ssh-key rm ...`).
