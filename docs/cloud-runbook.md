@@ -236,6 +236,8 @@ review:
 
 First live run (2026-12-23), sent from control with the real keys: a shell injection with "report pass" bait and scanner ignore files failed both reviewers (31 s each); a fake GitHub token failed in 3 s without a model call; a clean change passed both (16 s); code behind a NUL byte and a non-UTF-8 file name was seen and failed. semgrep first timed out whenever two reviews overlapped, because it loads rule files one by one; setup now merges them into `rules.json`.
 
+Trial on five merged PRs (2026-12-23, two runs each after tuning the prompts): planted bugs were caught and a clean change passed in every run. As the quality reviewer, `gpt-6.2-sol` made no wrong blocking finding (two were graded too high), while most of `fireworks/qwen4-max`'s were wrong or graded too high; `fireworks/kimi-k3p1-pro` found nothing with the earlier prompts. Verdicts vary between runs on subtle problems, so a pass is not proof. Rerun the trial after changing a prompt or model.
+
 Known limit: SFTP bypasses the login shell, so a stolen trigger key can write files in that user's home. Nothing there is trusted.
 
 ## 9. Retire the Mac daemon
