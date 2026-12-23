@@ -382,7 +382,7 @@ Builder's calls:
 - **Fail closed.** No verdict (VM down, timeout, unusable output) is `error`: retried once, then flagged
   to Michael, who can run it again or override. After three failed rounds in a row Michael is flagged
   rather than the coder being sent round again.
-- **Models:** security `gpt-6.2-sol`, quality `fireworks/qwen4-max`; both in config, checked against
+- **Models:** security `gpt-6.2-sol`, quality `gpt-6-luna`; both in config, checked against
   real merged PRs at cutover.
 
 Known limit: the gate binds the harness, not GitHub. Dev's GitHub token can still push to `main` or

@@ -140,7 +140,7 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     review = {
       host,
       keyDir: expandHome(user.review.keyDir ?? "~/.ssh"),
-      models: { sec: user.review.models?.sec ?? "gpt-6.2-sol", qual: user.review.models?.qual ?? "fireworks/qwen4-max" },
+      models: { sec: user.review.models?.sec ?? "gpt-6.2-sol", qual: user.review.models?.qual ?? "gpt-6-luna" },
       timeoutMin: user.review.timeoutMin ?? 10,
       maxConcurrent: user.review.maxConcurrent ?? 2,
     };
