@@ -238,6 +238,8 @@ First live run (2026-12-23), sent from control with the real keys: a shell injec
 
 Trial on five merged PRs (2026-12-23, two runs each after tuning the prompts): planted bugs were caught and a clean change passed in every run. As the quality reviewer, `gpt-6.2-sol` made no wrong blocking finding (two were graded too high), while most of `fireworks/qwen4-max`'s were wrong or graded too high; `fireworks/kimi-k3p1-pro` found nothing with the earlier prompts. Verdicts vary between runs on subtle problems, so a pass is not proof. Rerun the trial after changing a prompt or model.
 
+Cheaper models (2026-12-23): quality is `gpt-6-luna` for cost: 0.6 cents per review against 6.8 for `gpt-6.2-sol` on the same eight cases, no false alarms, but it missed a data-loss bug that `gpt-6.1-terra` (3.2 cents) and `gpt-6.2-sol` blocked. Security stays `gpt-6.2-sol`. On ten subtle planted holes, two runs each, both models found the hole every time; Sol blocked 18 of 20 and Luna 16 of 20 (the rest were rated medium), and neither blocked a safe look-alike. On real PRs Luna never mentioned an access-control hole that Sol found in one run of three. `fireworks/glm-5p3-flash` mostly times out; `fireworks/minimax-m4` returned empty findings.
+
 Known limit: SFTP bypasses the login shell, so a stolen trigger key can write files in that user's home. Nothing there is trusted.
 
 ## 9. Retire the Mac daemon
