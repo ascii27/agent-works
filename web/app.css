@@ -269,3 +269,25 @@ code { font: .9em var(--mono); color: var(--safety); }
   .lanes { grid-template-columns: minmax(0, 1fr); }
   .lane { min-height: 200px; }
 }
+
+/* Reviewers (ASC-117) */
+.tab[hidden] { display: none; }
+.verdicts { margin: 0; padding-left: 18px; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+.verdicts b { color: var(--ink); font-weight: 600; }
+.rev { border-left: 4px solid var(--edge); background: var(--plate); border-radius: 4px; padding: 12px 14px; margin: 12px 0; display: grid; gap: 6px; }
+.rev.pass { border-left-color: var(--go); }
+.rev.fail { border-left-color: var(--red); }
+.rev.error { border-left-color: var(--beacon); }
+.rev.running { border-left-color: var(--safety); }
+.rev h3 { margin: 0; font: 700 16px/1.2 var(--sans); display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.rev .verdict { font-weight: 600; font-size: 13px; color: var(--muted); }
+.rev p { margin: 0; overflow-wrap: anywhere; }
+.rev .step { font-family: var(--mono); font-size: 12px; }
+.issues { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 12px; }
+.issues li { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 10px; }
+.issues b { display: block; overflow-wrap: anywhere; }
+.issues code { font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.issues p { font-size: 14px; color: var(--muted); }
+.sev { font-size: 12px; font-weight: 700; text-align: center; border: 1px solid currentColor; border-radius: 3px; padding: 2px 0; align-self: start; color: var(--muted); }
+.sev.high { color: #ffb3ad; }
+.sev.medium { color: var(--safety); }

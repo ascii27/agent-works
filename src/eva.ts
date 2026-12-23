@@ -34,6 +34,7 @@
 import { createHash } from "node:crypto";
 import type { SlackConfig } from "./config.ts";
 import type { Ticket, TicketState } from "./store.ts";
+import { REVIEW_ALERTS, reviewAllowsShip } from "./reviews.ts";
 import { summarizeTool } from "./transcript.ts";
 import { decodeSlackText, escapeSlackText, type SlackMessage } from "./slack.ts";
 
@@ -52,6 +53,7 @@ export type EvaKind =
   // Status only (ASC-98): Eva keeps track, Michael isn't needed.
   | "started" // the agent's session is up and working on the ticket
   | "deploy_started"
+  | "review_failed" // the reviewers found problems; the agent is fixing them
   | "shipping" // queued to rebase, wait for CI and merge
   | "progress"; // the agent's own update (`harness note`/`progress`), or a heartbeat after a quiet spell
 
@@ -59,7 +61,7 @@ export type EvaKind =
 const NEEDS_YOU: EvaKind[] = ["question", "permission", "waiting", "attention", "failed"];
 
 /** Kinds that only keep Eva informed: nothing is needed from Michael. */
-export const STATUS_ONLY: EvaKind[] = ["started", "deploy_started", "shipping", "progress"];
+export const STATUS_ONLY: EvaKind[] = ["started", "deploy_started", "review_failed", "shipping", "progress"];
 
 export interface EvaEvent {
   ticket: string;
@@ -135,8 +137,8 @@ function parseAskJson(ask: string | null): any {
   }
 }
 
-/** What a change to a ticket means for Eva, or null if it means nothing. */
-export function classify(before: Ticket | undefined, after: Ticket, at: number): EvaEvent | null {
+/** What a change to a ticket means for Eva, or null if it means nothing. `findings` are the reviewers' issue titles. */
+export function classify(before: Ticket | undefined, after: Ticket, at: number, findings: string[] = []): EvaEvent | null {
   const ev = (kind: EvaKind, summary: string, detail: string[] = []): EvaEvent => ({ ticket: after.identifier, kind, summary, detail, alert: after.alert, at });
   const moved = before?.state !== after.state;
 
@@ -148,10 +150,19 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
     return ev("ship_halted", `shipping stopped: ${after.note ?? "unknown reason"}`);
   }
   // A deploy that failed lands in verifying too, with an alert: that is a failure to flag, not a review (ASC-109).
-  if (moved && after.state === "verifying" && !after.alert && ["publishing", "waiting_deploy", "deploying"].includes(before?.state ?? "")) {
+  // With reviewers, a ticket is ready only once they pass, which can come after it reached verifying (ASC-117).
+  const arrived = moved && ["publishing", "waiting_deploy", "deploying"].includes(before?.state ?? "");
+  const passed = !moved && !!before && !reviewAllowsShip(before);
+  if (after.state === "verifying" && !after.alert && reviewAllowsShip(after) && (arrived || passed)) {
     const where = [after.deploy_url && `deployed at ${after.deploy_url}`, after.pr_url && `PR ${after.pr_url}`].filter(Boolean).join(", ");
     // The deploy stage's outcome goes in the review post (ASC-107): what landed and how it was checked, or why nothing was deployed.
-    return ev("review", `ready for Michael to verify${where ? ` — ${where}` : ""}`, after.deploy_result ? [`Deploy: ${clip(after.deploy_result, 500)}`] : []);
+    return ev("review", `ready for Michael to verify${where ? ` — ${where}` : ""}`, [
+      ...(after.deploy_result ? [`Deploy: ${clip(after.deploy_result, 500)}`] : []),
+      ...(after.review === "pass" ? ["Reviewers: security pass, quality pass"] : after.review === "overridden" ? ["Reviewers: overridden by Michael"] : []),
+    ]);
+  }
+  if (after.review === "fail" && before?.review !== "fail" && !["merge_queued", "merging"].includes(after.state) && !after.alert) {
+    return ev("review_failed", "failed review; its agent is told what to fix", [...new Set(findings)].slice(0, 10).map((f) => `- ${clip(f, 200)}`));
   }
 
   if (!after.alert || after.alert === before?.alert) return null;
@@ -175,7 +186,7 @@ export function classify(before: Ticket | undefined, after: Ticket, at: number):
     return ev("permission", `needs permission to use ${ask.tool} and is blocked until someone approves`, [what]);
   }
   if (after.alert === AGENT_STOPPED_ALERT) return ev("waiting", "stopped and is waiting for Michael");
-  return ev("attention", after.alert);
+  return ev("attention", after.alert, REVIEW_ALERTS.includes(after.alert) ? ["Michael can run the reviewers again, or ship anyway with a reason, on the board."] : []);
 }
 
 /** An event is worth telling only while it is still true. */
@@ -185,7 +196,8 @@ export function stillTrue(e: EvaEvent, now: Ticket | undefined): boolean {
   // A milestone that's already behind it (deployed, merged) is covered by the newer event.
   if (e.kind === "deploy_started") return now.state === "deploying";
   if (e.kind === "shipping") return now.state === "merge_queued" || now.state === "merging";
-  if (e.kind === "review") return now.state === "verifying";
+  if (e.kind === "review") return now.state === "verifying" && reviewAllowsShip(now);
+  if (e.kind === "review_failed") return now.review === "fail";
   return true;
 }
 
@@ -248,6 +260,8 @@ export function phase(t: Ticket): string {
     case "deploying":
       return "working — deploying";
     case "verifying":
+      if (t.review === "running") return "in review — reviewers are checking the change";
+      if (t.review === "fail") return "in review — the agent is fixing what the reviewers found";
       return t.busy ? "in review — working on feedback" : "in review — waiting for Michael to verify";
     case "merge_queued":
     case "merging":
@@ -273,10 +287,10 @@ export function statusSnapshot(t: Ticket, lastWords: string | null, asked: boole
 /**
  * The ref that ships a ticket in review: it changes with every pushed commit, so Michael's yes
  * covers exactly the version he was shown. Null while there is nothing to ship (not in review, or
- * the agent is still working on feedback).
+ * the agent is still working on feedback, or the reviewers haven't passed it).
  */
 export function shipRef(t: Ticket): string | null {
-  if (t.state !== "verifying" || t.busy || t.ask) return null;
+  if (t.state !== "verifying" || t.busy || t.ask || !reviewAllowsShip(t)) return null;
   return "s" + createHash("sha256").update(`${t.identifier}:${t.last_pushed_sha ?? ""}`).digest("hex").slice(0, 5);
 }
 
@@ -452,6 +466,8 @@ export function denyOption(choices: { n: number; label: string }[]): number | nu
 // ---- the effectful shell ---------------------------------------------------
 
 export interface EvaDeps {
+  /** Titles of what the reviewers found on the ticket's current commit. */
+  findings?: (t: Ticket) => string[];
   cfg: () => SlackConfig;
   botToken: () => string | undefined;
   now: () => number;
@@ -491,7 +507,7 @@ export class EvaNotifier {
   /** Every ticket update, before and after. Cheap when Slack is off or nothing interesting changed. */
   onChange(before: Ticket | undefined, after: Ticket): void {
     if (!slackEnabled(this.d.cfg(), this.d.botToken())) return;
-    const e = classify(before, after, this.d.now());
+    const e = classify(before, after, this.d.now(), after.review === "fail" ? this.d.findings?.(after) : []);
     if (e) this.pending = addEvent(this.pending, e);
     // Also when nothing new happened: an agent that just stopped releases its held review post.
     this.arm();
@@ -693,7 +709,12 @@ export class EvaInbox {
   private async ship(t: Ticket, who: string, x: Extract<Directive, { kind: "ship" }>): Promise<{ ok: boolean; text: string }> {
     const now = shipRef(t);
     if (!now) {
-      const why = t.state === "verifying" ? "its agent is still working" : `it is ${phase(t)}`;
+      const why =
+        t.state !== "verifying" ? `it is ${phase(t)}`
+        : t.review === "running" ? "the reviewers are still checking it"
+        : t.review === "fail" ? "the reviewers found problems in it"
+        : t.review === "error" ? "the reviewers couldn't check it"
+        : "its agent is still working";
       return { ok: false, text: `${t.identifier} can't ship now: ${why}. Nothing was done.` };
     }
     if (!x.ref) return { ok: false, text: `Shipping needs the ref, so it is always explicit: \`[[ship #${now}]]\`, after Michael says yes. Nothing was done.` };

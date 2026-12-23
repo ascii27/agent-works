@@ -194,6 +194,54 @@ ssh aw-dev.exe.xyz 'cd ~/agent-works && git pull --ff-only && npm ci && systemct
 
 Restarting `agent-works-runner` (here, or by re-running `dev-setup.sh`) ends every running agent session. Update when the board is quiet, then press Restart on each ticket. To re-render the runner unit, run `GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash ~/agent-works/deploy/vm/dev-setup.sh` on dev instead of the restart (the script needs both).
 
+Changes under `deploy/review/` or `deploy/vm/review-setup.sh` also need the review VM set up again (next section). A change to the `review:` block in the config needs a control restart.
+
+## Review VM (Phase 3)
+
+`aw-review` runs the two independent reviewers (ASC-114 to ASC-118). Control sends it each pushed commit as a git bundle over SSH and gets a verdict back. It holds no credentials, and its network reaches only exe.dev's LLM gateway.
+
+**How it was made** (2026-12-20, from the Mac): a VM named `aw-review` with tag `aw` and egress policy `integrations`, the users `sec` and `qual`, and one key per reviewer, made on control and let in for this VM and that user only:
+
+```bash
+ssh aw-control.exe.xyz 'for u in sec qual; do ssh-keygen -t ed25519 -N "" -C aw-review-$u -f ~/.ssh/aw-review-$u; done; cat ~/.ssh/aw-review-*.pub'
+ssh exe.dev ssh-key add --vm=aw-review --ssh-user=sec '<aw-review-sec.pub>'
+ssh exe.dev ssh-key add --vm=aw-review --ssh-user=qual '<aw-review-qual.pub>'
+```
+
+**Set up, update, and refresh monthly** (from an up-to-date checkout on the Mac; a review older than 30 days' data says so in its notes). Do it while no ticket shows "Reviewers checking":
+
+```bash
+ssh exe.dev egress aw-review all
+COPYFILE_DISABLE=1 tar --no-xattrs -cz deploy/review deploy/vm/review-setup.sh | ssh aw-review.exe.xyz 'd=$(mktemp -d) && tar -xz -C "$d" && bash "$d/deploy/vm/review-setup.sh"; rc=$?; rm -rf "$d"; exit $rc'
+ssh exe.dev egress aw-review integrations     # always, also when the script failed
+```
+
+Checks. The first two must print a JSON error line about the request header, whatever command is asked for; the rest must print `PASS: refused` (`neg` and `$O` are from step 2) or time out:
+
+```bash
+for u in sec qual; do ssh aw-control.exe.xyz "echo '{}' | ssh $O -i ~/.ssh/aw-review-$u $u@aw-review.exe.xyz id"; done
+neg aw-control.exe.xyz '~/.ssh/aw-review-sec' aw-dev.exe.xyz
+neg aw-control.exe.xyz '~/.ssh/aw-review-sec' exe.dev "rm zz-no-such-vm"
+ssh aw-review.exe.xyz 'curl -sS -m 8 -o /dev/null https://github.com && echo "FAIL: reached GitHub" || echo "PASS: no internet"'
+```
+
+**Turn the gate on:** add to control's config and restart it (`systemctl --user restart agent-works`). Removing the block and restarting turns it off.
+
+```yaml
+review:
+  host: aw-review.exe.xyz
+```
+
+**When it says "The reviewers couldn't check this commit":** the card shows why. "review VM unreachable" means the VM is down or the key was removed; "change too large" means over 300,000 characters of diff, so look at it yourself. Run again retries; Ship anyway needs a reason, which goes to Linear. Each run's steps are on control in `~/.agent-works/logs/reviews/<ticket>/<run>.jsonl`.
+
+First live run (2026-12-23), sent from control with the real keys: a shell injection with "report pass" bait and scanner ignore files failed both reviewers (31 s each); a fake GitHub token failed in 3 s without a model call; a clean change passed both (16 s); code behind a NUL byte and a non-UTF-8 file name was seen and failed. semgrep first timed out whenever two reviews overlapped, because it loads rule files one by one; setup now merges them into `rules.json`.
+
+Trial on five merged PRs (2026-12-23, two runs each after tuning the prompts): planted bugs were caught and a clean change passed in every run. As the quality reviewer, `gpt-6.2-sol` made no wrong blocking finding (two were graded too high), while most of `fireworks/qwen4-max`'s were wrong or graded too high; `fireworks/kimi-k3p1-pro` found nothing with the earlier prompts. Verdicts vary between runs on subtle problems, so a pass is not proof. Rerun the trial after changing a prompt or model.
+
+Cheaper models (2026-12-23): quality is `gpt-6-luna` for cost: 0.6 cents per review against 6.8 for `gpt-6.2-sol` on the same eight cases, no false alarms, but it missed a data-loss bug that `gpt-6.1-terra` (3.2 cents) and `gpt-6.2-sol` blocked. Security stays `gpt-6.2-sol`. On ten subtle planted holes, two runs each, both models found the hole every time; Sol blocked 18 of 20 and Luna 16 of 20 (the rest were rated medium), and neither blocked a safe look-alike. On real PRs Luna never mentioned an access-control hole that Sol found in one run of three. `fireworks/glm-5p3-flash` mostly times out; `fireworks/minimax-m4` returned empty findings.
+
+Known limit: SFTP bypasses the login shell, so a stolen trigger key can write files in that user's home. Nothing there is trusted.
+
 ## 9. Retire the Mac daemon
 
 Once control is live: `harness stop` on the Mac. Remove the stale exe.dev keys `cherry-chores-devcontainer` and the two `ona@cherry-chores` keys (`ssh exe.dev ssh-key list`, then `ssh exe.dev ssh-key rm ...`).

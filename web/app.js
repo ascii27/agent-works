@@ -272,7 +272,7 @@ function renderLanes() {
 
 // ------------------------------------------------------------------ cards
 
-const PRIORITY = { question: 0, permission: 0, trouble: 1, reply: 2, review: 3 };
+const PRIORITY = { question: 0, permission: 0, trouble: 1, review_blocked: 1, reply: 2, review: 3 };
 
 function cardTitle(t) {
   switch (t.card.kind) {
@@ -282,6 +282,8 @@ function cardTitle(t) {
       return `${t.identifier} ${t.status.charAt(0).toLowerCase()}${t.status.slice(1)}`;
     case "review":
       return t.deployUrl ? `${t.identifier} is ready for you to try` : `${t.identifier} is ready for review`;
+    case "review_blocked":
+      return `${t.identifier} is held up in review`;
     case "reply":
       return `${t.identifier} is waiting for your reply`;
     default:
@@ -475,7 +477,56 @@ function troubleCard(t) {
   return el;
 }
 
-const CARD = { question: questionCard, permission: permissionCard, review: reviewCard, reply: replyCard, trouble: troubleCard };
+const REVIEWER = { sec: "Security", qual: "Quality" };
+const VERDICT = { running: "Checking", pass: "Passed", fail: "Failed", error: "No verdict" };
+
+/** One reviewer on the current commit. Everything it says came from a model reading untrusted code: always through esc. */
+function reviewerRow(r) {
+  const took = r.finishedAt ? `${Math.max(1, Math.round((r.finishedAt - r.startedAt) / 1000))} s` : `${ago(r.startedAt)} so far`;
+  const issues = r.issues
+    .map((i) => `<li><span class="sev ${esc(i.severity)}">${esc(i.severity)}</span><div><b>${esc(i.title)}</b><code>${esc(i.file)}:${esc(i.line)}</code><p>${esc(i.detail)}</p></div></li>`)
+    .join("");
+  return `<section class="rev ${esc(r.status)}">
+    <h3>${esc(REVIEWER[r.reviewer] ?? r.reviewer)} <span class="verdict">${esc(VERDICT[r.status] ?? r.status)}</span></h3>
+    <p class="note">${esc(r.sha.slice(0, 7))} · ${r.carried ? "same change as before the rebase" : took}</p>
+    ${r.step ? `<p class="note step">${esc(r.step)}</p>` : ""}
+    ${r.error ? `<p class="err">${esc(r.error)}</p>` : ""}
+    ${issues ? `<ul class="issues">${issues}</ul>` : r.status === "pass" ? `<p class="note">Nothing found.</p>` : ""}
+    ${r.notes.map((n) => `<p class="note">${esc(n)}</p>`).join("")}</section>`;
+}
+
+function reviewBlockedCard(t) {
+  const id = t.identifier;
+  const lines = t.reviews
+    .map((r) => {
+      const high = r.issues.filter((i) => i.severity === "high");
+      const why = r.error ?? high.map((i) => i.title).join("; ");
+      return `<li><b>${esc(REVIEWER[r.reviewer] ?? r.reviewer)}: ${esc((VERDICT[r.status] ?? r.status).toLowerCase())}</b>${why ? ` · ${esc(why)}` : ""}</li>`;
+    })
+    .join("");
+  const el = cardShell(
+    t,
+    `<p class="q">${esc(t.card.message)}</p>${lines ? `<ul class="verdicts">${lines}</ul>` : ""}
+    <div class="row"><button class="btn" data-findings>See findings</button><button class="btn" data-again>Run again</button><button class="btn warn" data-anyway>Ship anyway</button></div>
+    <div class="reply" data-reason hidden><textarea rows="1" aria-label="Why ship it without a pass?" placeholder="Why ship it without a pass?"></textarea><button class="btn warn">Ship anyway</button></div>`,
+  );
+  $("[data-findings]", el).onclick = () => openDrawer(id, "reviews");
+  $("[data-again]", el).onclick = async (e) => {
+    e.target.disabled = true;
+    const r = await act({ action: "cmd", cmd: "review-again", ticket: id });
+    if (!r.ok) e.target.disabled = false;
+  };
+  const reason = $("[data-reason]", el);
+  $("[data-anyway]", el).onclick = () => {
+    reason.hidden = false;
+    $("textarea", reason).focus();
+  };
+  reason.hidden = !S.drafts.get(`${id}:override`);
+  wireReply(reason, `${id}:override`, (text) => act({ action: "cmd", cmd: "ship-override", ticket: id, reason: text, sha: t.reviews[0]?.sha }));
+  return el;
+}
+
+const CARD = { question: questionCard, permission: permissionCard, review: reviewCard, reply: replyCard, trouble: troubleCard, review_blocked: reviewBlockedCard };
 
 function renderCards() {
   const box = $("#asks");
@@ -489,7 +540,7 @@ function renderCards() {
   const els = list.map((t) => {
     const key = `${t.identifier}:${t.card.kind}`;
     keep.add(key);
-    const sig = JSON.stringify([t.card, t.face, t.status, colorOf(t.project)]);
+    const sig = JSON.stringify([t.card, t.face, t.status, colorOf(t.project), t.card.kind === "review_blocked" ? t.reviews : null]);
     const hit = S.cards.get(key);
     if (hit?.sig === sig) return hit.el;
     // Don't swap a card out from under someone who's typing in it.
@@ -520,7 +571,7 @@ const PIPE = ["building", "deploying", "review", "shipping"];
 function renderDrawerHead() {
   const t = ticketById(S.openId);
   if (!t) return;
-  const sig = JSON.stringify([t.face, t.status, t.stage, t.prUrl, t.deployUrl, t.state, t.busy, colorOf(t.project)]);
+  const sig = JSON.stringify([t.face, t.status, t.stage, t.prUrl, t.deployUrl, t.state, t.busy, t.canShip, colorOf(t.project)]);
   const head = $("#d-head");
   if (head.dataset.sig === sig) return;
   head.dataset.sig = sig;
@@ -547,7 +598,7 @@ function renderDrawerHead() {
   const cmd = (c) => () => act({ action: "cmd", cmd: c, ticket: t.identifier });
   // Stop ends the agent's current turn; the session stays up for your next message.
   if (t.busy && t.hasSession) add("Stop", "no", cmd("interrupt"));
-  if (t.stage === "review") add("Ship it", "go", cmd("ship"), true);
+  if (t.stage === "review" && t.canShip) add("Ship it", "go", cmd("ship"), true);
   if (t.state === "verifying" && t.deployUrl) add("Redeploy", "", cmd("deploy"));
   if (t.state === "waiting_deploy") add("Deploy this now", "warn", cmd("take-deploy"));
   if (["paused", "failed"].includes(t.state) || t.status === "Session stopped") add("Restart", "warn", cmd("restart"));
@@ -565,6 +616,8 @@ function openDrawer(id, tab) {
   $("#composer-text").value = S.drafts.get(`${id}:composer`) ?? "";
   renderDrawerHead();
   renderFiles();
+  $("#p-reviews").dataset.sig = "";
+  renderReviews();
   setTab(tab ?? "activity");
   renderLanes();
 }
@@ -580,7 +633,7 @@ function closeDrawer() {
 function setTab(tab) {
   S.tab = tab;
   document.querySelectorAll(".tab").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
-  for (const k of ["activity", "files"]) $(`#p-${k}`).hidden = k !== tab;
+  for (const k of ["activity", "files", "reviews"]) $(`#p-${k}`).hidden = k !== tab;
   if (tab === "activity") startActivity();
   else stopActivity();
 }
@@ -591,6 +644,18 @@ function renderFiles() {
   $("#p-files").innerHTML = t.touched.length
     ? `<p class="note">Files this branch changes compared with its base.</p><ul class="files">${t.touched.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>`
     : `<p class="note">No files changed yet.</p>`;
+}
+
+function renderReviews() {
+  const t = ticketById(S.openId);
+  if (!t) return;
+  $(`[data-tab="reviews"]`).hidden = !t.reviews.length;
+  if (!t.reviews.length && S.tab === "reviews") setTab("activity");
+  const pane = $("#p-reviews");
+  const html = `<p class="note">Two independent reviewers check every push. It ships once both pass.</p>${t.reviews.map(reviewerRow).join("")}`;
+  if (pane.dataset.sig === html) return;
+  pane.dataset.sig = html;
+  pane.innerHTML = html;
 }
 
 function toolRow(x) {
@@ -673,6 +738,7 @@ function render() {
     else {
       renderDrawerHead();
       renderFiles();
+      renderReviews();
     }
   }
 }

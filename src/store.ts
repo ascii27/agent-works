@@ -58,6 +58,7 @@ export interface Ticket {
   /** When Agent Works last posted in this ticket's thread (ms); heartbeats count from it. */
   slack_posted_at: number | null;
   last_pushed_sha: string | null;
+  review: ReviewState | null;
   touched: string; // JSON string[]
   /** 1 when the worktree's CLAUDE.md has a Deploy section; refreshed at start and on each stop, so reads skip the agent machine. */
   deployable: number;
@@ -67,6 +68,35 @@ export interface Ticket {
   last_stop_at: number | null;
   created_at: number;
   updated_at: number;
+}
+
+/** The reviewers' verdict on last_pushed_sha; null when the gate is off or nothing was pushed yet (ASC-117). */
+export type ReviewState = "running" | "pass" | "fail" | "error" | "overridden";
+export type Reviewer = "sec" | "qual";
+export interface Issue {
+  severity: "high" | "medium" | "low";
+  file: string;
+  line: number;
+  title: string;
+  detail: string;
+}
+/** One reviewer's run on one commit. */
+export interface ReviewRun {
+  id: number;
+  ticket: string;
+  reviewer: Reviewer;
+  sha: string;
+  base: string;
+  /** git patch-id of base..sha: a verdict carries to a rebased commit with the same one. */
+  patch_id: string;
+  status: "running" | "pass" | "fail" | "error" | "superseded";
+  issues: Issue[];
+  error: string | null;
+  meta: Record<string, unknown>;
+  /** The run this verdict was copied from, when the diff was unchanged by a rebase. */
+  carried_from: number | null;
+  started_at: number;
+  finished_at: number | null;
 }
 
 export interface Nudge {
@@ -121,6 +151,7 @@ export class Store {
         slack_ask_ref TEXT,
         slack_posted_at INTEGER,
         last_pushed_sha TEXT,
+        review TEXT,
         touched TEXT NOT NULL DEFAULT '[]',
         deployable INTEGER NOT NULL DEFAULT 0,
         desc_hash TEXT,
@@ -154,6 +185,26 @@ export class Store {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket TEXT NOT NULL,
+        reviewer TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        base TEXT NOT NULL,
+        patch_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        issues TEXT NOT NULL,
+        error TEXT,
+        meta TEXT NOT NULL,
+        carried_from INTEGER,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS reviews_ticket ON reviews (ticket, id);
+      CREATE TABLE IF NOT EXISTS review_overrides (
+        ticket TEXT NOT NULL, sha TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (ticket, sha)
+      );
     `);
     this.migrate();
   }
@@ -172,6 +223,7 @@ export class Store {
     if (!cols("tickets").includes("slack_ts")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ts TEXT");
     if (!cols("tickets").includes("slack_ask_ref")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_ask_ref TEXT");
     if (!cols("tickets").includes("slack_posted_at")) this.db.exec("ALTER TABLE tickets ADD COLUMN slack_posted_at INTEGER");
+    if (!cols("tickets").includes("review")) this.db.exec("ALTER TABLE tickets ADD COLUMN review TEXT");
     if (cols("leases").includes("vm")) {
       // Leases used to be keyed by exe.dev VM; they're now per repo. They're transient, so start fresh.
       this.db.exec("DROP TABLE leases; CREATE TABLE leases (repo TEXT PRIMARY KEY, holder TEXT, updated_at INTEGER NOT NULL);");
@@ -241,6 +293,46 @@ export class Store {
   markNudgesDelivered(ids: number[]): void {
     const stmt = this.db.prepare("UPDATE nudges SET delivered_at = ? WHERE id = ?");
     for (const id of ids) stmt.run(Date.now(), id);
+  }
+
+  // ---- reviews ----
+  private reviewRow(r: Record<string, unknown>): ReviewRun {
+    return { ...r, issues: JSON.parse(r.issues as string), meta: JSON.parse(r.meta as string) } as ReviewRun;
+  }
+  getReview(id: number): ReviewRun | undefined {
+    const r = this.db.prepare("SELECT * FROM reviews WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return this.reviewRow(r);
+  }
+  addReview(r: Omit<ReviewRun, "id">): ReviewRun {
+    const row = { ...r, issues: JSON.stringify(r.issues), meta: JSON.stringify(r.meta) };
+    const cols = Object.keys(row);
+    const done = this.db
+      .prepare(`INSERT INTO reviews (${cols.join(",")}) VALUES (${cols.map((c) => "@" + c).join(",")})`)
+      .run(row as any);
+    return this.getReview(Number(done.lastInsertRowid))!;
+  }
+  updateReview(id: number, patch: Partial<Omit<ReviewRun, "id">>): ReviewRun {
+    const row: Record<string, unknown> = { ...patch };
+    if (patch.issues) row.issues = JSON.stringify(patch.issues);
+    if (patch.meta) row.meta = JSON.stringify(patch.meta);
+    const sets = Object.keys(row).map((k) => `${k} = @${k}`).join(", ");
+    if (sets) this.db.prepare(`UPDATE reviews SET ${sets} WHERE id = @__id`).run({ ...row, __id: id } as any);
+    return this.getReview(id)!;
+  }
+  /** Every run on the ticket, newest first. */
+  reviewsFor(ticket: string): ReviewRun[] {
+    return (this.db.prepare("SELECT * FROM reviews WHERE ticket = ? ORDER BY id DESC").all(ticket) as Record<string, unknown>[]).map((r) => this.reviewRow(r));
+  }
+  addOverride(ticket: string, sha: string, reason: string): void {
+    this.db
+      .prepare("INSERT INTO review_overrides (ticket, sha, reason, at) VALUES (?, ?, ?, ?) ON CONFLICT(ticket, sha) DO UPDATE SET reason = excluded.reason, at = excluded.at")
+      .run(ticket, sha, reason, Date.now());
+  }
+  /** Michael's reason for shipping this commit without a pass, or null. */
+  overrideFor(ticket: string, sha: string): string | null {
+    const r = this.db.prepare("SELECT reason FROM review_overrides WHERE ticket = ? AND sha = ?").get(ticket, sha) as { reason: string } | undefined;
+    return r?.reason ?? null;
   }
 
   // ---- leases ----

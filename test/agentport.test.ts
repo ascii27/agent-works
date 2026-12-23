@@ -71,7 +71,7 @@ test("Mac mode agents keep ship and deploy; on the dev VM they are refused", asy
   try {
     assert.deepEqual((await call(m.port, "POST", "/cmd", { cmd: "ship", ticket: "TF-1", args: [] })).body, { ok: true, message: "shipped" });
     assert.deepEqual((await call(m.port, "POST", "/cmd", { cmd: "deploy", ticket: "TF-1", args: [] })).body, { ok: true, message: "deployed" });
-    assert.equal((await call(m.port, "POST", "/cmd", { cmd: "abandon", ticket: "TF-1", args: [] })).code, 403);
+    for (const cmd of ["abandon", "ship-override", "review-again"]) assert.equal((await call(m.port, "POST", "/cmd", { cmd, ticket: "TF-1", args: ["why"] })).code, 403, cmd);
     assert.deepEqual(mac.calls, ["ship TF-1", "deploy TF-1"]);
   } finally {
     m.server.close();
@@ -122,6 +122,8 @@ test("the brief on the dev VM points the agent at the shared Playwright install"
   assert.match(dev, /Don't install Playwright, browsers or system packages yourself/);
   assert.match(dev, /other worktrees\.\n- Browser checks:[\s\S]*yourself\.\n\n## Sibling work/);
   const mac = buildBrief({ ...a, remote: false });
+  assert.match(buildBrief({ ...a, remote: true, reviewed: true }), /two independent reviewers/i);
+  assert.doesNotMatch(dev, /independent reviewers/i);
   assert.doesNotMatch(mac, /Browser checks/);
   assert.match(mac, /other worktrees\.\n\n## Sibling work/);
 });

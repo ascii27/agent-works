@@ -65,3 +65,12 @@ test("a project can name only its GitHub repo: the clone goes under ~/.agent-wor
   assert.throws(() => normalizeConfig({ projects: { X: {} } }), /needs a `github:` repo/);
   assert.throws(() => normalizeConfig({ projects: { X: { github: "nope" } } }), /owner\/name/);
 });
+
+test("review: off without a block, defaults with a host, an error without one", () => {
+  assert.equal(normalizeConfig({ projects }).review, null);
+  assert.deepEqual(normalizeConfig({ projects, review: { host: " aw-review.exe.xyz " } }).review, {
+    host: "aw-review.exe.xyz", keyDir: join(homedir(), ".ssh"), models: { sec: "gpt-6.2-sol", qual: "gpt-6-luna" }, timeoutMin: 10, maxConcurrent: 2,
+  });
+  assert.equal(normalizeConfig({ projects, review: { host: "h", models: { qual: "m" } } }).review!.models.qual, "m");
+  assert.throws(() => normalizeConfig({ projects, review: {} }), /harness config: review needs host/);
+});

@@ -28,6 +28,7 @@ import {
   type AgentControls,
   type EvaEvent,
 } from "../src/eva.ts";
+import { REVIEW_ERROR_ALERT } from "../src/reviews.ts";
 import { SocketMode, checkSlack, decodeSlackText, readFrame, type SlackMessage } from "../src/slack.ts";
 
 function ticket(patch: Partial<Ticket> = {}): Ticket {
@@ -51,6 +52,7 @@ function ticket(patch: Partial<Ticket> = {}): Ticket {
     last_deployed_sha: null,
     deploy_url: null,
     deploy_result: null,
+    review: null,
     pane_id: "%1",
     transcript_path: null,
     ask: null,
@@ -757,4 +759,65 @@ test("statusSnapshot: a ticket in review says how to ship it", () => {
   const t = ticket({ state: "verifying", busy: 0, last_pushed_sha: "abc" });
   assert.match(statusSnapshot(t, null, false), new RegExp(`\\[\\[ship #${shipRef(t)}\\]\\]`));
   assert.doesNotMatch(statusSnapshot(ticket(), null, false), /\[\[ship/);
+});
+
+// ---------------------------------------------------------------- reviewers (ASC-117)
+
+test("reviewers: the review post waits for their pass, and says so", () => {
+  const pub = ticket({ state: "publishing", review: "running" });
+  const running = ticket({ state: "verifying", review: "running", last_pushed_sha: "a" });
+  assert.equal(classify(pub, running, 1), null);
+  const pass = { ...running, review: "pass" as const };
+  const e = classify(running, pass, 1)!;
+  assert.equal(e.kind, "review"); assert.ok(e.detail.includes("Reviewers: security pass, quality pass"));
+  assert.equal(classify({ ...pass, busy: 1 }, { ...pass, busy: 0 }, 1), null); // once
+  assert.equal(classify(ticket({ state: "deploying", review: "pass" }), pass, 1)?.kind, "review");
+  assert.equal(classify(ticket({ state: "deploying", review: "running" }), ticket({ state: "deploying", review: "pass" }), 1), null);
+  assert.equal(stillTrue(e, pass), true); assert.equal(stillTrue(e, { ...pass, review: "running" }), false);
+});
+
+test("reviewers: a new push after a pass posts again, with a new ship ref", () => {
+  const one = ticket({ state: "verifying", busy: 0, review: "pass", last_pushed_sha: "a" });
+  const two = { ...one, last_pushed_sha: "b", review: "running" as const };
+  assert.equal(classify(one, two, 1), null); assert.equal(shipRef(two), null);
+  const three = { ...two, review: "pass" as const };
+  assert.equal(classify(two, three, 1)?.kind, "review"); assert.notEqual(shipRef(three), shipRef(one));
+});
+
+test("reviewers: a fail is status only, with titles and no details", () => {
+  const running = ticket({ state: "verifying", review: "running" }), fail = ticket({ state: "verifying", review: "fail" });
+  const e = classify(running, fail, 1, ["Shell injection (server.js)"])!;
+  assert.equal(e.kind, "review_failed"); assert.deepEqual(e.detail, ["- Shell injection (server.js)"]);
+  const msg = ticketMessage({ ticket: fail, events: [e], lastWords: "x", eva: "UEVA" });
+  assert.match(msg, /Status only/); assert.doesNotMatch(msg, /ship #/);
+  assert.equal(stillTrue(e, { ...fail, review: "running" }), false);
+  assert.equal(classify({ ...running, state: "merging" }, { ...fail, state: "merging" }, 1), null); // the halted ship says it
+});
+
+test("reviewers: nothing ships from Slack without a pass", () => {
+  const t = ticket({ state: "verifying", busy: 0, last_pushed_sha: "a" });
+  assert.ok(shipRef(t));
+  for (const r of ["running", "fail", "error"] as const) assert.equal(shipRef({ ...t, review: r }), null, r);
+  assert.equal(shipRef({ ...t, review: "pass" }), shipRef(t)); assert.ok(shipRef({ ...t, review: "overridden" }));
+  assert.match(phase({ ...t, review: "running" }), /^in review — reviewers/); assert.match(phase({ ...t, review: "fail" }), /^in review — .*reviewer/);
+});
+
+test("reviewers: alerts tell Eva the choice is on the board", () => {
+  const t = ticket({ state: "verifying", busy: 0, review: "error" });
+  const e = classify(t, { ...t, alert: REVIEW_ERROR_ALERT }, 1)!;
+  assert.equal(e.kind, "attention"); assert.match(e.detail.join(" "), /board/);
+});
+
+test("inbox: a ship ref that was valid is refused while the reviewers check a newer push, or failed it", async () => {
+  const review = ticket({ state: "verifying", busy: 0, review: "pass", last_pushed_sha: "abc" });
+  const x = slack();
+  x.change(ticket({ state: "publishing" }), review);
+  await x.n.flush();
+  const ref = shipRef(review)!;
+  for (const [r, why] of [["running", /reviewers are still checking/], ["fail", /reviewers found problems/]] as const) {
+    x.rows.set("ASC-1", { ...x.rows.get("ASC-1")!, review: r });
+    await x.inbox.handle(x.reply(`[[ship #${ref}]]`, "UEVA"));
+    assert.match(x.posts.at(-1)!.text, why);
+  }
+  assert.ok(!x.calls.some((c) => /ship/.test(String(c))));
 });

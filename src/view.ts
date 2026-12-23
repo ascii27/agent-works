@@ -1,4 +1,5 @@
-import type { Ticket } from "./store.ts";
+import type { Issue, Reviewer, ReviewRun, Ticket } from "./store.ts";
+import { REVIEW_ALERTS, reviewAllowsShip } from "./reviews.ts";
 import { AGENT_STOPPED_ALERT, SESSION_DOWN_ALERT, parseAsk, type Ask } from "./harness.ts";
 
 /** Where a ticket stands on the production line in the web UI. */
@@ -11,7 +12,32 @@ export type Card =
   | { kind: "permission"; tool: string; input: Record<string, unknown>; options: { n: number; label: string }[] }
   | { kind: "review"; url: string | null; prUrl: string | null; message: string | null; deployNote: string | null }
   | { kind: "reply"; message: string | null }
-  | { kind: "trouble"; message: string; canRestart: boolean };
+  | { kind: "trouble"; message: string; canRestart: boolean }
+  /** Reviewer trouble: Run again, or Ship anyway with a reason. */
+  | { kind: "review_blocked"; message: string };
+
+/** One reviewer's run on the current commit. */
+export interface ReviewView {
+  reviewer: Reviewer;
+  status: ReviewRun["status"];
+  sha: string;
+  issues: Issue[];
+  notes: string[];
+  error: string | null;
+  /** The verdict came from the same diff before a rebase. */
+  carried: boolean;
+  startedAt: number;
+  finishedAt: number | null;
+  /** What it is doing, while it runs. */
+  step: string | null;
+}
+
+export function reviewView(r: ReviewRun, step: string | null): ReviewView {
+  return {
+    reviewer: r.reviewer, status: r.status, sha: r.sha, issues: r.issues, notes: (r.meta.notes as string[] | undefined) ?? [], error: r.error,
+    carried: r.carried_from !== null, startedAt: r.started_at, finishedAt: r.finished_at, step,
+  };
+}
 
 export interface TicketView {
   identifier: string;
@@ -34,6 +60,10 @@ export interface TicketView {
   hasSession: boolean;
   /** The agent is mid-turn: the board shows Stop. */
   busy: boolean;
+  /** Empty without reviewers, or before the first push. */
+  reviews: ReviewView[];
+  /** The reviewers don't stand in the way of shipping. */
+  canShip: boolean;
 }
 
 export const PROJECT_COLORS = ["#4fb3ff", "#c78bff", "#ffc21a", "#5fe0c0", "#ff8fa3", "#b6e35a", "#ff9f5a", "#9fb4ff"];
@@ -71,6 +101,7 @@ export interface ViewExtras {
   permissionOptions: { n: number; label: string }[];
   /** Who holds the deploy slot in this ticket's repo. */
   deployHolder: string | null;
+  reviews: ReviewView[];
 }
 
 export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
@@ -96,6 +127,10 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     face = "alert";
     status = "Failed to start";
     card = { kind: "trouble", message: t.alert ?? "The harness couldn't start this ticket.", canRestart: true };
+  } else if (t.alert && REVIEW_ALERTS.includes(t.alert)) {
+    face = "alert";
+    status = "Reviewers need you";
+    card = { kind: "review_blocked", message: t.alert };
   } else if (t.alert) {
     face = "alert";
     status = t.alert === AGENT_STOPPED_ALERT ? "Waiting for your reply" : "Needs you";
@@ -127,9 +162,15 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
         status = x.deployHolder ? `Queued behind ${x.deployHolder}` : "Queued to deploy";
         break;
       case "verifying":
-        if (t.busy) {
+        if (t.review === "fail") {
+          face = "work";
+          status = "Fixing reviewer findings";
+        } else if (t.busy) {
           face = "work";
           status = "Working on your feedback";
+        } else if (!reviewAllowsShip(t)) {
+          face = "work";
+          status = "Reviewers checking";
         } else {
           face = "happy";
           status = t.deploy_url ? "Live · try it" : "Ready · check the PR";
@@ -175,5 +216,7 @@ export function viewTicket(t: Ticket, x: ViewExtras): TicketView {
     updatedAt: t.updated_at,
     hasSession: !["done", "abandoned", "failed"].includes(t.state),
     busy: Boolean(t.busy),
+    reviews: x.reviews,
+    canShip: reviewAllowsShip(t),
   };
 }

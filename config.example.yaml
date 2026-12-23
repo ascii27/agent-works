@@ -48,5 +48,16 @@ projects:
 # agentPort: 7879             # listener for agent hooks and commands; default: port + 1
 # publicHost: aw-control.exe.xyz   # extra Host the board accepts; default: loopback only
 
+# Two independent reviewers (security, quality) check every push on their own VM, and a ticket can't
+# ship until both pass or you override on the board. Off when unset; needs a restart to change.
+# review:
+#   host: aw-review.exe.xyz
+#   keyDir: ~/.ssh            # holds aw-review-sec and aw-review-qual
+#   models:                   # never Claude: the point is a different model from the coder's
+#     sec: gpt-6.2-sol
+#     qual: fireworks/qwen4-max
+#   timeoutMin: 10
+#   maxConcurrent: 2
+
 # Deploys are NOT configured here. A repo opts in with a "## Deploy" section in
 # its CLAUDE.md, which the ticket's agent follows — see README.
