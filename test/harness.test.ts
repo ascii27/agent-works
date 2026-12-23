@@ -740,6 +740,8 @@ test("deploy slot queues second ticket and hands over after merge; siblings get 
   await h.ship("TF-1");
   await stop("TF-1");
   await h.processMergeQueue(repo);
+  // The handover runs git in the background, which takes longer than settle() on a busy machine.
+  for (let i = 0; i < 200 && h.store.getTicket("TF-2")!.state !== "deploying"; i++) await settle();
   await settle();
   assert.equal(h.store.getTicket("TF-1")!.state, "done");
   assert.equal(h.store.leaseHolder(repo), "TF-2");
