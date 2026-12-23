@@ -173,7 +173,7 @@ test("repo config can't quiet the scanners", async () => {
   const g = got(e, "gitleaks.args").split("\n"), s = got(e, "semgrep.args").split("\n"), o = got(e, "osv-scanner.args").split("\n");
   assert.ok(g.includes("--ignore-gitleaks-allow")); assert.equal(g[g.indexOf("--config") + 1], join(e.root, "gitleaks.toml"));
   assert.equal(g[g.indexOf("--gitleaks-ignore-path") + 1], "/dev/null");
-  assert.ok(s.includes("--disable-nosem")); assert.ok(s.includes(join(e.root, "rules/javascript")));
+  assert.ok(s.includes("--disable-nosem")); assert.deepEqual(s.filter((_, i) => s[i - 1] === "--config"), [join(e.root, "rules.json")], "one merged file: loading the rule folders takes minutes on the VM");
   assert.equal(o[o.indexOf("--config") + 1], join(e.root, "osv.toml"));
   assert.match(got(e, "semgrep.files"), /server\.js/); assert.doesNotMatch(got(e, "semgrep.files"), /semgrepignore/);
 });

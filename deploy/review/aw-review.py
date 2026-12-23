@@ -13,7 +13,6 @@ TESTING = bool(ROOT)
 ROOT = ROOT or "/opt/aw-review"
 MAX_DIFF = 300_000
 SCAN_TIMEOUT, MODEL_TIMEOUT = 120, 480
-RULES = "javascript typescript python go html dockerfile generic yaml bash".split()
 LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "requirements.txt",
              "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "go.mod"}
 MEDIA = set("png jpg jpeg gif webp avif ico icns bmp tif tiff heic mp3 m4a wav ogg flac caf aac mp4 mov webm m4v "
@@ -142,9 +141,8 @@ def semgrep(repo, work, files):
         if os.path.isfile(src) and os.path.basename(f) != ".semgrepignore":
             os.makedirs(os.path.dirname(os.path.join(scan, f)), exist_ok=True)
             shutil.copyfile(src, os.path.join(scan, f))
-    configs = [a for r in RULES for a in ("--config", f"{ROOT}/rules/{r}")]
     code, out, err = run(["semgrep", "scan", "--metrics=off", "--disable-version-check", "--disable-nosem", "--no-git-ignore", "--json",
-                          *configs, "."], repo.env, scan, SCAN_TIMEOUT)
+                          "--config", f"{ROOT}/rules.json", "."], repo.env, scan, SCAN_TIMEOUT)
     if code:
         raise ReviewError(f"exit {code}: {tail(err)}")
     return [{"tool": "semgrep", "rule": r["check_id"], "file": r["path"], "line": r["start"]["line"],

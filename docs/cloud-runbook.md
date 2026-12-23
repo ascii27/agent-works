@@ -212,7 +212,7 @@ ssh exe.dev ssh-key add --vm=aw-review --ssh-user=qual '<aw-review-qual.pub>'
 
 ```bash
 ssh exe.dev egress aw-review all
-tar -cz deploy/review deploy/vm/review-setup.sh | ssh aw-review.exe.xyz 'd=$(mktemp -d) && tar -xz -C "$d" && bash "$d/deploy/vm/review-setup.sh"; rc=$?; rm -rf "$d"; exit $rc'
+COPYFILE_DISABLE=1 tar --no-xattrs -cz deploy/review deploy/vm/review-setup.sh | ssh aw-review.exe.xyz 'd=$(mktemp -d) && tar -xz -C "$d" && bash "$d/deploy/vm/review-setup.sh"; rc=$?; rm -rf "$d"; exit $rc'
 ssh exe.dev egress aw-review integrations     # always, also when the script failed
 ```
 
