@@ -16,6 +16,9 @@ import { lastAssistantText, readTimeline } from "./transcript.ts";
 import { sessionAllowRules } from "./permissions.ts";
 import { baseDeployPrompt, deployInstructions, hasDeploySection, readClaudeMds } from "./deploy.ts";
 import { localHost, shq, type Host } from "./host.ts";
+import { makeMirror } from "./mirror.ts";
+import { sshReviewers, type Reviewers } from "./reviewers.ts";
+import { coderMessage, REVIEWER_NAMES, ReviewGate } from "./reviews.ts";
 
 export interface Deps {
   linear: LinearApi;
@@ -35,6 +38,8 @@ export interface Deps {
   slackPost?: (text: string, threadTs: string | null) => Promise<string>;
   /** Builds the Socket Mode listener for Slack replies; defaults to SocketMode. */
   slackSocket?: (d: SocketDeps) => SlackSocket;
+  /** Runs one reviewer on one commit; defaults to the review VM over SSH. Used only with a `review:` config. */
+  reviewers?: Reviewers;
 }
 
 export interface SlackSocket {
@@ -99,6 +104,16 @@ export const DEPLOY_FAILED_PREFIX = "Deploy failed: ";
 /** The review post's deploy line for a repo with no Deploy section in its CLAUDE.md. */
 export const NO_DEPLOY_SECTION = "Not deployed: this repo's CLAUDE.md has no Deploy section, so there is nothing to deploy. Verify from the PR or locally.";
 export const SESSION_DOWN_ALERT = "Claude session is not running (Restart on the board)";
+/** Reviewer trouble only Michael can settle (Run again or Ship anyway on the board). */
+export const REVIEW_ERROR_ALERT = "The reviewers couldn't check this commit";
+export const REVIEW_UNFIXED_ALERT = "The agent stopped without fixing the reviewers' findings";
+export const REVIEW_ROUNDS_ALERT = "The reviewers failed this ticket three times in a row";
+export const REVIEW_ALERTS = [REVIEW_ERROR_ALERT, REVIEW_UNFIXED_ALERT, REVIEW_ROUNDS_ALERT];
+const MAX_REVIEW_ROUNDS = 3;
+const FIX_FINDINGS = "Fix these, commit, then run `harness ready`. If a finding is wrong, say which and why, and stop.";
+/** Whether the reviewers let a ticket ship: the gate is off, both passed, or Michael overrode them. */
+export const reviewAllowsShip = (t: Pick<Ticket, "review">) => t.review === null || t.review === "pass" || t.review === "overridden";
+
 /** States whose session is stopped on purpose (or never matters): its `exited` raises nothing. */
 const NO_SESSION_STATES: TicketState[] = ["done", "abandoned", "failed", "merging"];
 /** The note on a ticket whose turn the board's Stop ended. */
@@ -223,6 +238,8 @@ export class Harness {
   readonly eva: EvaNotifier;
   /** Michael's and Eva's replies in the tickets' Slack threads. */
   readonly evaInbox: EvaInbox;
+  /** The reviewers on every push; null without a `review:` config. */
+  readonly gate: ReviewGate | null;
   private slackSocket: SlackSocket | null = null;
   private makeSocket: (d: SocketDeps) => SlackSocket;
 
@@ -240,6 +257,7 @@ export class Harness {
     this.home = deps.home ?? HARNESS_HOME;
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.cloneUrl = deps.cloneUrl ?? ((slug) => `https://github.com/${slug}.git`);
+    this.gate = cfg.review ? this.makeGate(deps.reviewers ?? sshReviewers(cfg.review)) : null;
     const botToken = () => process.env.AGENT_WORKS_SLACK_BOT_TOKEN;
     const evaDeps: EvaDeps = {
       cfg: () => this.cfg.slack,
@@ -267,6 +285,90 @@ export class Harness {
         return status !== undefined && status !== "exited";
       },
     });
+  }
+
+  // ------------------------------------------------------------------ reviewers (ASC-118)
+
+  private makeGate(reviewers: Reviewers): ReviewGate {
+    const mirror = makeMirror(join(this.home, "review-mirrors"));
+    return new ReviewGate(() => this.cfg.review!, {
+      store: this.store,
+      reviewers,
+      logDir: join(this.home, "logs", "reviews"),
+      sleep: this.sleep,
+      prepare: async (t) => {
+        const project = this.project(t);
+        const slug = await this.slug(project);
+        return mirror.prepare(slug, this.cloneUrl(slug), t.branch, t.last_pushed_sha!, project.baseBranch);
+      },
+      context: async (t) => ({ description: (await this.linear.getIssue(t.linear_id)).description, ci: await this.ciState(t) }),
+      setReview: (id, review, sha) => {
+        const t = this.store.getTicket(id);
+        if (!t || t.last_pushed_sha !== sha || t.review === review) return;
+        const over = review !== "fail" && review !== "error" && t.alert && REVIEW_ALERTS.includes(t.alert);
+        this.set(id, { review, ...(over ? { alert: null } : {}) });
+        this.store.log(id, "review", `${sha.slice(0, 7)} ${review}`);
+      },
+      onSettled: (id, sha) => this.reviewSettled(id, sha),
+    });
+  }
+
+  private async ciState(t: Ticket): Promise<string> {
+    if (!t.pr_number) return "unknown";
+    const c = await this.gh.checks(await this.slug(this.project(t)), t.pr_number).catch(() => null);
+    if (!c) return "unknown";
+    return { pass: "passed", pending: "still running", none: "none", fail: `failed:\n${c.status === "fail" ? c.summary : ""}` }[c.status];
+  }
+
+  /** What pushing `head` changes on the ticket: a commit not reviewed yet starts its review. */
+  private reviewPatch(t: Ticket, head: string): Partial<Ticket> {
+    return this.gate && (head !== t.last_pushed_sha || !t.review) ? { review: "running" } : {};
+  }
+
+  private async reviewSettled(id: string, sha: string): Promise<void> {
+    const t = this.store.getTicket(id);
+    // While shipping, the merge itself waits for the verdict and acts on it.
+    if (!t || t.last_pushed_sha !== sha || ["merge_queued", "merging", "done", "abandoned"].includes(t.state)) return;
+    if (t.review === "fail" && this.gate!.failedRounds(id) < MAX_REVIEW_ROUNDS) {
+      this.nudge(id, `${this.reviewFindings(t)}\n\n${FIX_FINDINGS}`);
+      await this.deliverNudges(id);
+    } else if (!t.busy) this.flagReview(id);
+  }
+
+  private reviewFindings(t: Ticket): string {
+    return `Independent reviewers checked ${t.last_pushed_sha!.slice(0, 7)}.\n${coderMessage(this.gate!.runs(t.identifier, t.last_pushed_sha!))}`;
+  }
+
+  /** Raises the reviewer trouble Michael has to settle, if any. A busy agent's next step would clear it, so its stop raises it. */
+  private flagReview(id: string): boolean {
+    const t = this.ticket(id);
+    if (t.state !== "verifying" || t.alert) return false;
+    const rounds = t.review === "fail" && this.gate!.failedRounds(id) >= MAX_REVIEW_ROUNDS;
+    if (t.review !== "error" && !rounds) return false;
+    this.set(id, { alert: rounds ? REVIEW_ROUNDS_ALERT : REVIEW_ERROR_ALERT });
+    return true;
+  }
+
+  /** The board's Run again. */
+  async reviewAgain(id: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    if (!this.gate) return { ok: false, message: "No reviewers are configured." };
+    if (!t.last_pushed_sha) return { ok: false, message: `${id} has nothing pushed to review.` };
+    if (["merge_queued", "merging", "done", "abandoned"].includes(t.state)) return { ok: false, message: `${id} is ${t.state}.` };
+    this.gate.again(id);
+    return { ok: true, message: "The reviewers are checking it again." };
+  }
+
+  /** The board's Ship anyway: ships without a pass, keeping Michael's reason. Never offered to agents or in Slack. */
+  async shipOverride(id: string, reason: string): Promise<CmdResult> {
+    const t = this.ticket(id);
+    if (!reason.trim()) return { ok: false, message: "Say why it should ship without the reviewers' pass." };
+    if (!this.gate || reviewAllowsShip(t)) return this.ship(id);
+    if (["merge_queued", "merging", "done", "abandoned", "failed", "paused"].includes(t.state)) return { ok: false, message: `${id} is ${t.state}; cannot ship.` };
+    this.gate.override(id, reason);
+    this.store.log(id, "review-override", `${t.last_pushed_sha!.slice(0, 7)} ${reason.trim()}`);
+    await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Shipping without the reviewers' pass. Reason: ${reason.trim()}`));
+    return this.ship(id);
   }
 
   // ------------------------------------------------------------------ slack
@@ -313,13 +415,14 @@ export class Harness {
     // Project repos are expanded against dev.userHome, so they stay with the running dev until restart.
     const devChanged = JSON.stringify(next.dev) !== JSON.stringify(this.cfg.dev);
     if (devChanged) restart.push("dev", "projects");
+    if (JSON.stringify(next.review) !== JSON.stringify(this.cfg.review)) restart.push("review");
     const runningProjects = this.cfg.projects;
-    const { port, agentPort, publicHost, dev, worktreeRoot } = this.cfg;
+    const { port, agentPort, publicHost, dev, worktreeRoot, review } = this.cfg;
     Object.assign(this.cfg.claude, next.claude);
     Object.assign(this.cfg.linearStates, next.linearStates);
     Object.assign(this.cfg.slack, next.slack);
     const { claude: _c, linearStates: _l, slack: _s, ...rest } = next;
-    Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, worktreeRoot });
+    Object.assign(this.cfg, rest, { port, agentPort, publicHost, dev, worktreeRoot, review });
     if (devChanged) this.cfg.projects = runningProjects;
     return restart;
   }
@@ -431,7 +534,9 @@ export class Harness {
           if (existing && !["abandoned", "done"].includes(existing.state)) continue;
           if (existing) {
             // Moved back to Todo after being abandoned/finished: start fresh.
-            this.store.db.prepare("DELETE FROM tickets WHERE identifier = ?").run(issue.identifier);
+            for (const sql of ["DELETE FROM tickets WHERE identifier = ?", "DELETE FROM reviews WHERE ticket = ?", "DELETE FROM review_overrides WHERE ticket = ?"]) {
+              this.store.db.prepare(sql).run(issue.identifier);
+            }
           }
           if (!this.hasCapacity()) return;
           await this.startTicket(issue, project);
@@ -527,7 +632,7 @@ export class Harness {
       const hasDeploy = mds.some(hasDeploySection);
       this.store.updateTicket(id, { deployable: hasDeploy ? 1 : 0 });
       const comments = await this.linear.comments(issue.id).catch(() => []);
-      await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null, ...(this.cfg.dev ? { browserTools: join(this.cfg.dev.userHome, ".agent-works", "tools", "playwright") } : {}) }), mds);
+      await this.writeSessionFiles(t, buildBrief({ ticket: t, issue, comments, project, siblings: this.siblings(t), hasDeploy, remote: this.cfg.dev !== null, reviewed: !!this.gate, ...(this.cfg.dev ? { browserTools: join(this.cfg.dev.userHome, ".agent-works", "tools", "playwright") } : {}) }), mds);
       await this.launchSession(t, false);
       // A tick that raced the start may have flagged the session down before it was listed.
       this.set(id, { state: "working", note: null, alert: null });
@@ -903,6 +1008,13 @@ export class Harness {
       if (!resumed() && t.state === "deploying" && !t.alert && !this.store.pendingNudges(id).length && !this.carryOn(id, t.state, CARRY_ON_DEPLOYING)) {
         this.set(id, { alert: DEPLOY_UNREPORTED_ALERT });
       }
+      if (this.gate && !resumed() && !this.flagReview(id)) {
+        t = this.ticket(id);
+        // Told about the findings (nothing is waiting to be delivered), and it stopped on the same commit.
+        if (t.state === "verifying" && t.review === "fail" && !t.alert && !this.store.pendingNudges(id).length && (await this.git.head(t.worktree)) === t.last_pushed_sha) {
+          this.set(id, { alert: REVIEW_UNFIXED_ALERT });
+        }
+      }
     }
     await this.deliverNudges(id);
     void this.processMergeQueue(t.repo);
@@ -929,7 +1041,8 @@ export class Harness {
     const head = await this.git.head(t.worktree);
     if (head === t.last_pushed_sha) return;
     await this.git.pushBranch(t.worktree, t.branch);
-    this.set(id, { last_pushed_sha: head, note: "updated after feedback" });
+    this.set(id, { last_pushed_sha: head, note: "updated after feedback", ...this.reviewPatch(t, head) });
+    this.gate?.start(id);
     // Mid-deploy commits are the agent fixing its own deploy; it reports when that's done.
     if (this.store.leaseHolder(t.repo) === id && t.state !== "deploying" && head !== t.last_deployed_sha) {
       void this.deployTicket(id);
@@ -1011,7 +1124,12 @@ export class Harness {
           `Linear: ${t.url}\n\nOpened by Agent Works. Will be squash-merged after the user verifies and CI passes.`,
         );
         const firstTime = !t.pr_number;
-        this.set(id, { pr_number: pr.number, pr_url: pr.url, last_pushed_sha: head, ready: 1, note: null });
+        const review = this.reviewPatch(t, head);
+        this.set(id, { pr_number: pr.number, pr_url: pr.url, last_pushed_sha: head, ready: 1, note: null, ...review });
+        if (review.review) this.gate!.start(id);
+        const reviewers = !this.gate ? "" : review.review || t.review !== "fail"
+          ? "\nTwo independent reviewers check each push; problems reach you as a [harness] message, so don't wait for them."
+          : "\nThe reviewers already failed this commit: fix their findings and commit first.";
         const deployable = await this.needsDeploy(this.ticket(id));
         if (firstTime) {
           await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Draft PR opened: ${pr.url}`));
@@ -1023,12 +1141,12 @@ export class Harness {
           const msg = await this.requestDeploy(id, true);
           return {
             ok: true,
-            message: `Pushed. Draft PR: ${pr.url}\n${msg}\nDon't tell the user it's ready to review, or offer to deploy, until \`harness deployed\` or \`harness no-deploy\` has succeeded.`,
+            message: `Pushed. Draft PR: ${pr.url}${reviewers}\n${msg}\nDon't tell the user it's ready to review, or offer to deploy, until \`harness deployed\` or \`harness no-deploy\` has succeeded.`,
           };
         }
         // Not silent (ASC-102/107): the review post says why nothing was deployed.
         this.set(id, { state: "verifying", deploy_result: NO_DEPLOY_SECTION });
-        return { ok: true, message: `Pushed. Draft PR: ${pr.url}\n${REVIEW_MESSAGE("the change is in the draft PR (this repo has no deploy)")} Then stop and wait for feedback.` };
+        return { ok: true, message: `Pushed. Draft PR: ${pr.url}${reviewers}\n${REVIEW_MESSAGE("the change is in the draft PR (this repo has no deploy)")} Then stop and wait for feedback.` };
       } catch (e) {
         this.set(id, { state: prevState === "publishing" ? "working" : prevState, note: `publish failed` });
         return { ok: false, message: `Publish failed: ${(e as Error).message}` };
@@ -1233,6 +1351,7 @@ export class Harness {
       if (!r.ok) return r;
       t = this.ticket(id);
     }
+    if (!reviewAllowsShip(t)) return { ok: false, message: this.reviewRefusal(t) };
     this.set(id, { state: "merge_queued", queued_at: Date.now(), alert: null, note: "queued for merge" });
     await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, "🤖 Verified by the user; shipping (rebase → CI → squash-merge)."));
     void this.processMergeQueue(t.repo);
@@ -1240,6 +1359,15 @@ export class Harness {
       ok: true,
       message: `Queued ${id} for merge. Stop now and do not modify the worktree — the harness will rebase, wait for CI, and merge. It will message you here if anything fails.`,
     };
+  }
+
+  /** Why a ticket can't ship yet, naming the reviewer. */
+  reviewRefusal(t: Ticket): string {
+    if (t.review === "running") return `Not yet: the reviewers are still checking ${t.identifier}.`;
+    const runs = this.gate?.runs(t.identifier, t.last_pushed_sha!) ?? [];
+    const named = (s: string) => runs.filter((r) => r.status === s).map((r) => REVIEWER_NAMES[r.reviewer]).join(" and ");
+    if (t.review === "fail") return `Not shipped: the ${named("fail")} reviewer found problems in ${t.identifier}. The board shows them, with Run again and Ship anyway.`;
+    return `Not shipped: the ${named("error") || "independent"} reviewer couldn't check ${t.identifier}. Use Run again or Ship anyway on the board.`;
   }
 
   private mergeRuns = new Map<string, { promise: Promise<void>; again: boolean }>();
@@ -1313,9 +1441,30 @@ export class Harness {
       }
       await this.git.pushBranch(t.worktree, t.branch);
       const head = await this.git.head(t.worktree);
-      this.set(id, { last_pushed_sha: head, note: "waiting for CI" });
+      this.set(id, { last_pushed_sha: head, note: "waiting for CI", ...this.reviewPatch(t, head) });
       const slug = await this.slug(project);
       await this.gh.markReady(slug, t.pr_number!);
+
+      if (this.gate) {
+        this.set(id, { note: "reviewers checking the rebased commit" });
+        const verdict = await this.gate.carryOrRun(id);
+        if (verdict === "fail") {
+          await fail(
+            "reviewers found problems after the rebase",
+            `Shipping stopped: after rebasing onto origin/${base} the change is different, and it failed review.\n${this.reviewFindings(this.ticket(id))}\n\n${FIX_FINDINGS} The user will ask you to ship again.`,
+            "verifying",
+          );
+          this.flagReview(id);
+          return;
+        }
+        if (verdict !== "pass" && verdict !== "overridden") {
+          const note = "the reviewers couldn't check the rebased commit";
+          this.set(id, { state: "verifying", note, queued_at: null, alert: REVIEW_ERROR_ALERT });
+          await this.linearSafe("comment", id, () => this.linear.comment(t.linear_id, `🤖 Ship halted: ${note}`));
+          return;
+        }
+        this.set(id, { note: "waiting for CI" });
+      }
 
       const deadline = Date.now() + this.cfg.ciTimeoutMin * 60_000;
       const graceUntil = Date.now() + 60_000; // checks can take a moment to register
@@ -1340,7 +1489,7 @@ export class Harness {
       }
 
       this.set(id, { note: "merging" });
-      const sha = await this.gh.squashMerge(slug, t.pr_number!);
+      const sha = await this.gh.squashMerge(slug, t.pr_number!, head);
       this.store.log(id, "merged", sha);
       await this.linearSafe("comment", id, () =>
         this.linear.comment(t.linear_id, `🤖 Merged ${t.pr_url}${sha ? ` as \`${sha.slice(0, 7)}\`` : ""}.`),
@@ -1362,6 +1511,7 @@ export class Harness {
   /** Close out a ticket: release the deploy slot, stop the session, remove worktree. */
   private async finish(id: string, state: "done" | "abandoned") {
     const t = this.ticket(id);
+    this.gate?.stop(id);
     this.set(id, { state, alert: null, busy: 0, note: null, queued_at: null });
     await this.stopSession(t);
     if (state === "done") {
@@ -1432,6 +1582,7 @@ export class Harness {
       // Tickets from before the deployable column existed (or whose CLAUDE.md changed meanwhile) catch up here.
       if (t.state !== "failed") await this.refreshDeployable(t).catch(() => {});
     }
+    this.gate?.recover();
   }
 
   async tick(): Promise<void> {

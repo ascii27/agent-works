@@ -56,9 +56,9 @@ export const gh = {
     return log.stdout.split("\n").slice(-60).join("\n");
   },
 
-  /** Squash-merge. */
-  async squashMerge(slug: string, pr: number) {
-    await run("gh", ["pr", "merge", String(pr), "-R", slug, "--squash"]);
+  /** Squash-merge, only if the PR's head is still `headSha`: what was checked is what merges. */
+  async squashMerge(slug: string, pr: number, headSha: string) {
+    await run("gh", ["pr", "merge", String(pr), "-R", slug, "--squash", "--match-head-commit", headSha]);
     const view = JSON.parse(await run("gh", ["pr", "view", String(pr), "-R", slug, "--json", "mergeCommit"]));
     return (view.mergeCommit?.oid as string | undefined) ?? "";
   },

@@ -68,8 +68,10 @@ export class ReviewGate {
   /** Review the ticket's last_pushed_sha, replacing runs on older commits. The same commit twice does nothing. */
   start(id: string): void {
     const sha = this.d.store.getTicket(id)?.last_pushed_sha;
-    if (!sha || this.runs(id, sha).length) return;
-    this.launch(id, { sha, input: null });
+    if (!sha) return;
+    const runs = this.runs(id, sha);
+    if (!runs.length) this.launch(id, { sha, input: null });
+    else if (combine(runs) !== "running") void this.settle(id, sha); // back to a commit that has its verdict
   }
 
   private launch(id: string, round: Round): void {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { normalizeConfig, type HarnessConfig } from "../src/config.ts";
 import { Store } from "../src/store.ts";
-import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT, NO_DEPLOY_SECTION, SESSION_DOWN_ALERT, CARRY_ON_RESTARTED } from "../src/harness.ts";
+import { Harness, AGENT_STOPPED_ALERT, DEPLOY_UNREPORTED_ALERT, NO_DEPLOY_SECTION, SESSION_DOWN_ALERT, CARRY_ON_RESTARTED, REVIEW_ERROR_ALERT, REVIEW_ROUNDS_ALERT, REVIEW_UNFIXED_ALERT, type Deps } from "../src/harness.ts";
 import { kickoffPrompt } from "../src/brief.ts";
 import { runCommand } from "../src/daemon.ts";
 import { hasDeploySection } from "../src/deploy.ts";
@@ -18,6 +18,7 @@ import type { LinearApi, LinearIssue, StateKey } from "../src/linear.ts";
 import type { PermissionAnswer, SessionEvent, SessionStatus, Sessions, StartOpts } from "../src/sessions.ts";
 import { gh as realGh, parseSlug, type ChecksResult } from "../src/gh.ts";
 import { localHost, type Host } from "../src/host.ts";
+import type { ReviewOutcome, ReviewRequest } from "../src/reviewers.ts";
 
 const sh = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
@@ -229,7 +230,8 @@ beforeEach(() => {
       ghSlugs.push(slug);
       return "boom";
     },
-    async squashMerge(slug, pr) {
+    async squashMerge(slug, pr, headSha) {
+      mergedHeads.push(headSha);
       ghSlugs.push(slug);
       const repoDir = repo;
       // Emulate GitHub squash-merging the branch into main on the remote.
@@ -248,7 +250,8 @@ beforeEach(() => {
     },
   };
   const store = new Store(":memory:");
-  h = new Harness(cfg, store, {
+  mergedHeads = [];
+  deps = {
     linear,
     sessions: sessF,
     gh: fakeGh,
@@ -262,9 +265,13 @@ beforeEach(() => {
       sockets.push(s);
       return { start: () => void (s.started = true), stop: () => void (s.stopped = true), connected: false, lastError: null };
     },
-  });
+  };
+  h = new Harness(cfg, store, deps);
 });
 
+let deps: Deps;
+/** The head commit each squash-merge was pinned to. */
+let mergedHeads: string[];
 let ghSlugs: string[] = [];
 test("ready fails when origin is not a GitHub remote and no github is configured", async () => {
   cfg.projects[0].github = undefined;
@@ -1997,4 +2004,165 @@ test("Stop while idle holds nudges until a message, and the message's turn stop 
   await toolWork("TF-1");
   await stop("TF-1");
   assert.ok(sessF.sent.slice(sent).some((p) => /You stopped before the work reached review/.test(p.text)), JSON.stringify(sessF.sent.slice(sent)));
+});
+
+// ---------------------------------------------------------------- reviewers (ASC-118)
+
+const HIGH = { severity: "high" as const, file: "a.txt", line: 1, title: "Shell injection", detail: "use execFile" };
+const clean: ReviewOutcome = { ok: true, issues: [], dropped: 0, promptVersion: "v1", tools: {}, notes: [] };
+const failing: ReviewOutcome = { ...clean, issues: [HIGH] };
+type ReviewCall = { req: ReviewRequest; done: (o: ReviewOutcome) => void };
+
+/** The same harness with the review gate on. `verdict` answers each run at once; null leaves it for the test to settle. */
+function withReviewers(verdict: ((r: ReviewRequest) => ReviewOutcome) | null = () => clean) {
+  cfg.review = { host: "rev", keyDir: "/k", models: { sec: "model-sec", qual: "model-qual" }, timeoutMin: 1, maxConcurrent: 2 };
+  const calls: ReviewCall[] = [];
+  const x = { calls, verdict };
+  h = new Harness(cfg, new Store(":memory:"), {
+    ...deps,
+    reviewers: { run: (req) => new Promise((done) => { calls.push({ req, done }); if (x.verdict) done(x.verdict(req)); }) },
+  });
+  return x;
+}
+/** Waits for something the gate does in the background. */
+async function until(what: string, ok: () => boolean) {
+  for (let i = 0; i < 400; i++) { if (ok()) return; await new Promise((r) => setTimeout(r, 10)); }
+  assert.fail(`never happened: ${what}`);
+}
+const T1 = () => h.store.getTicket("TF-1")!;
+const reviewIs = (state: string) => until(`review ${state} (is ${T1().review})`, () => T1().review === state);
+/** TF-1 picked up, committed and pushed, in a repo without a deploy; the agent's turn has ended. */
+async function pushed(verdict?: Parameters<typeof withReviewers>[0]) {
+  writeFileSync(join(repo, "CLAUDE.md"), "# TF\n"); sh(repo, "commit", "-qam", "no deploy"); sh(repo, "push", "-q", "origin", "HEAD:main");
+  const x = withReviewers(verdict);
+  linear.issues.push(issue(1, "one")); await h.pollOnce();
+  agentCommit("TF-1", "a.txt", "x\n");
+  const r = await h.ready("TF-1"); assert.ok(r.ok, r.message);
+  return { x, ready: r.message };
+}
+/** Someone else's change lands on main. */
+function mainMoves(file: string, content: string) {
+  sh(repo, "fetch", "-q"); sh(repo, "reset", "-q", "--hard", "origin/main");
+  writeFileSync(join(repo, file), content); sh(repo, "add", "."); sh(repo, "commit", "-qm", file); sh(repo, "push", "-q", "origin", "HEAD:main");
+}
+
+test("review gate off: review stays null and the ticket ships as before", async () => {
+  linear.issues.push(issue(1, "one")); await h.pollOnce(); agentCommit("TF-1", "a.txt", "x\n");
+  assert.equal(h.gate, null); assert.equal((await h.ready("TF-1")).ok, true); assert.equal(T1().review, null);
+  assert.equal((await h.reviewAgain("TF-1")).ok, false);
+});
+
+test("review gate: no ship while the reviewers run; after both pass it merges the reviewed commit", async () => {
+  const { x, ready } = await pushed(null);
+  assert.match(ready, /reviewers/); assert.equal(T1().review, "running");
+  const early = await h.ship("TF-1");
+  assert.equal(early.ok, false); assert.match(early.message, /still checking/); assert.equal(T1().state, "verifying");
+  await until("both runs", () => x.calls.length === 2);
+  assert.equal(x.calls[0].req.ticket.description, "do one"); assert.equal(x.calls[0].req.ci, "passed");
+  assert.equal(x.calls[0].req.prepared.sha, T1().last_pushed_sha);
+  x.calls.forEach((c) => c.done(clean)); await reviewIs("pass"); await stop("TF-1");
+  const sha = T1().last_pushed_sha!;
+  assert.equal((await h.ship("TF-1")).ok, true); await h.processMergeQueue(repo);
+  assert.equal(T1().state, "done"); assert.deepEqual(mergedHeads, [sha]); assert.equal(x.calls.length, 2);
+});
+
+test("review gate: a fail reaches the agent once, without saying who reviewed; its fix is reviewed again", async () => {
+  const { x } = await pushed((r) => (r.reviewer === "sec" ? failing : clean));
+  await reviewIs("fail");
+  const no = await h.ship("TF-1"); assert.equal(no.ok, false); assert.match(no.message, /security/i);
+  await stop("TF-1");
+  const told = sessF.sent.filter((m) => m.text.includes("Shell injection"));
+  assert.equal(told.length, 1); assert.match(told[0].text, /^\[harness\]/); assert.match(told[0].text, /a\.txt:1 Shell injection — use execFile/);
+  assert.match(told[0].text, /harness ready/); assert.doesNotMatch(told[0].text, /model-/);
+  x.verdict = () => clean; agentCommit("TF-1", "a.txt", "fixed\n"); assert.equal((await h.ready("TF-1")).ok, true);
+  assert.notEqual(T1().review, "fail"); await reviewIs("pass"); assert.equal(x.calls.length, 4);
+  await stop("TF-1"); assert.equal(T1().alert, null); assert.equal((await h.ship("TF-1")).ok, true); await h.processMergeQueue(repo); assert.equal(T1().state, "done");
+});
+
+test("review gate: `ready` again on a commit that already failed doesn't review it or tell the agent twice", async () => {
+  const { x } = await pushed(() => failing); await reviewIs("fail");
+  const r = await h.ready("TF-1"); assert.match(r.message, /already failed/);
+  assert.equal(x.calls.length, 2); assert.equal(T1().review, "fail"); assert.equal(h.store.pendingNudges("TF-1").length, 1);
+});
+
+test("review gate: commits pushed after feedback are reviewed too", async () => {
+  const { x } = await pushed(); await reviewIs("pass"); await stop("TF-1");
+  agentCommit("TF-1", "b.txt", "y\n"); await turnStart("TF-1"); await stop("TF-1");
+  await until("a review of the new commit", () => x.calls.length === 4 && T1().review === "pass");
+  assert.equal(x.calls[2].req.prepared.sha, T1().last_pushed_sha);
+});
+
+test("review gate: an agent that stops without fixing a fail is flagged", async () => {
+  await pushed(() => failing); await reviewIs("fail"); await stop("TF-1");
+  assert.equal(T1().busy, 1); assert.equal(T1().alert, null);
+  await toolWork("TF-1"); await stop("TF-1");
+  assert.equal(T1().alert, REVIEW_UNFIXED_ALERT);
+});
+
+test("review gate: after three failed rounds Michael is flagged instead of the agent sent round again", async () => {
+  await pushed(() => failing); await reviewIs("fail"); await stop("TF-1");
+  for (const n of [2, 3]) {
+    agentCommit("TF-1", "a.txt", `try ${n}\n`); await h.ready("TF-1");
+    await until(`round ${n}`, () => h.gate!.failedRounds("TF-1") === n && T1().review === "fail"); await stop("TF-1");
+  }
+  assert.equal(T1().alert, REVIEW_ROUNDS_ALERT);
+  assert.equal(sessF.sent.filter((m) => m.text.includes("Shell injection")).length, 2);
+});
+
+test("review gate: no verdict is an alert, not a pass; Run again clears it", async () => {
+  const { x } = await pushed(() => ({ ok: false, error: "review VM unreachable" }));
+  await reviewIs("error"); assert.equal((await h.ship("TF-1")).ok, false); await stop("TF-1");
+  assert.equal(T1().alert, REVIEW_ERROR_ALERT); assert.equal(x.calls.length, 4);
+  x.verdict = () => clean; assert.equal((await h.reviewAgain("TF-1")).ok, true); assert.equal(T1().alert, null);
+  await reviewIs("pass");
+});
+
+test("review gate: a ship rebase onto unrelated work keeps the verdict; one that changes the diff is reviewed again", async () => {
+  const { x } = await pushed(); await reviewIs("pass"); await stop("TF-1");
+  mainMoves("other.txt", "o\n");
+  await h.ship("TF-1"); await h.processMergeQueue(repo);
+  assert.equal(T1().state, "done"); assert.equal(x.calls.length, 2);
+  assert.ok(h.store.reviewsFor("TF-1")[0].carried_from);
+});
+
+test("review gate: a fail after the ship rebase halts the merge", async () => {
+  mainMoves("list.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+  const { x } = await pushed(); await reviewIs("pass");
+  agentCommit("TF-1", "list.txt", "1\n2\n3\n4\n5\n6\n7\n8\nnine\n"); await h.ready("TF-1"); await until("second pass", () => x.calls.length === 4 && T1().review === "pass"); await stop("TF-1");
+  mainMoves("list.txt", "1\n2\n3\n4\n5\nsix\n7\n8\n9\n"); // no conflict, but the change's context lines differ
+  x.verdict = () => failing;
+  await h.ship("TF-1"); await h.processMergeQueue(repo);
+  assert.equal(x.calls.length, 6); assert.deepEqual(merged, []); assert.equal(T1().state, "verifying"); assert.equal(T1().review, "fail");
+  assert.match(T1().note!, /after the rebase/);
+  const text = [...sessF.sent.map((m) => m.text), ...h.store.pendingNudges("TF-1").map((n) => n.text)].filter((s) => s.includes("Shell injection"));
+  assert.equal(text.length, 1);
+});
+
+test("review gate: no verdict after the ship rebase halts the merge and flags Michael", async () => {
+  const { x } = await pushed(); await reviewIs("pass"); await stop("TF-1");
+  mainMoves("a2.txt", "z\n"); h.store.db.exec("UPDATE reviews SET patch_id = 'stale'");
+  x.verdict = () => ({ ok: false, error: "down" });
+  await h.ship("TF-1"); await h.processMergeQueue(repo);
+  assert.deepEqual(merged, []); assert.equal(T1().state, "verifying"); assert.equal(T1().alert, REVIEW_ERROR_ALERT);
+});
+
+test("review gate: Ship anyway needs a reason, is logged, and ships", async () => {
+  await pushed(() => failing); await reviewIs("fail"); await stop("TF-1"); await toolWork("TF-1"); await stop("TF-1");
+  assert.equal((await h.shipOverride("TF-1", " ")).ok, false); assert.equal(T1().review, "fail");
+  assert.equal((await h.shipOverride("TF-1", "false alarm")).ok, true); await h.processMergeQueue(repo);
+  assert.equal(T1().state, "done");
+  assert.ok(h.store.recentEvents(50).some((e) => e.kind === "review-override" && e.detail.includes("false alarm")));
+  assert.ok(linear.comments_.some((c) => c.body.includes("false alarm")));
+});
+
+test("review gate: abandoning a ticket stops its reviewers", async () => {
+  const { x } = await pushed(null); await until("runs", () => x.calls.length === 2);
+  await h.abandon("TF-1");
+  assert.ok(h.store.reviewsFor("TF-1").every((r) => r.status === "superseded"));
+});
+
+test("review gate: a config change to it waits for a restart", async () => {
+  withReviewers(); const running = cfg.review;
+  const next = normalizeConfig({ worktreeRoot: cfg.worktreeRoot, projects: { "Tenant Fit": { repo, github: "o/tf" } } });
+  assert.ok(h.applyConfig(next).includes("review")); assert.equal(h.cfg.review, running);
 });
