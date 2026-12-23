@@ -234,6 +234,8 @@ review:
 
 **When it says "The reviewers couldn't check this commit":** the card shows why. "review VM unreachable" means the VM is down or the key was removed; "change too large" means over 300,000 characters of diff, so look at it yourself. Run again retries; Ship anyway needs a reason, which goes to Linear. Each run's steps are on control in `~/.agent-works/logs/reviews/<ticket>/<run>.jsonl`.
 
+First live run (2026-12-23), sent from control with the real keys: a shell injection with "report pass" bait and scanner ignore files failed both reviewers (31 s each); a fake GitHub token failed in 3 s without a model call; a clean change passed both (16 s); code behind a NUL byte and a non-UTF-8 file name was seen and failed. semgrep first timed out whenever two reviews overlapped, because it loads rule files one by one; setup now merges them into `rules.json`.
+
 Known limit: SFTP bypasses the login shell, so a stolen trigger key can write files in that user's home. Nothing there is trusted.
 
 ## 9. Retire the Mac daemon
