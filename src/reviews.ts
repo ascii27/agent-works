@@ -1,0 +1,261 @@
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { ReviewConfig } from "./config.ts";
+import type { Prepared } from "./mirror.ts";
+import type { ReviewOutcome, Reviewers } from "./reviewers.ts";
+import type { Reviewer, ReviewRun, ReviewState, Store, Ticket } from "./store.ts";
+
+export const REVIEWERS: Reviewer[] = ["sec", "qual"];
+export const REVIEWER_NAMES: Record<Reviewer, string> = { sec: "Security", qual: "Quality" };
+const RETRY_MS = 60_000;
+
+export interface GateDeps {
+  store: Store;
+  reviewers: Reviewers;
+  /** Bundles the ticket's last_pushed_sha. */
+  prepare(t: Ticket): Promise<Prepared>;
+  context(t: Ticket): Promise<{ description: string; ci: string }>;
+  /** The harness applies it only if sha is still last_pushed_sha. */
+  setReview(id: string, review: ReviewState, sha: string): void;
+  /** Both runs on this sha finished. */
+  onSettled(id: string, sha: string): Promise<void>;
+  logDir: string;
+  sleep(ms: number): Promise<void>;
+}
+
+/** One verdict from the runs on one commit: a missing or failed run is never a pass. */
+export function combine(runs: ReviewRun[]): ReviewState {
+  const has = (s: ReviewRun["status"]) => runs.some((r) => r.status === s);
+  if (has("running")) return "running";
+  if (has("error") || !REVIEWERS.every((v) => runs.some((r) => r.reviewer === v && r.status !== "superseded"))) return "error";
+  return has("fail") ? "fail" : "pass";
+}
+
+/** What the coder is told: verdicts and issues only (ASC-118). */
+export function coderMessage(runs: ReviewRun[]): string {
+  const verdict = (v: Reviewer) => runs.find((r) => r.reviewer === v)?.status ?? "error";
+  const issues = new Map<string, string>();
+  const rank = { high: 0, medium: 1, low: 2 };
+  for (const i of runs.flatMap((r) => r.issues).sort((a, b) => rank[a.severity] - rank[b.severity])) {
+    const key = `${i.file}:${i.line} ${i.title}`;
+    if (!issues.has(key)) issues.set(key, `- [${i.severity}] ${key} — ${i.detail}`);
+  }
+  return [...REVIEWERS.map((v) => `${REVIEWER_NAMES[v]}: ${verdict(v)}`), "", ...issues.values()].join("\n");
+}
+
+/** What both runs on one commit share, fetched once. */
+type Round = { sha: string; input: Promise<{ prepared: Prepared; description: string; ci: string }> | null };
+
+/** Runs the two reviewers on every push and keeps the ticket's verdict (ASC-117). */
+export class ReviewGate {
+  private aborts = new Map<number, AbortController>();
+  private active = 0;
+  private queue: (() => void)[] = [];
+  private waiters = new Map<string, ((s: ReviewState) => void)[]>();
+
+  constructor(private cfg: () => ReviewConfig, private d: GateDeps) {}
+
+  /** The current runs on a commit: the newest of each reviewer that wasn't replaced. */
+  runs(id: string, sha: string): ReviewRun[] {
+    const all = this.d.store.reviewsFor(id).filter((r) => r.sha === sha && r.status !== "superseded");
+    return REVIEWERS.flatMap((v) => all.find((r) => r.reviewer === v) ?? []);
+  }
+
+  private state(id: string, sha: string): ReviewState {
+    return this.d.store.overrideFor(id, sha) ? "overridden" : combine(this.runs(id, sha));
+  }
+
+  /** Review the ticket's last_pushed_sha, replacing runs on older commits. The same commit twice does nothing. */
+  start(id: string): void {
+    const sha = this.d.store.getTicket(id)?.last_pushed_sha;
+    if (!sha || this.runs(id, sha).length) return;
+    this.launch(id, { sha, input: null });
+  }
+
+  private launch(id: string, round: Round): void {
+    this.stop(id);
+    const { store } = this.d;
+    const runs = REVIEWERS.map((reviewer) =>
+      store.addReview({
+        ticket: id, reviewer, sha: round.sha, base: "", patch_id: "", status: "running", issues: [], error: null,
+        meta: { model: this.cfg().models[reviewer] }, carried_from: null, started_at: Date.now(), finished_at: null,
+      }));
+    this.d.setReview(id, "running", round.sha);
+    for (const run of runs) {
+      const abort = new AbortController();
+      this.aborts.set(run.id, abort);
+      void this.runOne(run, round, abort.signal)
+        .catch((e): ReviewOutcome => ({ ok: false, error: (e as Error).message }))
+        .then((o) => (abort.signal.aborted ? undefined : this.finish(run, o)))
+        .catch((e) => store.log(id, "review-error", (e as Error).message))
+        .finally(() => this.aborts.delete(run.id));
+    }
+  }
+
+  private async runOne(run: ReviewRun, round: Round, signal: AbortSignal): Promise<ReviewOutcome> {
+    let last: ReviewOutcome = { ok: false, error: "not run" };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) {
+        this.step(run, `failed (${(last as { error: string }).error}); trying again in a minute`);
+        await this.d.sleep(RETRY_MS);
+      }
+      last = await this.slot(async () => {
+        if (signal.aborted) return last;
+        const input = (round.input ??= this.input(run.ticket));
+        try {
+          const { prepared, description, ci } = await input;
+          if (prepared.sha !== run.sha) throw new Error("the branch moved on");
+          if (signal.aborted) return last;
+          this.d.store.updateReview(run.id, { base: prepared.base, patch_id: prepared.patchId });
+          const t = this.d.store.getTicket(run.ticket)!;
+          return await this.d.reviewers.run(
+            { reviewer: run.reviewer, model: this.cfg().models[run.reviewer], ticket: { id: t.identifier, title: t.title, description }, ci, prepared },
+            (text) => this.step(run, text),
+            signal,
+          );
+        } catch (e) {
+          if (round.input === input) round.input = null; // fetch it afresh on the retry
+          return { ok: false, error: (e as Error).message };
+        }
+      });
+      if (last.ok || signal.aborted) break;
+    }
+    return last;
+  }
+
+  private async input(id: string) {
+    const t = this.d.store.getTicket(id)!;
+    const [prepared, context] = await Promise.all([this.d.prepare(t), this.d.context(t)]);
+    return { prepared, ...context };
+  }
+
+  /** At most maxConcurrent reviewer runs at once, over all tickets. */
+  private async slot<T>(fn: () => Promise<T>): Promise<T> {
+    while (this.active >= this.cfg().maxConcurrent) await new Promise<void>((r) => this.queue.push(r));
+    this.active++;
+    try {
+      return await fn();
+    } finally {
+      this.active--;
+      this.queue.shift()?.();
+    }
+  }
+
+  private step(run: ReviewRun, text: string): void {
+    const file = this.logFile(run);
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, JSON.stringify({ at: Date.now(), text }) + "\n");
+  }
+  /** The run's steps as JSON lines, for the board. */
+  logFile(run: Pick<ReviewRun, "id" | "ticket">): string {
+    return join(this.d.logDir, run.ticket, `${run.id}.jsonl`);
+  }
+
+  private async finish(run: ReviewRun, o: ReviewOutcome): Promise<void> {
+    const { store } = this.d;
+    if (o.ok) {
+      const { issues, dropped, promptVersion, tools, notes } = o;
+      store.updateReview(run.id, {
+        status: issues.some((i) => i.severity === "high") ? "fail" : "pass", issues,
+        meta: { ...run.meta, dropped, promptVersion, tools, notes }, finished_at: Date.now(),
+      });
+    } else {
+      store.updateReview(run.id, { status: "error", error: o.error, finished_at: Date.now() });
+      this.step(run, `failed: ${o.error}`);
+    }
+    await this.settle(run.ticket, run.sha);
+  }
+
+  private async settle(id: string, sha: string): Promise<void> {
+    if (combine(this.runs(id, sha)) === "running") return;
+    const state = this.state(id, sha);
+    this.d.setReview(id, state, sha);
+    this.wake(id, state);
+    await this.d.onSettled(id, sha);
+  }
+
+  private wake(id: string, state: ReviewState): void {
+    const waiting = this.waiters.get(id) ?? [];
+    this.waiters.delete(id);
+    for (const w of waiting) w(state);
+  }
+
+  /**
+   * After the ship rebase: the verdicts carry over if the diff is unchanged (same patch id), else both
+   * reviewers run again. Resolves with the verdict on last_pushed_sha.
+   */
+  async carryOrRun(id: string): Promise<ReviewState> {
+    const { store } = this.d;
+    const t = store.getTicket(id)!;
+    const sha = t.last_pushed_sha!;
+    if (!this.runs(id, sha).length) {
+      const old = store.reviewsFor(id).find((r) => r.sha !== sha && r.status !== "superseded");
+      const from = old ? this.runs(id, old.sha) : [];
+      const round: Round = { sha, input: this.input(id) };
+      const prepared = await round.input!.then((i) => i.prepared, () => null);
+      const same = prepared?.patchId && from.length === REVIEWERS.length && combine(from) !== "running" && from.every((r) => r.patch_id === prepared.patchId);
+      if (same) {
+        for (const { id: carried_from, ...r } of from) store.addReview({ ...r, sha, base: prepared.base, carried_from });
+        const reason = store.overrideFor(id, old!.sha);
+        if (reason) store.addOverride(id, sha, reason);
+      } else {
+        if (!prepared) round.input = null;
+        this.launch(id, round);
+      }
+    }
+    const state = this.state(id, sha);
+    if (state !== "running") {
+      this.d.setReview(id, state, sha);
+      return state;
+    }
+    return new Promise((r) => this.waiters.set(id, [...(this.waiters.get(id) ?? []), r]));
+  }
+
+  /** Run both reviewers again on the current commit. */
+  again(id: string): void {
+    const sha = this.d.store.getTicket(id)?.last_pushed_sha;
+    if (sha) this.launch(id, { sha, input: null });
+  }
+
+  /** Michael ships it anyway: for this commit (or the same diff rebased), with his reason kept. */
+  override(id: string, reason: string): void {
+    if (!reason.trim()) throw new Error("An override needs a reason.");
+    const sha = this.d.store.getTicket(id)?.last_pushed_sha;
+    if (!sha) throw new Error("Nothing was pushed yet.");
+    this.d.store.addOverride(id, sha, reason.trim());
+    this.d.setReview(id, "overridden", sha);
+    this.wake(id, "overridden");
+  }
+
+  /** Aborts the ticket's runs (a newer commit, or the ticket is closed). Their verdicts no longer count. */
+  stop(id: string): void {
+    for (const r of this.d.store.reviewsFor(id)) {
+      this.aborts.get(r.id)?.abort();
+      if (r.status === "running") this.d.store.updateReview(r.id, { status: "superseded", finished_at: Date.now() });
+    }
+    this.wake(id, "error");
+  }
+
+  /** After a daemon restart: runs that were cut off start again, and verdicts nobody acted on are acted on. */
+  recover(): void {
+    for (const t of this.d.store.activeTickets()) {
+      if (t.review !== "running" || !t.last_pushed_sha) continue;
+      const runs = this.runs(t.identifier, t.last_pushed_sha);
+      if (runs.length === REVIEWERS.length && combine(runs) !== "running") void this.settle(t.identifier, t.last_pushed_sha);
+      else this.launch(t.identifier, { sha: t.last_pushed_sha, input: null });
+    }
+  }
+
+  /** Commits in a row the reviewers failed, newest first; errors in between don't count either way. */
+  failedRounds(id: string): number {
+    const { store } = this.d;
+    const all = store.reviewsFor(id);
+    let n = 0;
+    for (const sha of new Set(all.filter((r) => !r.carried_from).map((r) => r.sha))) {
+      const state = this.state(id, sha);
+      if (state === "fail") n++;
+      else if (state === "pass" || state === "overridden") break;
+    }
+    return n;
+  }
+}
