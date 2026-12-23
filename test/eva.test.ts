@@ -51,6 +51,7 @@ function ticket(patch: Partial<Ticket> = {}): Ticket {
     last_deployed_sha: null,
     deploy_url: null,
     deploy_result: null,
+    review: null,
     pane_id: "%1",
     transcript_path: null,
     ask: null,

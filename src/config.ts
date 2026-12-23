@@ -48,6 +48,17 @@ export interface SlackConfig {
   progressMin: number;
 }
 
+/** The review VM (ASC-114): two reviewers check every push, and a ticket ships only after both pass. */
+export interface ReviewConfig {
+  host: string;
+  /** Folder of the trigger keys, aw-review-sec and aw-review-qual. */
+  keyDir: string;
+  models: { sec: string; qual: string };
+  timeoutMin: number;
+  /** Reviewer runs at once, over all tickets. */
+  maxConcurrent: number;
+}
+
 export interface HarnessConfig {
   port: number;
   pollIntervalSec: number;
@@ -64,14 +75,17 @@ export interface HarnessConfig {
   agentPort: number;
   /** Extra Host the board accepts (e.g. "aw-control.exe.xyz"); null = loopback only. */
   publicHost: string | null;
+  /** Null = no reviewers and no gate. */
+  review: ReviewConfig | null;
   projects: ProjectConfig[];
 }
 
 type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] };
 /** Shape of config.yaml: `projects` maps Linear project name → { github and/or repo, baseBranch? }. */
-export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "publicHost">> & {
+export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "publicHost" | "review">> & {
   dev?: { ssh?: string; userHome?: string; node?: string; runnerPort?: number } | null;
   publicHost?: string | null;
+  review?: DeepPartial<ReviewConfig> | null;
   projects: Record<string, { repo?: string; baseBranch?: string; github?: string; deployVm?: string }>;
 };
 
@@ -119,6 +133,18 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     }
     dev = { ssh, userHome, node: user.dev.node?.trim() || "node", runnerPort };
   }
+  let review: ReviewConfig | null = null;
+  if (user.review) {
+    const host = user.review.host?.trim();
+    if (!host) throw new Error("harness config: review needs host");
+    review = {
+      host,
+      keyDir: expandHome(user.review.keyDir ?? "~/.ssh"),
+      models: { sec: user.review.models?.sec ?? "gpt-6.2-sol", qual: user.review.models?.qual ?? "fireworks/qwen4-max" },
+      timeoutMin: user.review.timeoutMin ?? 10,
+      maxConcurrent: user.review.maxConcurrent ?? 2,
+    };
+  }
   const home = dev ? dev.userHome : null;
   const port = user.port ?? 7878;
   return {
@@ -126,6 +152,7 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     agentPort: user.agentPort ?? port + 1,
     publicHost: user.publicHost?.trim() || null,
     dev,
+    review,
     pollIntervalSec: user.pollIntervalSec ?? 30,
     maxConcurrentAgents: user.maxConcurrentAgents ?? 3,
     maxLiveSessions: user.maxLiveSessions ?? 8,
