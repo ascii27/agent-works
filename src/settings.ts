@@ -1,6 +1,6 @@
 // Settings editing for the web board. config.yaml stays the source of truth: we edit it in place
 // (keeping the user's comments) and the daemon applies what it can without a restart.
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, accessSync, constants } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml, parseDocument, isMap } from "yaml";

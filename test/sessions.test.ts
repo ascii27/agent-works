@@ -265,6 +265,7 @@ test("two concurrent starts for one ticket leave one live query; the first is st
     made.push(q);
     let end: () => void;
     const ended = new Promise<void>((r) => (end = r));
+    // oxlint-disable-next-line require-yield -- a session that never says anything
     async function* gen() { await ended; }
     return Object.assign(gen(), { interrupt: async () => {}, close: () => { q.closed = true; end(); } });
   }) as any;
