@@ -193,7 +193,7 @@ How the harness keeps this safe:
 
 - **Devices** (Settings → project → Devices, or `devices: [...]` under the project in config.yaml) names where the app is installed. With any listed, the agent's brief says to publish only after merge: in the deploy stage it proves the bundle builds and checks the fingerprint, and the post-merge deploy of `main` publishes.
 - Session settings **deny** `eas build`, `eas credentials`, `eas submit`, `eas update:delete`, `eas build:resign` and `eas device:delete` (also through `npx eas` / `npx eas-cli`), and a CLAUDE.md that documents any `eas` command other than publish, republish, fingerprint and read-only ones never gets it pre-approved (`src/permissions.ts`).
-- The post-merge headless deploy gets the same pre-approved commands and denials as a ticket session (`--settings`), and if it fails, the board shows a red banner naming the repo, the merged ticket and the reason (with Dismiss), and Eva gets a status post in the ticket's thread. It clears when a later deploy of that repo succeeds.
+- The post-merge headless deploy gets the same pre-approved commands and denials as a ticket session (`--settings`), and if it fails, the board shows a red banner naming the repo, the merged ticket and the reason (with Dismiss), and Eva gets a status post in the ticket's thread with only a fixed category ("needs a new native build" or "see the board"), never the deploy's own words. It clears when a later deploy of that repo succeeds.
 
 ### Expo token (Part 1; Michael, once)
 
@@ -205,8 +205,8 @@ ssh aw-dev.exe.xyz 'umask 077; mkdir -p ~/.agent-works/secrets; cat > ~/.agent-w
 rm ~/expo-robot-token
 ```
 
-3. Install the pinned eas-cli and the wrapper: `GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash ~/agent-works/deploy/vm/dev-setup.sh` on dev (this restarts the runner, which ends running sessions). It installs eas-cli (`AW_EAS_VERSION`, default 28.5.0) under `~/.agent-works/tools/eas` and `/usr/local/bin/eas`, a wrapper that reads the token file and sets `EXPO_TOKEN` for that one command. The agents' fixed PATH includes `/usr/local/bin`.
-4. Check: `ssh aw-dev.exe.xyz 'stat -c "%a" ~/.agent-works/secrets/expo-token; PATH=/usr/local/bin:/usr/bin:/bin eas whoami'` shows `600` and the robot's name.
+3. Install the pinned eas-cli and the wrapper: `GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash ~/agent-works/deploy/vm/dev-setup.sh` on dev (this restarts the runner, which ends running sessions). It installs eas-cli (`AW_EAS_VERSION`, default 28.5.0) under `~/.agent-works/tools/eas` and `/usr/local/bin/eas`, a wrapper that reads the token file and sets `EXPO_TOKEN` for that one command, **only in the post-merge deploy** (`HARNESS_MODE=main`, merged code). Ticket sessions run unmerged branch code, and `eas` passes its environment to that code (app config, plugins, bundling), so they get no token; their checks are offline. The agents' fixed PATH includes `/usr/local/bin`.
+4. Check: `ssh aw-dev.exe.xyz 'stat -c "%a" ~/.agent-works/secrets/expo-token; HARNESS_MODE=main PATH=/usr/local/bin:/usr/bin:/bin eas whoami'` shows `600` and the robot's name (without `HARNESS_MODE=main` it says there is no token here).
 
 **Rotate:** create a new token for the robot on expo.dev, pipe it over the file as in step 2 (nothing restarts; the wrapper reads the file on every call), check with `eas whoami`, then delete the old token on expo.dev.
 **Revoke** (leak, or to stop agents publishing): delete the token, or the robot, on expo.dev → Robot users. Then remove the file: `ssh aw-dev.exe.xyz 'rm ~/.agent-works/secrets/expo-token'`.
@@ -221,9 +221,10 @@ Do this per app before relying on dev for updates. If dev's fingerprint differs 
 npx expo-updates fingerprint:generate --platform ios | jq -r .hash     # must print the same hash as on dev
 ```
 
-and, once the token is in place, from dev in a clean checkout of `main` (after `npm ci`):
+and, once the token is in place, from dev in a clean checkout of `main` (after `npm ci`; `HARNESS_MODE=main` because this is merged code):
 
 ```bash
+export HARNESS_MODE=main
 eas fingerprint:generate -p ios -e preview --environment preview --non-interactive --json        # the local hash
 eas build:list -p ios -e preview --status finished --fingerprint-hash <hash> --limit 1 --non-interactive --json   # [] = no installed build has it
 ```
@@ -238,16 +239,17 @@ Agent Works can't edit other repos from here. Each app needs a `## Deploying the
 ## Deploying the mobile app
 
 Mobile changes: anything outside `server/`, `design/` and `docs/` (adjust per repo). The preview channel feeds
-<devices>, so publish only merged `main`: in a ticket's deploy stage, run the checks below and report; the post-merge
-deploy publishes.
+<devices>, so publish only merged `main`: in a ticket's deploy stage, run steps 1 to 3 and report (`eas` has no Expo
+token there); the post-merge deploy runs them all and publishes.
 
 1. `npm ci` (old packages change the fingerprint).
 2. `npx expo export --platform ios`: the bundle must build.
-3. Fingerprint: `eas fingerprint:generate -p ios -e preview --environment preview --non-interactive --json` gives the hash;
-   `eas build:list -p ios -e preview --status finished --fingerprint-hash <hash> --limit 1 --non-interactive --json`
-   must list a build. If it lists none, the change needs a new native build: publish nothing, and report that Michael
-   must build it on the Mac (`eas build --profile preview --platform ios`; agents never run it).
-4. Publish (merged `main` only): `eas update --channel preview --environment preview --non-interactive --message "<commit subject>"`.
+3. Fingerprint. In a ticket: `npx expo-updates fingerprint:generate --platform ios` here and in a checkout of
+   `origin/main` (after `npm ci` there too) must give the same `hash`. After merge: `eas fingerprint:generate -p ios -e preview --environment preview --non-interactive --json`
+   gives the hash, and `eas build:list -p ios -e preview --status finished --fingerprint-hash <hash> --limit 1 --non-interactive --json`
+   must list a build. Otherwise the change needs a new native build: publish nothing, and report that Michael must
+   build it on the Mac (`eas build --profile preview --platform ios`; agents never run it).
+4. Publish (post-merge deploy only): `eas update --channel preview --environment preview --non-interactive --message "<commit subject>"`.
 5. Confirm it landed: `eas update:list --branch preview --limit 1 --non-interactive --json` shows the new group with
    the runtime from step 3. Report its expo.dev page as the URL.
 6. Undo: `eas update:republish --group <previous group id> --non-interactive`.

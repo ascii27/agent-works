@@ -58,12 +58,13 @@ export function devicesBrief(devices: string[]): string {
 This project's app is installed on: ${devices.join(", ")}. Anything published to their update channel reaches them
 at once, so:
 - **Publish over-the-air updates (\`eas update\`) only after merge.** The post-merge deploy of the base branch does it.
-  In your deploy stage, prove the bundle builds and check the fingerprint as this repo's CLAUDE.md describes, but
-  publish nothing to their channel. Say in \`harness deployed\`/\`harness no-deploy\` and your review message whether
+  In your deploy stage, prove the bundle builds and compare the branch's fingerprint with the base branch's, offline
+  (\`npx expo-updates fingerprint:generate --platform ios\` in each, after \`npm ci\`), but publish nothing. \`eas\` has
+  no Expo token in a ticket session, on purpose: your branch's code isn't merged yet. Say in \`harness deployed\`/\`harness no-deploy\` and your review message whether
   the change ships as an update after merge or needs a new native build.
 - **Never start a native build or change signing** (\`eas build\`, \`eas credentials\`, \`eas submit\`; they are blocked in
-  this session). If the fingerprint changed (a native package, app config or Expo SDK change), the change needs a new
-  build: don't publish, run \`harness deploy-failed "Needs a new native build: <what changed>. Michael: build it on the
+  this session). If the fingerprint differs from the base branch's (a native package, app config or Expo SDK change), the
+  change needs a new build: don't publish, run \`harness deploy-failed "Needs a new native build: <what changed>. Michael: build it on the
   Mac with <the command from CLAUDE.md>"\`, and stop. Michael builds it and tells you when it is installed.
 `;
 }

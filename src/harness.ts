@@ -1337,7 +1337,10 @@ export class Harness {
     const all = this.readBaseFailures();
     if (failure) {
       all[repo] = { repo, name: basename(repo), after: after ?? null, reason: failure.reason, log: failure.log, at: Date.now() };
-      if (after && this.store.getTicket(after)) this.eva.progress(after, `ALERT: the deploy of ${basename(repo)}'s base branch after this merge failed (${failure.reason}). What was merged is not live. Log on the control VM: ${failure.log}`);
+      // Slack gets a fixed category, never the model's own words or the log path: a verdict can quote diagnostics.
+      // The reason stays on the board, behind its login, next to the transcripts that already show the same output.
+      const category = /native build/i.test(failure.reason) ? "it needs a new native build" : "see the board for the reason";
+      if (after && this.store.getTicket(after)) this.eva.progress(after, `ALERT: the deploy of ${basename(repo)}'s base branch after this merge failed (${category}). What was merged is not live.`);
     } else if (all[repo]) delete all[repo];
     else return;
     this.store.setKv(BASE_FAILURES_KV, JSON.stringify(all));
@@ -1602,7 +1605,8 @@ export class Harness {
       // Keep the branch so abandoned work is recoverable.
       await this.git.exec(t.repo, "worktree", "remove", "--force", t.worktree).catch(() => {});
     }
-    if (this.store.leaseHolder(t.repo) === id) await this.releaseDeploy(t.repo, { after: id });
+    // Only a merge puts new code on the base branch; an abandoned ticket's failed redeploy isn't "after merging" it.
+    if (this.store.leaseHolder(t.repo) === id) await this.releaseDeploy(t.repo, state === "done" ? { after: id } : {});
   }
 
   async abandon(id: string): Promise<CmdResult> {

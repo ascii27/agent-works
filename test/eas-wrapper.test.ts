@@ -16,30 +16,38 @@ function install() {
   writeFileSync(wrapper, readFileSync("deploy/vm/eas.sh", "utf8").replaceAll("@EAS@", fake).replaceAll("@TOKEN@", token));
   chmodSync(wrapper, 0o755);
   const run = (env: Record<string, string> = {}) => {
-    const { EXPO_TOKEN: _drop, ...base } = process.env;
+    const { EXPO_TOKEN: _drop, HARNESS_MODE: _mode, ...base } = process.env;
     const r = spawnSync(wrapper, ["update", "--channel", "preview"], { env: { ...base, ...env }, encoding: "utf8" });
     return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
   };
   return { token, run };
 }
 
-test("the eas wrapper sets EXPO_TOKEN from the token file for that command only, and passes the arguments through", () => {
+test("the eas wrapper sets EXPO_TOKEN from the token file only in the post-merge deploy, and passes the arguments through", () => {
   const { token, run } = install();
   writeFileSync(token, "robot-token-123\n", { mode: 0o600 });
-  assert.deepEqual(run(), { code: 0, out: "token=robot-token-123 args=update --channel preview", err: "" });
+  const main = { HARNESS_MODE: "main" };
+  assert.deepEqual(run(main), { code: 0, out: "token=robot-token-123 args=update --channel preview", err: "" });
+  // A ticket session (no HARNESS_MODE, or another mode) runs its branch's code: no token for it.
+  const sessions: Record<string, string>[] = [{}, { HARNESS_TICKET: "SAR-1" }, { HARNESS_MODE: "branch" }];
+  for (const env of sessions) {
+    const r = run(env);
+    assert.equal(r.out, "token=none args=update --channel preview", JSON.stringify(env));
+    assert.match(r.err, /only the post-merge deploy/);
+  }
   // A token already in the environment wins.
   assert.equal(run({ EXPO_TOKEN: "by-hand" }).out, "token=by-hand args=update --channel preview");
 });
 
 test("the eas wrapper refuses a token file others can read, and runs without a token when there is no file", () => {
   const { token, run } = install();
-  let r = run();
+  let r = run({ HARNESS_MODE: "main" });
   assert.equal(r.code, 0);
   assert.equal(r.out, "token=none args=update --channel preview");
   assert.match(r.err, /no Expo token/);
   writeFileSync(token, "robot-token-123\n");
   chmodSync(token, 0o644);
-  r = run();
+  r = run({ HARNESS_MODE: "main" });
   assert.equal(r.code, 1);
   assert.equal(r.out, "");
   assert.match(r.err, /mode 0600/);

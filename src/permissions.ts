@@ -25,14 +25,17 @@ const DANGEROUS = /(\brm\s+-[a-z]*[rf]|--force\b|\bpush\s+-f\b|reset\s+--hard|\b
  * Everything else (build, credentials, submit, device, env, secret, login, update:delete …) is never pre-approved.
  */
 export const EAS_ALLOWED = new Set(["update", "update:republish", "update:list", "update:view", "fingerprint:generate", "fingerprint:compare", "build:list", "build:view", "channel:list", "channel:view", "branch:list", "branch:view", "whoami", "config"]);
-// `eas …`, `npx eas …`, `npx eas-cli@x …`, `npx --yes eas-cli …`: the subcommand is the first word after it.
-const EAS = /^(?:(?:npx|pnpm\s+dlx|bunx|yarn\s+dlx)\s+(?:-{1,2}[\w-]+\s+)*)?eas(?:-cli(?:@\S*)?)?(?=\s|$)(?:\s+(\S+))?/;
+// The program itself: `eas`, `eas-cli`, `eas-cli@28`, `./node_modules/.bin/eas`.
+const EAS_WORD = /^(?:\S*\/)?eas(?:-cli(?:@\S*)?)?$/;
 
-/** A command that runs Expo's `eas` with a subcommand outside EAS_ALLOWED. */
+/**
+ * A command that runs Expo's `eas` with a subcommand outside EAS_ALLOWED, however it is launched: directly, through
+ * `npx`/`pnpm dlx`, or wrapped (`env X=1 eas build`, `time eas build`). Every `eas` word counts, and the word after
+ * it is the subcommand; an `eas` with nothing after it is refused too.
+ */
 export function easForbidden(cmd: string): boolean {
-  const m = EAS.exec(cmd.trim());
-  if (!m) return false;
-  return !m[1] || !EAS_ALLOWED.has(m[1]);
+  const words = cmd.trim().split(/\s+/);
+  return words.some((w, i) => EAS_WORD.test(w) && !EAS_ALLOWED.has(words[i + 1] ?? ""));
 }
 
 const LOOKS_LIKE_COMMAND = /^(\.{0,2}\/)?[a-z][\w.\/-]*( |$)/;

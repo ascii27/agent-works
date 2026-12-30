@@ -600,6 +600,17 @@ test("a failed base redeploy is an alert on the board until a later one succeeds
   assert.equal(h.dismissBaseDeployFailure(repo).ok, false);
 });
 
+test("an abandoned ticket that held the slot isn't named as merged when the base redeploy fails", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  h.store.setLease(repo, "TF-1");
+  deployStdoutOverride = "DEPLOY FAILED: health check red\n";
+  await h.abandon("TF-1");
+  const f = h.baseDeployFailures();
+  assert.equal(f.length, 1);
+  assert.equal(f[0].after, null);
+});
+
 test("a project's devices go in the brief and the base redeploy prompt; without them, neither mentions devices", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();

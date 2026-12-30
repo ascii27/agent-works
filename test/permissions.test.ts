@@ -88,6 +88,7 @@ eas build --profile preview --platform ios --non-interactive
 npx eas-cli@28 build --profile preview
 eas credentials --platform ios
 eas update:delete
+env EXPO_DEBUG=1 eas build --profile preview
 eas
 \`\`\`
 
@@ -100,7 +101,7 @@ When a new build is needed, Michael runs \`eas build --profile preview --platfor
     "eas update:republish --group",
     "eas fingerprint:compare --build-id",
   ]);
-  for (const c of ["eas build", "eas build --profile x", "npx eas-cli build", "npx --yes eas-cli@28.5.0 credentials", "eas submit -p ios", "eas device:create", "eas env:create", "eas"]) assert.ok(easForbidden(c), c);
+  for (const c of ["eas build", "eas build --profile x", "npx eas-cli build", "npx --yes eas-cli@28.5.0 credentials", "eas submit -p ios", "eas device:create", "eas env:create", "eas", "env EAS_BUILD_PROFILE=x eas build --profile preview", "time eas credentials", "./node_modules/.bin/eas build"]) assert.ok(easForbidden(c), c);
   for (const c of ["eas update --auto", "eas build:list --json", "npx eas-cli update", "npx expo export", "easy thing", "pnpm dlx eas-cli fingerprint:generate"]) assert.ok(!easForbidden(c), c);
 });
 
