@@ -745,6 +745,25 @@ function render() {
 
 function renderBanner() {
   const banner = $("#banner");
+  const failed = S.data.baseDeployFailures ?? [];
+  if (!S.data.configError && !S.data.lastPollError && failed.length) {
+    banner.hidden = false;
+    banner.innerHTML = failed
+      .map(
+        (f, i) =>
+          `<div>The deploy of <b>${esc(f.name)}</b> after ${f.after ? `merging ${esc(f.after)}` : "a merge"} failed, so what was merged isn't live: ${esc(f.reason)}
+          <button type="button" class="linkish" data-dismiss-deploy="${i}">Dismiss</button></div>`,
+      )
+      .join("");
+    for (const b of banner.querySelectorAll("[data-dismiss-deploy]")) {
+      b.onclick = async () => {
+        const f = failed[Number(b.dataset.dismissDeploy)];
+        await fetch("/api/deploy-main/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ repo: f.repo }) }).catch(() => {});
+        await refresh();
+      };
+    }
+    return;
+  }
   const msg = S.data.configError
     ? `config.yaml has a problem, so the harness is still using the last good settings: ${S.data.configError}`
     : S.data.lastPollError

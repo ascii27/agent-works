@@ -287,6 +287,8 @@ function projectRow(p, i) {
         <input data-p="repo" value="${esc(p.repo)}" placeholder="${esc(defaultFolder(p))}" spellcheck="false"></label>
       <label class="field deployvm"><span class="lbl">Deploy VM <span class="optional">(optional)</span></span>
         <input data-p="deployVm" value="${esc(p.deployVm || "")}" placeholder="exe.dev VM it deploys to, e.g. my-app" spellcheck="false" autocapitalize="off"></label>
+      <label class="field devices"><span class="lbl">Devices <span class="optional">(optional, for mobile apps)</span></span>
+        <input data-p="devices" value="${esc(Array.isArray(p.devices) ? p.devices.join(", ") : p.devices || "")}" placeholder="Where the app is installed, e.g. Eva's desk iPhone, Sarina's iPad" title="An over-the-air update reaches these at once, so agents publish to them only after a merge" spellcheck="false"></label>
     </div>
     <div class="checks" data-check="${i}">${checkLine(S.data.checks[i], i)}</div>
     <div class="checks" data-vmcheck="${i}">${vmLine(S.data.vmChecks[i], i)}</div>
@@ -429,7 +431,7 @@ function wire() {
         if (folder) folder.placeholder = defaultFolder(S.form.projects[i]);
       }
       if (el.dataset.p === "deployVm") recheckVm(i);
-      else if (el.dataset.p !== "name") recheck(i);
+      else if (el.dataset.p !== "name" && el.dataset.p !== "devices") recheck(i);
     }
     updateFoot();
   };
@@ -452,7 +454,7 @@ function wire() {
     }
   };
   $("#add-proj").onclick = () => {
-    S.form.projects.push({ name: "", github: "", repo: "", baseBranch: "main", deployVm: "" });
+    S.form.projects.push({ name: "", github: "", repo: "", baseBranch: "main", deployVm: "", devices: [] });
     S.data.checks.push(null);
     S.data.vmChecks.push(null);
     render();

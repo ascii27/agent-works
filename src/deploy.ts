@@ -41,6 +41,29 @@ Don't offer to deploy, ask whether to deploy, or tell the user it's ready to rev
 }
 
 /** Prompt for the headless `claude -p` that puts the base branch back after a merge. */
-export function baseDeployPrompt(base: string): string {
-  return `You are running headless inside Agent Works, on a detached checkout of origin/${base} that was just updated by a merge. Deploy the \`${base}\` branch by following the deploy instructions in this repo's CLAUDE.md, so the deployed app matches ${base} again. Don't edit files, commit, or push. Finish with one line: \`DEPLOYED <url>\` on success, or \`DEPLOY FAILED: <reason>\`.`;
+export function baseDeployPrompt(base: string, devices: string[] = []): string {
+  const mobile = devices.length
+    ? ` This is where the project's mobile app is published to its devices (${devices.join(", ")}): if CLAUDE.md publishes an over-the-air update, run its fingerprint check first, and publish only if the runtime matches the installed build; never start a native build (\`eas build\`) or change signing credentials. If a new build is needed, publish nothing and finish with \`DEPLOY FAILED: needs a new native build\` and what changed, so Michael builds it on his Mac.`
+    : "";
+  return `You are running headless inside Agent Works, on a detached checkout of origin/${base} that was just updated by a merge. Deploy the \`${base}\` branch by following the deploy instructions in this repo's CLAUDE.md, so the deployed app matches ${base} again.${mobile} Don't edit files, commit, or push. Finish with one line: \`DEPLOYED <url>\` on success, or \`DEPLOY FAILED: <reason>\`.`;
+}
+
+/**
+ * The brief's section for a project whose app is on Michael's devices (config `devices`, ASC-200). Publishing an
+ * over-the-air update reaches them at once, so it waits for the merge; a native build waits for Michael.
+ */
+export function devicesBrief(devices: string[]): string {
+  if (!devices.length) return "";
+  return `## Mobile app on real devices
+This project's app is installed on: ${devices.join(", ")}. Anything published to their update channel reaches them
+at once, so:
+- **Publish over-the-air updates (\`eas update\`) only after merge.** The post-merge deploy of the base branch does it.
+  In your deploy stage, prove the bundle builds and check the fingerprint as this repo's CLAUDE.md describes, but
+  publish nothing to their channel. Say in \`harness deployed\`/\`harness no-deploy\` and your review message whether
+  the change ships as an update after merge or needs a new native build.
+- **Never start a native build or change signing** (\`eas build\`, \`eas credentials\`, \`eas submit\`; they are blocked in
+  this session). If the fingerprint changed (a native package, app config or Expo SDK change), the change needs a new
+  build: don't publish, run \`harness deploy-failed "Needs a new native build: <what changed>. Michael: build it on the
+  Mac with <the command from CLAUDE.md>"\`, and stop. Michael builds it and tells you when it is installed.
+`;
 }

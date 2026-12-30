@@ -220,6 +220,7 @@ code { font: .9em var(--mono); color: var(--safety); }
 .proj-fields .field { margin-bottom: 6px; }
 .proj-fields .folder { grid-column: 1 / 2; }
 .proj-fields .deployvm { grid-column: 2 / -2; }
+.proj-fields .devices { grid-column: 1 / -2; }
 .checks .vm-cmd { display: flex; align-items: center; gap: 8px; flex-basis: 100%; min-width: 0; }
 .checks .vm-cmd::before { content: none; }
 .vm-cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; padding: 4px 6px; background: rgba(0, 0, 0, 0.35); font-size: 12px; user-select: all; }
@@ -248,7 +249,7 @@ code { font: .9em var(--mono); color: var(--safety); }
 @media (max-width: 700px) {
   .grid2 { grid-template-columns: minmax(0, 1fr); }
   .proj-fields { grid-template-columns: minmax(0, 1fr) auto; }
-  .proj-fields .grow, .proj-fields .narrow, .proj-fields .folder, .proj-fields .deployvm { grid-column: 1 / -1; }
+  .proj-fields .grow, .proj-fields .narrow, .proj-fields .folder, .proj-fields .deployvm, .proj-fields .devices { grid-column: 1 / -1; }
   .gear span { display: none; }
 }
 

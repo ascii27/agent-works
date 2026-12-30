@@ -233,6 +233,8 @@ export async function webState(h: Harness) {
     shippedToday,
     lastPollError: h.lastPollError,
     configError: h.configError,
+    // Post-merge redeploys that failed: what was merged isn't live (ASC-200). Log paths stay off the board.
+    baseDeployFailures: h.baseDeployFailures().map(({ repo, name, after, reason, at }) => ({ repo, name, after, reason, at })),
     nextPollAt: h.nextPollAt,
     events: h.store.recentEvents(12).map(({ ticket, kind, detail, at }) => ({ ticket, kind, detail, at })),
   };
@@ -524,6 +526,9 @@ export async function handleWeb(h: Harness, key: string, req: IncomingMessage, r
       } catch (e) {
         return json(res, 200, { ok: false, message: (e as Error).message, projects: [], states: [] }), true;
       }
+    }
+    if (req.method === "POST" && path === "/api/deploy-main/dismiss") {
+      return json(res, 200, h.dismissBaseDeployFailure(String((await readJson(req))?.repo ?? ""))), true;
     }
     if (req.method === "POST" && path === "/api/act") {
       const r = await act(h, await readJson(req));

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { documentedCommands, sessionAllowRules, HARNESS_ALLOW } from "../src/permissions.ts";
+import { documentedCommands, easForbidden, sessionAllowRules, sessionPermissions, HARNESS_ALLOW, EAS_DENY } from "../src/permissions.ts";
 import { readClaudeMds } from "../src/deploy.ts";
 import { localHost } from "../src/host.ts";
 
@@ -73,4 +73,43 @@ test("session rules: harness's own commands (never ship) plus the repo's documen
   assert.deepEqual(await readClaudeMds(localHost, join(dir, "missing")), []);
   assert.deepEqual(sessionAllowRules([]), HARNESS_ALLOW);
   assert.ok(HARNESS_ALLOW.includes("Bash(harness no-deploy:*)"));
+});
+
+test("eas: publishing and reading count, builds and signing never do, even in a Deploy section (ASC-200)", () => {
+  const md = `## Deploy (mobile)
+
+\`\`\`bash
+cd mobile
+npx expo export --platform ios
+eas update --channel preview --environment preview --non-interactive --message "x"
+eas update:republish --group
+eas fingerprint:compare --build-id
+eas build --profile preview --platform ios --non-interactive
+npx eas-cli@28 build --profile preview
+eas credentials --platform ios
+eas update:delete
+eas
+\`\`\`
+
+When a new build is needed, Michael runs \`eas build --profile preview --platform ios\` to deploy it.
+`;
+  assert.deepEqual(documentedCommands(md), [
+    "cd mobile",
+    "npx expo export --platform ios",
+    `eas update --channel preview --environment preview --non-interactive --message "x"`,
+    "eas update:republish --group",
+    "eas fingerprint:compare --build-id",
+  ]);
+  for (const c of ["eas build", "eas build --profile x", "npx eas-cli build", "npx --yes eas-cli@28.5.0 credentials", "eas submit -p ios", "eas device:create", "eas env:create", "eas"]) assert.ok(easForbidden(c), c);
+  for (const c of ["eas update --auto", "eas build:list --json", "npx eas-cli update", "npx expo export", "easy thing", "pnpm dlx eas-cli fingerprint:generate"]) assert.ok(!easForbidden(c), c);
+});
+
+test("session permissions deny eas builds and signing; ticket sessions keep harness commands, the base redeploy doesn't", () => {
+  const md = "## Deploy\n\nRun `npm run deploy`.\n";
+  const ticket = sessionPermissions([md]);
+  assert.deepEqual(ticket.allow, sessionAllowRules([md]));
+  assert.deepEqual(ticket.deny, EAS_DENY);
+  assert.ok(EAS_DENY.includes("Bash(eas build:*)") && EAS_DENY.includes("Bash(npx eas-cli credentials:*)"));
+  assert.ok(!EAS_DENY.some((r) => r.startsWith("Bash(eas update:*")), "publishing isn't denied");
+  assert.deepEqual(sessionPermissions([md], { harness: false }).allow, ["Bash(npm run deploy:*)"]);
 });

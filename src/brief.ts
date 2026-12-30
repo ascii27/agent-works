@@ -1,4 +1,5 @@
 import type { ProjectConfig } from "./config.ts";
+import { devicesBrief } from "./deploy.ts";
 import type { LinearComment, LinearIssue } from "./linear.ts";
 import type { Ticket } from "./store.ts";
 
@@ -94,7 +95,7 @@ another ticket and later sends you a \`[harness]\` message when it's your turn. 
 Only after one of these succeeds do you write the review message (see above).`
     : "This repo's CLAUDE.md has no deploy instructions. The user verifies locally / from the PR."
 }
-
+${project.devices?.length ? "\n" + devicesBrief(project.devices) : ""}
 ## Work autonomously: Michael is needed only at ship
 Take the ticket from Todo to ready-to-ship on your own: build, tests and typecheck, ${exe ? "deploy and confirm it's live, " : ""}then the
 review message. Michael comes in only to say ship.

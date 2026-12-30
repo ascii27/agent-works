@@ -565,6 +565,59 @@ test("a base redeploy that ends DEPLOY FAILED is a failure, even with exit 0", a
   assert.ok(kinds.includes("deploy-main-failed") && !kinds.includes("deploy-main"), kinds.join());
 });
 
+test("the base redeploy gets the documented deploy commands pre-approved and eas builds denied, from a file outside the checkout", async () => {
+  await h.releaseDeploy(repo);
+  const m = /--settings '([^']+)'/.exec(deploys[0].cmd);
+  assert.ok(m, deploys[0].cmd);
+  assert.ok(!m[1].startsWith(deploys[0].cwd + "/"), "not inside the checkout");
+  const settings = JSON.parse(readFileSync(m[1], "utf8"));
+  assert.ok(settings.permissions.allow.includes("Bash(./scripts/sandbox-deploy.sh:*)"), JSON.stringify(settings));
+  assert.ok(!settings.permissions.allow.some((r: string) => r.startsWith("Bash(harness ")), "no harness commands: there is no ticket");
+  assert.ok(settings.permissions.deny.includes("Bash(eas build:*)"));
+});
+
+test("a failed base redeploy is an alert on the board until a later one succeeds; it can be dismissed", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  deployStdoutOverride = "DEPLOY FAILED: needs a new native build\n";
+  await h.releaseDeploy(repo, { after: "TF-1" });
+  let f = h.baseDeployFailures();
+  assert.equal(f.length, 1);
+  assert.deepEqual({ name: f[0].name, after: f[0].after, reason: f[0].reason }, { name: "repo", after: "TF-1", reason: "needs a new native build" });
+  assert.match(f[0].log, /_main/);
+  // A later success clears it.
+  deployStdoutOverride = null;
+  await h.releaseDeploy(repo);
+  assert.deepEqual(h.baseDeployFailures(), []);
+  // A redeploy with no verdict line fails too, and Michael can dismiss it.
+  deployStdoutOverride = "did some things\n";
+  await h.releaseDeploy(repo);
+  f = h.baseDeployFailures();
+  assert.equal(f[0].reason, "claude never said DEPLOYED");
+  assert.equal(f[0].after, null);
+  assert.equal(h.dismissBaseDeployFailure(repo).ok, true);
+  assert.deepEqual(h.baseDeployFailures(), []);
+  assert.equal(h.dismissBaseDeployFailure(repo).ok, false);
+});
+
+test("a project's devices go in the brief and the base redeploy prompt; without them, neither mentions devices", async () => {
+  linear.issues.push(issue(1, "one"));
+  await h.pollOnce();
+  assert.doesNotMatch(readFileSync(join(h.sessionDir("TF-1"), "brief.md"), "utf8"), /Mobile app on real devices/);
+  await h.releaseDeploy(repo);
+  assert.doesNotMatch(deploys[0].cmd, /native build/);
+  cfg.projects[0].devices = ["Eva's desk iPhone", "Sarina's iPad"];
+  linear.issues.push(issue(2, "two"));
+  await h.pollOnce();
+  const brief = readFileSync(join(h.sessionDir("TF-2"), "brief.md"), "utf8");
+  assert.match(brief, /## Mobile app on real devices\nThis project's app is installed on: Eva's desk iPhone, Sarina's iPad\./);
+  assert.match(brief, /only after merge/);
+  assert.match(brief, /harness deploy-failed "Needs a new native build/);
+  await h.releaseDeploy(repo);
+  assert.match(deploys[1].cmd, /Eva'\\''s desk iPhone, Sarina'\\''s iPad/);
+  assert.match(deploys[1].cmd, /DEPLOY FAILED: needs a new native build/);
+});
+
 test("tick logs host-unreachable once when list() throws and changes no ticket", async () => {
   linear.issues.push(issue(1, "one"), issue(2, "two"));
   await h.pollOnce();
@@ -715,7 +768,7 @@ test("hooks drive alerts; ready refuses dirty tree; full ready → deploy → sh
   // No agent is left after the merge, so a headless claude redeploys main from a scratch worktree.
   assert.equal(deploys.length, 1);
   assert.equal(deploys[0].mode, "main");
-  assert.match(deploys[0].cmd, /^claude -p '.*CLAUDE\.md.*' --permission-mode auto$/s);
+  assert.match(deploys[0].cmd, /^claude -p '.*CLAUDE\.md.*' --settings '[^']+\.settings\.json' --permission-mode auto$/s);
   // ...on the agent machine, in a scratch checkout under its harness home.
   assert.ok(deploys[0].cwd.startsWith(join(root, "devhome", "deploy-main") + "/"), deploys[0].cwd);
   assert.ok(existsSync(join(h.home, "logs", "_main")), "the deploy log stays on the control machine");
@@ -1507,7 +1560,7 @@ test("settings: saving edits config.yaml in place, keeps comments, and applies l
   form.linearStates.inReview = "Ready for QA";
   // A folder under the test's temp root, never a home path like ~/dev/eva, which may be a real clone.
   const notAClone = join(root, "not-a-clone", "eva");
-  form.projects.push({ name: "Eva", github: "", repo: notAClone, baseBranch: "develop", deployVm: "" });
+  form.projects.push({ name: "Eva", github: "", repo: notAClone, baseBranch: "develop", deployVm: "", devices: " Eva's desk iPhone,  , iPad\n" as any });
   const r = await saveSettings(h, { settings: form }, file);
   assert.equal(r.ok, true);
   assert.deepEqual(r.restart, ["port"]);
@@ -1517,7 +1570,9 @@ test("settings: saving edits config.yaml in place, keeps comments, and applies l
   const text = readFileSync(file, "utf8");
   assert.match(text, /^# my harness/);
   assert.match(text, /maxConcurrentAgents: 5 # coding at once/);
-  assert.ok(text.includes(`Eva:\n    repo: ${notAClone}\n    baseBranch: develop`), text);
+  assert.ok(text.includes(`Eva:\n    repo: ${notAClone}\n    baseBranch: develop\n    devices: [ Eva's desk iPhone, iPad ]`), text);
+  assert.deepEqual(readForm(file).projects[1].devices, ["Eva's desk iPhone", "iPad"]);
+  assert.deepEqual(h.cfg.projects[1].devices, ["Eva's desk iPhone", "iPad"]);
   assert.equal(readForm(file).linearStates.inReview, "Ready for QA");
 
   // Live: limits, states and projects change now; the port waits for a restart.
