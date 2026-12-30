@@ -1371,6 +1371,7 @@ export class Harness {
         // from a scratch worktree so the user's main checkout is untouched.
         await this.git.fetch(repo).catch(() => {});
         const dir = join(this.host.paths.harnessHome, "deploy-main", basename(repo));
+        const merged = opts.after !== undefined;
         await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
         const add = await this.git.exec(repo, "worktree", "add", "--detach", dir, `origin/${project.baseBranch}`);
         if (add.code !== 0) {
@@ -1387,7 +1388,7 @@ export class Harness {
           await this.host.writeFile(settings, JSON.stringify({ permissions: sessionPermissions(mds, { harness: false }) }, null, 2));
           const cmd =
             (this.cfg.dev ? DEV_TOKEN_LINE : "") +
-            ["claude", "-p", shq(baseDeployPrompt(project.baseBranch, project.devices ?? [])), "--settings", shq(settings), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
+            ["claude", "-p", shq(baseDeployPrompt(project.baseBranch, project.devices ?? [], merged)), "--settings", shq(settings), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
           const code = await this.shell(cmd, dir, log, { HARNESS_BRANCH: project.baseBranch, HARNESS_BASE_BRANCH: project.baseBranch, HARNESS_MODE: "main" });
           // claude's last verdict line decides. Only whole lines count: the logged `$ claude -p '…'` line quotes
           // both phrases from the prompt, and a short log keeps it inside the tail.

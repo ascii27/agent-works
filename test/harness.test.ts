@@ -611,6 +611,14 @@ test("an abandoned ticket that held the slot isn't named as merged when the base
   assert.equal(f[0].after, null);
 });
 
+test("the base redeploy puts the base branch back on the devices after a merge and after an abandoned branch deploy", async () => {
+  cfg.projects[0].devices = ["Sarina's iPad"];
+  await h.releaseDeploy(repo, { after: "TF-9" });
+  await h.releaseDeploy(repo);
+  assert.match(deploys[0].cmd, /just updated by a merge.*publish main only if the runtime matches/s);
+  assert.match(deploys[1].cmd, /abandoned.*publish main only if the runtime matches/s);
+});
+
 test("a project's devices go in the brief and the base redeploy prompt; without them, neither mentions devices", async () => {
   linear.issues.push(issue(1, "one"));
   await h.pollOnce();
@@ -622,7 +630,7 @@ test("a project's devices go in the brief and the base redeploy prompt; without 
   await h.pollOnce();
   const brief = readFileSync(join(h.sessionDir("TF-2"), "brief.md"), "utf8");
   assert.match(brief, /## Mobile app on real devices\nThis project's app is installed on: Eva's desk iPhone, Sarina's iPad\./);
-  assert.match(brief, /only after merge/);
+  assert.match(brief, /Publish your branch over the air in your deploy stage, never earlier/);
   assert.match(brief, /harness deploy-failed "Needs a new native build/);
   await h.releaseDeploy(repo);
   assert.match(deploys[1].cmd, /Eva'\\''s desk iPhone, Sarina'\\''s iPad/);

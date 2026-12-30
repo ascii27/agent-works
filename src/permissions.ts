@@ -134,9 +134,12 @@ export function allowRules(commands: string[]): string[] {
  * alone or X then a space, so `eas build:*` leaves `eas build:list` alone. These catch accidents; a determined
  * agent could still reach the same API another way.
  */
-export const EAS_DENY = ["build", "credentials", "submit", "update:delete", "build:resign", "device:delete"].flatMap((c) =>
-  ["eas", "npx eas", "npx eas-cli"].map((p) => `Bash(${p} ${c}:*)`),
-);
+export const EAS_DENY = ["build", "credentials", "submit", "update:delete", "build:resign", "device:delete"].flatMap((c) => [
+  ...["eas", "npx eas", "npx eas-cli"].map((p) => `Bash(${p} ${c}:*)`),
+  // A pinned version (`npx eas-cli@28.5.0 build …`): wildcard rules, alone and with arguments.
+  `Bash(npx eas-cli@* ${c})`,
+  `Bash(npx eas-cli@* ${c} *)`,
+]);
 
 /** The session's pre-approved commands: harness's own, plus what the checkout's CLAUDE.md files (their contents) document. */
 export function sessionAllowRules(claudeMds: string[]): string[] {

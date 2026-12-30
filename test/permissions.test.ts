@@ -111,6 +111,8 @@ test("session permissions deny eas builds and signing; ticket sessions keep harn
   assert.deepEqual(ticket.allow, sessionAllowRules([md]));
   assert.deepEqual(ticket.deny, EAS_DENY);
   assert.ok(EAS_DENY.includes("Bash(eas build:*)") && EAS_DENY.includes("Bash(npx eas-cli credentials:*)"));
+  assert.ok(EAS_DENY.includes("Bash(npx eas-cli@* build)") && EAS_DENY.includes("Bash(npx eas-cli@* build *)"), "pinned versions too");
+  assert.ok(!EAS_DENY.some((r) => r.includes("build:list")));
   assert.ok(!EAS_DENY.some((r) => r.startsWith("Bash(eas update:*")), "publishing isn't denied");
   assert.deepEqual(sessionPermissions([md], { harness: false }).allow, ["Bash(npm run deploy:*)"]);
 });
