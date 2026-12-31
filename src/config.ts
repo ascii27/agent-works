@@ -20,6 +20,17 @@ export interface ProjectConfig {
   github?: string;
   /** exe.dev VM the repo's CLAUDE.md deploys to; with a dev VM, agents reach it with its own key (src/deployvm.ts). */
   deployVm?: string;
+  /**
+   * The devices this project's app is installed on, as Michael names them ("Eva's desk iPhone"). An over-the-air
+   * update reaches them at once, so with any listed, agents publish only from the post-merge deploy (ASC-200).
+   */
+  devices?: string[];
+}
+
+/** A device list from config.yaml or the form: a list or one comma/line-separated string; blanks and repeats dropped. */
+export function deviceList(v: unknown): string[] {
+  const items = Array.isArray(v) ? v.map((x) => String(x ?? "")) : typeof v === "string" ? v.split(/[,\n]/) : [];
+  return [...new Set(items.map((x) => x.trim().replace(/\s+/g, " ")).filter(Boolean))];
 }
 
 export interface LinearStateNames {
@@ -86,7 +97,7 @@ export type UserConfig = DeepPartial<Omit<HarnessConfig, "projects" | "dev" | "p
   dev?: { ssh?: string; userHome?: string; node?: string; runnerPort?: number } | null;
   publicHost?: string | null;
   review?: DeepPartial<ReviewConfig> | null;
-  projects: Record<string, { repo?: string; baseBranch?: string; github?: string; deployVm?: string }>;
+  projects: Record<string, { repo?: string; baseBranch?: string; github?: string; deployVm?: string; devices?: string[] | string }>;
 };
 
 /** "owner/name" from "owner/name", a GitHub URL or a git remote; null if it isn't one. */
@@ -121,6 +132,8 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     if (!p?.repo && !p?.github) throw new Error(`harness config: project "${name}" needs a \`github:\` repo (owner/name) or a \`repo:\` path`);
     if (p.github && !githubSlug(p.github)) throw new Error(`harness config: project "${name}": github should look like owner/name`);
     if (p.deployVm && !deployVmName(String(p.deployVm))) throw new Error(`harness config: project "${name}": deployVm should be an exe.dev VM name like my-app`);
+    if (p.devices !== undefined && p.devices !== null && !Array.isArray(p.devices) && typeof p.devices !== "string") throw new Error(`harness config: project "${name}": devices should be a list of device names`);
+    if (deviceList(p.devices).some((d) => d.length > 80)) throw new Error(`harness config: project "${name}": keep each device name under 80 characters`);
   }
   let dev: HarnessConfig["dev"] = null;
   if (user.dev) {
@@ -183,12 +196,14 @@ export function normalizeConfig(user: UserConfig): HarnessConfig {
     projects: entries.map(([linearProject, p]) => {
       const github = p.github ? githubSlug(p.github)! : undefined;
       const deployVm = p.deployVm ? deployVmName(String(p.deployVm))! : undefined;
+      const devices = deviceList(p.devices);
       return {
         linearProject,
         repo: expandPath(p.repo || defaultRepoPath(github!), home),
         baseBranch: p.baseBranch ?? "main",
         github,
         ...(deployVm ? { deployVm } : {}),
+        ...(devices.length ? { devices } : {}),
       };
     }),
   };

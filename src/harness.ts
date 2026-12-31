@@ -13,7 +13,7 @@ import { KeyedMutex } from "./mutex.ts";
 import { AGENT_STOPPED_ALERT, EvaInbox, EvaNotifier, type EvaDeps } from "./eva.ts";
 import { postMessage, SocketMode, type SocketDeps } from "./slack.ts";
 import { lastAssistantText, readTimeline } from "./transcript.ts";
-import { sessionAllowRules } from "./permissions.ts";
+import { sessionPermissions } from "./permissions.ts";
 import { baseDeployPrompt, deployInstructions, hasDeploySection, readClaudeMds } from "./deploy.ts";
 import { localHost, shq, type Host } from "./host.ts";
 import { makeMirror } from "./mirror.ts";
@@ -177,6 +177,21 @@ export function claudeArgs(extraArgs: string[]): { model?: string; ignored: stri
 }
 
 /** The same sign-in on one line, for the headless base redeploy on the dev VM. The token is read there, never sent. */
+/** kv key: repo → BaseDeployFailure, the post-merge redeploys that failed and nobody has dealt with yet. */
+const BASE_FAILURES_KV = "deploy_main_failed";
+
+export interface BaseDeployFailure {
+  repo: string;
+  /** The repo's folder name, as the board shows it. */
+  name: string;
+  /** The ticket whose merge started the redeploy. */
+  after: string | null;
+  reason: string;
+  /** The redeploy's log on the control machine ("" if it never started). */
+  log: string;
+  at: number;
+}
+
 const DEV_TOKEN_LINE = `if [ -f ~/.agent-works/claude-oauth-token ]; then export CLAUDE_CODE_OAUTH_TOKEN="$(cat ~/.agent-works/claude-oauth-token)"; fi; `;
 
 /** Runs `bash -lc cmd` on the host; the command, its output and exit code go to the (local) log file. */
@@ -647,7 +662,7 @@ export class Harness {
    * hooks: the runner reports what the session does.
    */
   private async writeSettings(t: Ticket, claudeMds?: string[]) {
-    const permissions = { allow: sessionAllowRules(claudeMds ?? (await readClaudeMds(this.host, t.worktree))) };
+    const permissions = sessionPermissions(claudeMds ?? (await readClaudeMds(this.host, t.worktree)));
     await this.host.writeFile(join(this.sessionDir(t.identifier), "settings.json"), JSON.stringify({ permissions }, null, 2));
   }
 
@@ -1295,8 +1310,47 @@ export class Harness {
     return { ok: true, message: `Recorded: no deploy needed. ${REVIEW_MESSAGE(`nothing deployed: ${why}`)}` };
   }
 
-  /** Free the repo's deploy slot: hand it to the next queued ticket, else redeploy the base branch. */
-  async releaseDeploy(repo: string, opts: { redeployBase?: boolean } = {}): Promise<void> {
+  /** Post-merge base redeploys that failed, newest first, until one succeeds for that repo or Michael dismisses it. */
+  baseDeployFailures(): BaseDeployFailure[] {
+    return Object.values(this.readBaseFailures()).sort((a, b) => b.at - a.at);
+  }
+
+  dismissBaseDeployFailure(repo: string): CmdResult {
+    const all = this.readBaseFailures();
+    if (!all[repo]) return { ok: false, message: "No failed deploy to dismiss for that repo." };
+    delete all[repo];
+    this.store.setKv(BASE_FAILURES_KV, JSON.stringify(all));
+    this.store.log(null, "deploy-main-dismissed", basename(repo));
+    return { ok: true, message: `Dismissed the failed deploy of ${basename(repo)}.` };
+  }
+
+  private readBaseFailures(): Record<string, BaseDeployFailure> {
+    try {
+      return JSON.parse(this.store.getKv(BASE_FAILURES_KV) ?? "{}") as Record<string, BaseDeployFailure>;
+    } catch {
+      return {};
+    }
+  }
+
+  /** The base redeploy's outcome: a failure stays on the board (and goes to Eva) until a later one succeeds. */
+  private recordBaseDeploy(repo: string, after: string | undefined, failure: { reason: string; log: string } | null) {
+    const all = this.readBaseFailures();
+    if (failure) {
+      all[repo] = { repo, name: basename(repo), after: after ?? null, reason: failure.reason, log: failure.log, at: Date.now() };
+      // Slack gets a fixed category, never the model's own words or the log path: a verdict can quote diagnostics.
+      // The reason stays on the board, behind its login, next to the transcripts that already show the same output.
+      const category = /native build/i.test(failure.reason) ? "it needs a new native build" : "see the board for the reason";
+      if (after && this.store.getTicket(after)) this.eva.progress(after, `ALERT: the deploy of ${basename(repo)}'s base branch after this merge failed (${category}). What was merged is not live.`);
+    } else if (all[repo]) delete all[repo];
+    else return;
+    this.store.setKv(BASE_FAILURES_KV, JSON.stringify(all));
+  }
+
+  /**
+   * Free the repo's deploy slot: hand it to the next queued ticket, else redeploy the base branch. `after` is the
+   * ticket whose merge freed it, named in the alert if that redeploy fails.
+   */
+  async releaseDeploy(repo: string, opts: { redeployBase?: boolean; after?: string } = {}): Promise<void> {
     this.store.setLease(repo, null);
     const next = this.store
       .activeTickets()
@@ -1317,13 +1371,24 @@ export class Harness {
         // from a scratch worktree so the user's main checkout is untouched.
         await this.git.fetch(repo).catch(() => {});
         const dir = join(this.host.paths.harnessHome, "deploy-main", basename(repo));
+        const merged = opts.after !== undefined;
         await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
         const add = await this.git.exec(repo, "worktree", "add", "--detach", dir, `origin/${project.baseBranch}`);
-        if (add.code !== 0) return;
+        if (add.code !== 0) {
+          this.recordBaseDeploy(repo, opts.after, { reason: `couldn't check out origin/${project.baseBranch}: ${add.stderr.trim().split("\n")[0] ?? ""}`.trim(), log: "" });
+          return;
+        }
         try {
-          if (!(await readClaudeMds(this.host, dir)).some(hasDeploySection)) return;
+          const mds = await readClaudeMds(this.host, dir);
+          if (!mds.some(hasDeploySection)) return;
           const log = this.logFile("_main", basename(repo));
-          const cmd = (this.cfg.dev ? DEV_TOKEN_LINE : "") + ["claude", "-p", shq(baseDeployPrompt(project.baseBranch)), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
+          // The same documented commands a ticket's session has pre-approved (and the same eas denials), so auto
+          // mode doesn't block the deploy CLAUDE.md describes. Kept outside the checkout: the deploy mustn't see it.
+          const settings = `${dir}.settings.json`;
+          await this.host.writeFile(settings, JSON.stringify({ permissions: sessionPermissions(mds, { harness: false }) }, null, 2));
+          const cmd =
+            (this.cfg.dev ? DEV_TOKEN_LINE : "") +
+            ["claude", "-p", shq(baseDeployPrompt(project.baseBranch, project.devices ?? [], merged)), "--settings", shq(settings), "--permission-mode", this.cfg.claude.permissionMode, ...this.cfg.claude.extraArgs].join(" ");
           const code = await this.shell(cmd, dir, log, { HARNESS_BRANCH: project.baseBranch, HARNESS_BASE_BRANCH: project.baseBranch, HARNESS_MODE: "main" });
           // claude's last verdict line decides. Only whole lines count: the logged `$ claude -p '…'` line quotes
           // both phrases from the prompt, and a short log keeps it inside the tail.
@@ -1334,6 +1399,8 @@ export class Harness {
             .pop();
           const ok = code === 0 && verdict !== undefined && verdict.startsWith("DEPLOYED");
           this.store.log(null, ok ? "deploy-main" : "deploy-main-failed", `${basename(repo)} exit ${code}; log ${log}`);
+          const reason = verdict?.startsWith("DEPLOY FAILED") ? verdict.replace(/^DEPLOY FAILED:?\s*/, "").slice(0, 300) || "no reason given" : code !== 0 ? `claude exited ${code}` : "claude never said DEPLOYED";
+          this.recordBaseDeploy(repo, opts.after, ok ? null : { reason, log });
         } finally {
           await this.git.exec(repo, "worktree", "remove", "--force", dir).catch(() => {});
         }
@@ -1539,7 +1606,8 @@ export class Harness {
       // Keep the branch so abandoned work is recoverable.
       await this.git.exec(t.repo, "worktree", "remove", "--force", t.worktree).catch(() => {});
     }
-    if (this.store.leaseHolder(t.repo) === id) await this.releaseDeploy(t.repo);
+    // Only a merge puts new code on the base branch; an abandoned ticket's failed redeploy isn't "after merging" it.
+    if (this.store.leaseHolder(t.repo) === id) await this.releaseDeploy(t.repo, state === "done" ? { after: id } : {});
   }
 
   async abandon(id: string): Promise<CmdResult> {

@@ -185,6 +185,90 @@ Check: `ssh aw-control.exe.xyz 'systemctl --user is-active agent-works; journalc
 - nihongo-practice: say where the passcode file is (`~/.agent-works/secrets/nihongo-passcode` on dev).
 - eva CLAUDE.md (wall board deploy): "Michael's key" becomes "the dev VM's deploy key". eva-board is an ordinary deploy target; orbit-python stays out of reach.
 
+## Expo apps: over-the-air updates and iOS builds from dev (ASC-200)
+
+Agents on dev ship JavaScript, image and text changes to the Expo apps (Eva, Sarina Study, Cadence) with `eas update`, which needs only an Expo token. Native changes (a native package, app config, the Expo SDK, `eas.json`) need a new build, and for now **Michael makes it on the Mac**: the agent stops with `harness deploy-failed "Needs a new native build: …"` and publishes nothing. No Apple ID, password, session or `.p8` file ever goes on dev.
+
+How the harness keeps this safe:
+
+- **Devices** (Settings → project → Devices, or `devices: [...]` under the project in config.yaml) names where the app is installed. With any listed, the brief tells the agent to publish its branch over the air in its deploy stage (only the deploy slot holder, so one branch per repo is on the devices at a time), so Michael can try it there before he ships. After the merge, the headless deploy publishes `main` again; if a deployed ticket is abandoned, the same headless deploy puts `main` back. (This replaces the ticket's first plan, publish only after merge: Michael needs to try changes on the device to review them.)
+- Session settings **deny** `eas build`, `eas credentials`, `eas submit`, `eas update:delete`, `eas build:resign` and `eas device:delete` (also through `npx eas` / `npx eas-cli`), and a CLAUDE.md that documents any `eas` command other than publish, republish, fingerprint and read-only ones never gets it pre-approved (`src/permissions.ts`).
+- The post-merge headless deploy gets the same pre-approved commands and denials as a ticket session (`--settings`), and if it fails, the board shows a red banner naming the repo, the merged ticket and the reason (with Dismiss), and Eva gets a status post in the ticket's thread with only a fixed category ("needs a new native build" or "see the board"), never the deploy's own words. It clears when a later deploy of that repo succeeds.
+
+### Expo token (Part 1; Michael, once)
+
+1. On expo.dev → `ascii27` account → Settings → Robot users: add a robot (e.g. `agent-works-dev`) with the **Developer** role, then create an access token for it. Never use Michael's personal token: he is Owner of three Expo accounts.
+2. Save it to a local file on the Mac (e.g. paste into `~/expo-robot-token` with an editor, `chmod 600`), then pipe it to dev and delete the local copy:
+
+```bash
+ssh aw-dev.exe.xyz 'umask 077; mkdir -p ~/.agent-works/secrets; cat > ~/.agent-works/secrets/expo-token' < ~/expo-robot-token
+rm ~/expo-robot-token
+```
+
+3. Install the pinned eas-cli and the wrapper: `GIT_NAME="Agent Work" GIT_EMAIL=<your email> bash ~/agent-works/deploy/vm/dev-setup.sh` on dev (this restarts the runner, which ends running sessions). It installs eas-cli (`AW_EAS_VERSION`, default 28.5.0) under `~/.agent-works/tools/eas` and `/usr/local/bin/eas`, a wrapper that reads the token file and sets `EXPO_TOKEN` for that one command, only for harness work: a ticket session (`HARNESS_TICKET`) or the headless base redeploy (`HARNESS_MODE=main`). Other shells on dev get no token. The agents' fixed PATH includes `/usr/local/bin`.
+4. Check: `ssh aw-dev.exe.xyz 'stat -c "%a" ~/.agent-works/secrets/expo-token; HARNESS_MODE=main PATH=/usr/local/bin:/usr/bin:/bin eas whoami'` shows `600` and the robot's name (without `HARNESS_MODE` it says there is no token here).
+
+**Rotate:** create a new token for the robot on expo.dev, pipe it over the file as in step 2 (nothing restarts; the wrapper reads the file on every call), check with `eas whoami`, then delete the old token on expo.dev.
+**Revoke** (leak, or to stop agents publishing): delete the token, or the robot, on expo.dev → Robot users. Then remove the file: `ssh aw-dev.exe.xyz 'rm ~/.agent-works/secrets/expo-token'`.
+
+What the token can do: robot tokens can't be limited to one project, so it reaches every project on `ascii27`, as Developer (which can also manage signing credentials; no lower role is documented as able to publish updates). Every agent on dev runs as the same Linux user and could read the file, and a ticket's branch code (app config, plugins, bundling) runs with the token in its environment while `eas` publishes it: the wrapper and the deny rules prevent accidents, not a hostile agent or a hostile branch. **Decision (Michael, 2026-12-31): the token stays on dev.** It is no riskier than what dev already holds: the Claude token and the GitHub token sit there too, readable by every agent the same way, and `exedev` has passwordless sudo, so a second Linux user on dev would protect nothing. Dev as a whole is the untrusted zone; the boundaries are at its edges (deploy keys limited to their VMs, the agent port, the review VM, ship approval). Keeping the token on dev is what lets an agent publish its branch for Michael to review on the device. If dev's secrets are ever moved off it, the Expo token goes with them: a publish VM that alone holds it, builds nothing, and uploads a bundle exported on dev (`eas update --skip-bundler`) from its own `main` checkout.
+
+### First: does a fingerprint made on dev match the installed build?
+
+Do this per app before relying on dev for updates. If dev's fingerprint differs from the Mac's, updates publish fine but never reach the device. Measured on dev (Linux) for sarina-study `main` at `bcedea7`, after `npm ci`: iOS fingerprint `e0f94bee7fc4127a8f386079bf1455690e473b70` (`npx expo-updates fingerprint:generate --platform ios`). Compare, on the Mac at the same commit after `npm ci`:
+
+```bash
+npx expo-updates fingerprint:generate --platform ios | jq -r .hash     # must print the same hash as on dev
+```
+
+and, once the token is in place, from dev in a clean checkout of `main` (after `npm ci`):
+
+```bash
+export HARNESS_MODE=main   # the wrapper's "harness work" marker
+eas fingerprint:generate -p ios -e preview --environment preview --non-interactive --json        # the local hash
+eas build:list -p ios -e preview --status finished --fingerprint-hash <hash> --limit 1 --non-interactive --json   # [] = no installed build has it
+```
+
+Cadence has no `fingerprint.config.js`, so edits to `package.json` scripts change its runtime (as happened to Eva, ASC-31): add one like Sarina's before its first update from dev, and look at why `expo config` exits 1 there.
+
+### Each app's CLAUDE.md (a ticket in that repo)
+
+Agent Works can't edit other repos from here. Each app needs a `## Deploying the mobile app` section along these lines (paths, channel and environment per app; `cd` on its own line, since commands with `&&` are never pre-approved):
+
+```markdown
+## Deploying the mobile app
+
+Mobile changes: anything outside `server/`, `design/` and `docs/` (adjust per repo). The preview channel feeds
+<devices>, where Michael reviews: a ticket publishes its branch in its deploy stage (only then), and the deploy
+after a merge publishes `main` again.
+
+1. `npm ci` (old packages change the fingerprint).
+2. `npx expo export --platform ios`: the bundle must build.
+3. Fingerprint: `eas fingerprint:generate -p ios -e preview --environment preview --non-interactive --json` gives the hash,
+   and `eas build:list -p ios -e preview --status finished --fingerprint-hash <hash> --limit 1 --non-interactive --json`
+   must list a build. Otherwise the change needs a new native build: publish nothing, and report that Michael must
+   build it on the Mac (`eas build --profile preview --platform ios`; agents never run it).
+4. Publish, with the commit subject as the message. Never paste the subject into the
+   command: it is contributor text, and the shell would run what's in it. Pass it through a substitution, whose
+   output the shell doesn't evaluate:
+   `eas update --channel preview --environment preview --non-interactive --message "$(git log -1 --format=%s)"`.
+5. Confirm it landed: `eas update:list --branch preview --limit 1 --non-interactive --json` shows the new group with
+   the runtime from step 3. Report its expo.dev page as the URL.
+6. Undo: `eas update:republish --group <previous group id> --non-interactive`.
+```
+
+Sarina's current line "Michael runs it, because it needs the Apple sign-in" changes once Part 2 is proven.
+
+### iOS builds from dev without an Apple sign-in (Part 2; not yet)
+
+Needs, from Michael: an App Store Connect **team** API key (individual keys can't manage certificates or profiles), stored on Expo from the Mac with `eas credentials --platform ios` for each app. The `.p8` file never goes on dev. Then, on one app, prove from dev:
+
+- `eas build --profile preview --platform ios --non-interactive` finishes with no Apple sign-in;
+- after registering a new device, the same with `--refresh-ad-hoc-provisioning-profile` (EAS CLI 19.1.0 or later) installs on it;
+- a change that adds a capability (HealthKit, push) may still need one sign-in.
+
+Until then, and until Michael says otherwise, agents don't start builds (the session denies `eas build`). TestFlight is a later ticket.
+
 ## 8. Updating Agent Works itself (never by an agent)
 
 ```bash

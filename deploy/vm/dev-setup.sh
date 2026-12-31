@@ -106,6 +106,25 @@ mkdir -p "$PW"
 [ -f "$PW/package.json" ] || (cd "$PW" && npm init -y >/dev/null)
 (cd "$PW" && npm install --silent --no-fund --no-audit playwright@1 && npx playwright install --with-deps chromium)
 
+echo "== Expo eas-cli, pinned, behind the /usr/local/bin/eas wrapper (agents publish over-the-air updates; ASC-200)"
+# Bump on purpose, after checking the changelog: a new CLI can change what a fingerprint covers.
+EAS_VERSION="${AW_EAS_VERSION:-28.5.0}"
+EAS_DIR="$STATE/tools/eas"
+mkdir -p "$EAS_DIR"
+[ -f "$EAS_DIR/package.json" ] || (cd "$EAS_DIR" && npm init -y >/dev/null)
+if [ "$(cd "$EAS_DIR" && node -p 'require("eas-cli/package.json").version' 2>/dev/null || true)" != "$EAS_VERSION" ]; then
+  (cd "$EAS_DIR" && npm install --silent --no-fund --no-audit --save-exact "eas-cli@$EAS_VERSION")
+fi
+sed -e "s|@EAS@|$EAS_DIR/node_modules/.bin/eas|g" -e "s|@TOKEN@|$STATE/secrets/expo-token|g" "$AW_DIR/deploy/vm/eas.sh" \
+  | sudo tee /usr/local/bin/eas >/dev/null
+sudo chmod 755 /usr/local/bin/eas
+if [ ! -s "$STATE/secrets/expo-token" ]; then
+  echo "NOTE: $STATE/secrets/expo-token is missing; agents can't publish Expo updates until it is in place (docs/cloud-runbook.md, Expo token)"
+elif [ -n "$(find "$STATE/secrets/expo-token" -perm /077 2>/dev/null)" ]; then
+  chmod 600 "$STATE/secrets/expo-token"
+  echo "fixed: $STATE/secrets/expo-token is now mode 0600"
+fi
+
 echo "== claude onboarding (for resuming a session by hand; agent sessions run through the Agent SDK)"
 CJ="$HOME/.claude.json"
 [ -s "$CJ" ] || echo '{}' > "$CJ"

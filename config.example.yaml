@@ -13,6 +13,10 @@ projects:
     baseBranch: main          # optional, default: main
     deployVm: cherry-chores   # optional: the exe.dev VM its CLAUDE.md deploys to. With a dev VM, saving
                               # Settings makes a key for it on dev; you let it in with the command shown.
+  # Sarina Study:
+  #   github: ascii27/sarina-study
+  #   devices: ["Sarina's iPad"]  # optional, for mobile apps: where the app is installed. Agents then publish
+  #                               # over-the-air updates only after merge, and ask Michael for native builds.
 
 # Everything below is optional (defaults shown).
 # pollIntervalSec: 30

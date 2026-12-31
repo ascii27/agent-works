@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { normalizeConfig, HARNESS_HOME } from "../src/config.ts";
+import { deviceList, normalizeConfig, HARNESS_HOME } from "../src/config.ts";
 
 const projects = { P: { repo: "~/dev/x" } };
 
@@ -73,4 +73,14 @@ test("review: off without a block, defaults with a host, an error without one", 
   });
   assert.equal(normalizeConfig({ projects, review: { host: "h", models: { qual: "m" } } }).review!.models.qual, "m");
   assert.throws(() => normalizeConfig({ projects, review: {} }), /harness config: review needs host/);
+});
+
+test("devices: a list or a comma-separated string, tidied; absent when empty; anything else refused", () => {
+  assert.deepEqual(deviceList(" Eva's desk iPhone ,, Sarina's  iPad\nEva's desk iPhone"), ["Eva's desk iPhone", "Sarina's iPad"]);
+  assert.deepEqual(deviceList(["a", " ", "b"]), ["a", "b"]);
+  assert.deepEqual(deviceList(undefined), []);
+  assert.deepEqual(normalizeConfig({ projects: { P: { repo: "/x", devices: ["iPad"] } } }).projects[0].devices, ["iPad"]);
+  assert.equal(normalizeConfig({ projects: { P: { repo: "/x", devices: [] } } }).projects[0].devices, undefined);
+  assert.throws(() => normalizeConfig({ projects: { P: { repo: "/x", devices: { a: 1 } as any } } }), /devices should be a list/);
+  assert.throws(() => normalizeConfig({ projects: { P: { repo: "/x", devices: ["x".repeat(81)] } } }), /under 80/);
 });

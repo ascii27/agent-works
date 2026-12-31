@@ -745,15 +745,32 @@ function render() {
 
 function renderBanner() {
   const banner = $("#banner");
+  const failed = S.data.baseDeployFailures ?? [];
   const msg = S.data.configError
     ? `config.yaml has a problem, so the harness is still using the last good settings: ${S.data.configError}`
     : S.data.lastPollError
       ? `Couldn't check Linear for new tickets: ${S.data.lastPollError}`
       : "";
-  banner.hidden = !msg;
-  if (!msg) return;
-  banner.innerHTML = `${esc(msg)} <button type="button" class="linkish" data-open-settings>Open settings</button>`;
-  $("[data-open-settings]", banner).onclick = openSettings;
+  banner.hidden = !msg && !failed.length;
+  if (banner.hidden) return;
+  // Failed post-merge deploys show alongside any settings or Linear problem: neither may hide the other.
+  banner.innerHTML = [
+    msg ? `<div>${esc(msg)} <button type="button" class="linkish" data-open-settings>Open settings</button></div>` : "",
+    ...failed.map(
+      (f, i) =>
+        `<div>The deploy of <b>${esc(f.name)}</b>'s base branch${f.after ? ` after merging ${esc(f.after)}` : ""} failed, so ${f.after ? "what was merged" : "the base branch"} isn't live: ${esc(f.reason)}
+        <button type="button" class="linkish" data-dismiss-deploy="${i}">Dismiss</button></div>`,
+    ),
+  ].join("");
+  const open = $("[data-open-settings]", banner);
+  if (open) open.onclick = openSettings;
+  for (const b of banner.querySelectorAll("[data-dismiss-deploy]")) {
+    b.onclick = async () => {
+      const f = failed[Number(b.dataset.dismissDeploy)];
+      await fetch("/api/deploy-main/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ repo: f.repo }) }).catch(() => {});
+      await refresh();
+    };
+  }
 }
 
 async function refresh() {
