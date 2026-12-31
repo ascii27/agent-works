@@ -6,7 +6,9 @@
 # a ticket session (HARNESS_TICKET; its deploy stage publishes the branch for Michael to try on his devices) or the
 # headless redeploy of the base branch (HARNESS_MODE=main). Not a login shell, not the runner's own environment.
 # Every agent on dev runs as the same Linux user and could read the file, and a ticket's branch code runs with the
-# token while `eas` bundles it: Michael accepted that (ASC-200). This prevents accidents, not a hostile agent.
+# token while `eas` bundles it. Michael decided to keep it here (ASC-200, 2026-12-31): it is no riskier than the
+# Claude and GitHub tokens dev already holds, and exedev has sudo, so nothing on dev could fence it off. This wrapper
+# prevents accidents, not a hostile agent; see docs/cloud-runbook.md (Expo token).
 set -euo pipefail
 
 EAS_BIN="@EAS@"
